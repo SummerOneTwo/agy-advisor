@@ -1,0 +1,59 @@
+# Example agy-advisor configuration
+# Global location:    <plugin_data>/advisor.toml
+# Workspace location: <workspace>/.agents/advisor.toml
+# Note: Workspace overlays strip `backends.*.bin` and `backends.script.spec_path` for security.
+
+enabled = true
+subagents = false
+backend = "codex"                # "codex" | "omp" | "pi" | "script"
+
+review_mode = "turn"             # "turn" | "agent-end"
+review_interval = 3              # Trigger every N invocations
+min_batch_steps = 4              # Minimum steps before batch review
+max_reviews_per_turn = 12
+max_notes_per_update = 4
+
+continue_severity = "concern"    # "nit" | "concern" | "blocker"
+immune_turns = 3
+max_continuations = 2
+stop_wait = "20s"                # "off" | "<N>s" | "strict"
+stop_wait_on = "tools"           # "tools" | "mutations" | "all"
+review_pure_chat = false
+
+include_reasoning = true
+wip_concern = "defer"            # "defer" | "steer"
+notify_desktop = false
+
+rotate_input_tokens = 96000
+rotate_max_reviews = 30
+log_level = "info"               # "info" | "debug"
+keep_normal_runs = 20
+keep_failed_runs = 10
+gc_days = 14
+
+# Workspace config appends these globs additively to the built-in defaults
+redact_path_globs = [
+  "*.local.json",
+  "secrets/**",
+]
+
+[backends.codex]
+model = "inherit"
+effort = "inherit"
+session_mode = "persistent"      # "persistent" | "ephemeral"
+allow_unlisted_model = false
+timeout = "180s"
+
+[backends.omp]
+model = "inherit"
+effort = "inherit"
+tools = ["read", "grep", "glob"]
+allow_unlisted_model = false
+timeout = "180s"
+
+[backends.pi]
+model = "inherit"
+effort = "inherit"
+tools = ["read", "grep", "find", "ls"]
+allow_unlisted_model = false
+timeout = "180s"
