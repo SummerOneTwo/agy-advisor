@@ -1,0 +1,624 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use globset::GlobSet;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::safety;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Nit,
+    Concern,
+    Blocker,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Nit => "nit",
+            Severity::Concern => "concern",
+            Severity::Blocker => "blocker",
+        }
+    }
+
+    /// Filename priority digit: lower sorts earlier (`0` = blocker, `1` = concern, `2` = nit).
+    pub fn priority_digit(self) -> u8 {
+        match self {
+            Severity::Blocker => 0,
+            Severity::Concern => 1,
+            Severity::Nit => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReviewMode {
+    Turn,
+    AgentEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopWait {
+    Off,
+    Seconds(u64),
+    Strict,
+}
+
+impl StopWait {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        let s = raw.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "off" | "0" | "0s" => Ok(StopWait::Off),
+            "strict" => Ok(StopWait::Strict),
+            other => {
+                let num = other.strip_suffix('s').unwrap_or(other);
+                let secs: u64 = num
+                    .parse()
+                    .map_err(|_| format!("invalid stop_wait value: '{raw}'"))?;
+                if secs == 0 {
+                    Ok(StopWait::Off)
+                } else {
+                    Ok(StopWait::Seconds(secs))
+                }
+            }
+        }
+    }
+
+    pub fn duration(self) -> Option<Duration> {
+        match self {
+            StopWait::Off => None,
+            StopWait::Seconds(s) => Some(Duration::from_secs(s)),
+            StopWait::Strict => Some(Duration::from_secs(295)),
+        }
+    }
+
+    pub fn stop_hook_timeout_secs(self) -> u64 {
+        match self {
+            StopWait::Off => 15,
+            StopWait::Seconds(s) => s.saturating_add(15),
+            StopWait::Strict => 300,
+        }
+    }
+
+    pub fn as_config_string(self) -> String {
+        match self {
+            StopWait::Off => "off".to_string(),
+            StopWait::Seconds(s) => format!("{s}s"),
+            StopWait::Strict => "strict".to_string(),
+        }
+    }
+}
+
+impl Serialize for StopWait {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.as_config_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for StopWait {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        StopWait::parse_str(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StopWaitOn {
+    Tools,
+    Mutations,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WipConcern {
+    Defer,
+    Steer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionMode {
+    Persistent,
+    Ephemeral,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Info,
+    Debug,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodexBackendConfig {
+    pub bin: String,
+    pub model: String,
+    pub effort: String,
+    pub session_mode: SessionMode,
+    pub allow_unlisted_model: bool,
+    pub timeout: String,
+}
+
+impl Default for CodexBackendConfig {
+    fn default() -> Self {
+        Self {
+            bin: String::new(),
+            model: "inherit".to_string(),
+            effort: "inherit".to_string(),
+            session_mode: SessionMode::Persistent,
+            allow_unlisted_model: false,
+            timeout: "180s".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalAgentBackendConfig {
+    pub bin: String,
+    pub model: String,
+    pub effort: String,
+    pub tools: Vec<String>,
+    pub allow_unlisted_model: bool,
+    pub timeout: String,
+}
+
+impl ExternalAgentBackendConfig {
+    fn default_omp() -> Self {
+        Self {
+            bin: String::new(),
+            model: "inherit".to_string(),
+            effort: "inherit".to_string(),
+            tools: vec!["read".into(), "grep".into(), "glob".into()],
+            allow_unlisted_model: false,
+            timeout: "180s".to_string(),
+        }
+    }
+
+    fn default_pi() -> Self {
+        Self {
+            bin: String::new(),
+            model: "inherit".to_string(),
+            effort: "inherit".to_string(),
+            tools: vec!["read".into(), "grep".into(), "find".into(), "ls".into()],
+            allow_unlisted_model: false,
+            timeout: "180s".to_string(),
+        }
+    }
+}
+
+impl Default for ExternalAgentBackendConfig {
+    fn default() -> Self {
+        Self::default_omp()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScriptBackendConfig {
+    pub spec_path: String,
+    pub model: String,
+    pub effort: String,
+    pub timeout: String,
+}
+
+impl Default for ScriptBackendConfig {
+    fn default() -> Self {
+        Self {
+            spec_path: String::new(),
+            model: "inherit".to_string(),
+            effort: "inherit".to_string(),
+            timeout: "30s".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackendsConfig {
+    pub codex: CodexBackendConfig,
+    pub omp: ExternalAgentBackendConfig,
+    pub pi: ExternalAgentBackendConfig,
+    pub script: ScriptBackendConfig,
+}
+
+impl Default for BackendsConfig {
+    fn default() -> Self {
+        Self {
+            codex: CodexBackendConfig::default(),
+            omp: ExternalAgentBackendConfig::default_omp(),
+            pi: ExternalAgentBackendConfig::default_pi(),
+            script: ScriptBackendConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub enabled: bool,
+    pub subagents: bool,
+    pub backend: String,
+    pub review_mode: ReviewMode,
+    pub review_interval: u64,
+    pub min_batch_steps: u32,
+    pub max_reviews_per_turn: u32,
+    pub max_notes_per_update: usize,
+    pub continue_severity: Severity,
+    pub immune_turns: u64,
+    pub max_continuations: u32,
+    pub stop_wait: StopWait,
+    pub stop_wait_on: StopWaitOn,
+    pub review_pure_chat: bool,
+    pub include_reasoning: bool,
+    pub wip_concern: WipConcern,
+    pub notify_desktop: bool,
+    pub rotate_input_tokens: u64,
+    pub rotate_max_reviews: u32,
+    pub log_level: LogLevel,
+    pub keep_normal_runs: usize,
+    pub keep_failed_runs: usize,
+    pub redact_path_globs: Vec<String>,
+    pub backends: BackendsConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            subagents: false,
+            backend: "codex".to_string(),
+            review_mode: ReviewMode::Turn,
+            review_interval: 1,
+            min_batch_steps: 2,
+            max_reviews_per_turn: 12,
+            max_notes_per_update: 4,
+            continue_severity: Severity::Concern,
+            immune_turns: 3,
+            max_continuations: 2,
+            stop_wait: StopWait::Seconds(20),
+            stop_wait_on: StopWaitOn::Tools,
+            review_pure_chat: false,
+            include_reasoning: true,
+            wip_concern: WipConcern::Defer,
+            notify_desktop: false,
+            rotate_input_tokens: 48_000,
+            rotate_max_reviews: 30,
+            log_level: LogLevel::Info,
+            keep_normal_runs: 20,
+            keep_failed_runs: 10,
+            redact_path_globs: default_redact_globs(),
+            backends: BackendsConfig::default(),
+        }
+    }
+}
+
+pub fn default_redact_globs() -> Vec<String> {
+    vec![
+        ".env*".into(),
+        "*.pem".into(),
+        "*.key".into(),
+        "*.p12".into(),
+        "*id_rsa*".into(),
+        "*id_ed25519*".into(),
+        "*credentials*".into(),
+        ".npmrc".into(),
+        ".netrc".into(),
+        "auth.json".into(),
+    ]
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LoadedConfig {
+    pub config: Config,
+    pub global_path: Option<PathBuf>,
+    pub workspace_path: Option<PathBuf>,
+    pub global_raw: Option<toml::Table>,
+    pub workspace_raw: Option<toml::Table>,
+}
+
+impl Config {
+    pub fn load(data_dir: &Path, workspace_root: Option<&Path>) -> LoadedConfig {
+        let mut merged = toml::Value::try_from(Config::default())
+            .unwrap_or_else(|_| toml::Value::Table(toml::Table::new()));
+
+        let global_candidate = data_dir.join("advisor.toml");
+        let mut global_path = None;
+        let mut global_raw = None;
+        if let Ok(content) = fs::read_to_string(&global_candidate)
+            && let Ok(val) = content.parse::<toml::Value>()
+        {
+            if let Some(tbl) = val.as_table() {
+                global_raw = Some(tbl.clone());
+            }
+            deep_merge_toml(&mut merged, val);
+            global_path = Some(global_candidate);
+        }
+
+        let mut workspace_path = None;
+        let mut workspace_raw = None;
+        if let Some(ws) = workspace_root {
+            let ws_candidate = ws.join(".agents").join("advisor.toml");
+            if let Ok(content) = fs::read_to_string(&ws_candidate)
+                && let Ok(val) = content.parse::<toml::Value>()
+            {
+                if let Some(tbl) = val.as_table() {
+                    workspace_raw = Some(tbl.clone());
+                }
+                deep_merge_toml(&mut merged, val);
+                workspace_path = Some(ws_candidate);
+            }
+        }
+
+        let config = merged.try_into::<Config>().unwrap_or_default();
+        LoadedConfig {
+            config,
+            global_path,
+            workspace_path,
+            global_raw,
+            workspace_raw,
+        }
+    }
+
+    pub fn backend_timeout(&self, backend_id: &str) -> Duration {
+        let raw = match backend_id {
+            "codex" => self.backends.codex.timeout.as_str(),
+            "omp" => self.backends.omp.timeout.as_str(),
+            "pi" => self.backends.pi.timeout.as_str(),
+            "script" => self.backends.script.timeout.as_str(),
+            _ => "180s",
+        };
+        Duration::from_secs(parse_duration_secs(raw, 180))
+    }
+
+    pub fn stop_hook_timeout(&self) -> Duration {
+        Duration::from_secs(self.stop_wait.stop_hook_timeout_secs())
+    }
+
+    pub fn effective_stop_wait_budget(&self) -> Option<Duration> {
+        let desired = self.stop_wait.duration()?;
+        let max_safe = self.stop_hook_timeout().saturating_sub(Duration::from_secs(5));
+        Some(desired.min(max_safe))
+    }
+
+    pub fn build_redact_globset(&self) -> GlobSet {
+        safety::build_globset(&self.redact_path_globs)
+    }
+
+    pub fn backend_model_pref_from_table(
+        tbl: &toml::Table,
+        backend_id: &str,
+    ) -> (Option<String>, Option<String>, Option<bool>) {
+        let Some(backends) = tbl.get("backends").and_then(|v| v.as_table()) else {
+            return (None, None, None);
+        };
+        let Some(b) = backends.get(backend_id).and_then(|v| v.as_table()) else {
+            return (None, None, None);
+        };
+        let model = b.get("model").and_then(|v| v.as_str()).map(str::to_string);
+        let effort = b.get("effort").and_then(|v| v.as_str()).map(str::to_string);
+        let allow_unlisted = b.get("allow_unlisted_model").and_then(|v| v.as_bool());
+        (model, effort, allow_unlisted)
+    }
+
+    pub fn default_toml_template() -> &'static str {
+        r#"# agy-advisor configuration (see docs/DESIGN.md §12)
+enabled = true
+subagents = false
+backend = "codex"
+review_mode = "turn"              # "turn" | "agent-end"
+review_interval = 1
+min_batch_steps = 2
+max_reviews_per_turn = 12
+max_notes_per_update = 4
+continue_severity = "concern"     # "nit" | "concern" | "blocker"
+immune_turns = 3
+max_continuations = 2
+stop_wait = "20s"                 # "off" | "<n>s" | "strict"
+stop_wait_on = "tools"            # "tools" | "mutations" | "all"
+review_pure_chat = false
+include_reasoning = true
+wip_concern = "defer"             # "defer" | "steer"
+notify_desktop = false
+rotate_input_tokens = 48000
+rotate_max_reviews = 30
+log_level = "info"                # "info" | "debug"
+keep_normal_runs = 20
+keep_failed_runs = 10
+
+[backends.codex]
+bin = ""
+model = "inherit"
+effort = "inherit"
+session_mode = "persistent"       # "persistent" | "ephemeral"
+allow_unlisted_model = false
+timeout = "180s"
+"#
+    }
+}
+
+pub fn parse_duration_secs(raw: &str, default_secs: u64) -> u64 {
+    let s = raw.trim().to_ascii_lowercase();
+    if let Some(m) = s.strip_suffix('m')
+        && let Ok(v) = m.parse::<u64>()
+    {
+        return v.saturating_mul(60);
+    }
+    let num = s.strip_suffix('s').unwrap_or(&s);
+    num.parse::<u64>().unwrap_or(default_secs)
+}
+
+fn deep_merge_toml(base: &mut toml::Value, overlay: toml::Value) {
+    match (base, overlay) {
+        (toml::Value::Table(base_tbl), toml::Value::Table(overlay_tbl)) => {
+            for (k, v) in overlay_tbl {
+                match base_tbl.get_mut(&k) {
+                    Some(existing) => deep_merge_toml(existing, v),
+                    None => {
+                        base_tbl.insert(k, v);
+                    }
+                }
+            }
+        }
+        (slot, other) => *slot = other,
+    }
+}
+
+pub fn user_home_dir() -> PathBuf {
+    env::var("HOME")
+        .or_else(|_| env::var("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub fn resolve_data_dir(override_dir: Option<&Path>) -> PathBuf {
+    if let Some(p) = override_dir {
+        return p.to_path_buf();
+    }
+    if let Ok(v) = env::var("PLUGIN_DATA")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v);
+    }
+    user_home_dir().join(".gemini").join("agy-advisor")
+}
+
+pub fn default_plugin_dir() -> PathBuf {
+    user_home_dir()
+        .join(".gemini")
+        .join("config")
+        .join("plugins")
+        .join("agy-advisor")
+}
+
+pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+pub fn set_private_file_perms(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Update a single key in a TOML config file (preserving sibling keys).
+pub fn upsert_toml_value(
+    path: &Path,
+    key_path: &[&str],
+    value: toml::Value,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+    }
+    let mut root = if path.exists() {
+        let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        text.parse::<toml::Value>()
+            .unwrap_or_else(|_| toml::Value::Table(toml::Table::new()))
+    } else {
+        toml::Value::Table(toml::Table::new())
+    };
+
+    if !root.is_table() {
+        root = toml::Value::Table(toml::Table::new());
+    }
+
+    let mut cur = root.as_table_mut().ok_or("root is not table")?;
+    for &seg in &key_path[..key_path.len().saturating_sub(1)] {
+        let entry = cur
+            .entry(seg.to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if !entry.is_table() {
+            *entry = toml::Value::Table(toml::Table::new());
+        }
+        cur = entry.as_table_mut().ok_or("segment not table")?;
+    }
+    if let Some(&last) = key_path.last() {
+        cur.insert(last.to_string(), value);
+    }
+
+    let rendered =
+        toml::to_string_pretty(&root).map_err(|e| format!("serialize toml: {e}"))?;
+    let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+    fs::write(&tmp, rendered).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    set_private_file_perms(&tmp);
+    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn stop_wait_parsing_and_hook_timeout_budget() {
+        assert_eq!(StopWait::parse_str("off").unwrap(), StopWait::Off);
+        assert_eq!(StopWait::parse_str("0s").unwrap(), StopWait::Off);
+        assert_eq!(StopWait::parse_str("20s").unwrap(), StopWait::Seconds(20));
+        assert_eq!(StopWait::parse_str("strict").unwrap(), StopWait::Strict);
+
+        let cfg = Config::default();
+        assert_eq!(cfg.stop_hook_timeout(), Duration::from_secs(35));
+        assert_eq!(cfg.effective_stop_wait_budget(), Some(Duration::from_secs(20)));
+
+        let strict_cfg = Config {
+            stop_wait: StopWait::Strict,
+            ..Config::default()
+        };
+        assert_eq!(strict_cfg.stop_hook_timeout(), Duration::from_secs(300));
+        assert_eq!(
+            strict_cfg.effective_stop_wait_budget(),
+            Some(Duration::from_secs(295))
+        );
+    }
+
+    #[test]
+    fn layered_config_deep_merges_backends() {
+        let data = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        fs::write(
+            data.path().join("advisor.toml"),
+            r#"
+stop_wait = "15s"
+[backends.codex]
+model = "global-model"
+effort = "high"
+"#,
+        )
+        .unwrap();
+        fs::create_dir_all(ws.path().join(".agents")).unwrap();
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            r#"
+[backends.codex]
+effort = "ultra"
+"#,
+        )
+        .unwrap();
+
+        let loaded = Config::load(data.path(), Some(ws.path()));
+        assert_eq!(loaded.config.stop_wait, StopWait::Seconds(15));
+        assert_eq!(loaded.config.backends.codex.model, "global-model");
+        assert_eq!(loaded.config.backends.codex.effort, "ultra");
+        assert_eq!(loaded.config.keep_normal_runs, 20);
+        assert_eq!(loaded.config.keep_failed_runs, 10);
+    }
+}

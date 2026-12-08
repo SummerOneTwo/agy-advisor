@@ -1,0 +1,829 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::config::{Config, ensure_private_dir, set_private_file_perms};
+
+pub const PAUSE_DURATION_MS: u64 = 30 * 60 * 1000;
+pub const MAX_STEP_OFFSETS: usize = 2000;
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn sanitize_conv_id(raw: &str) -> String {
+    let mut prefix: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if prefix.is_empty() {
+        prefix.push_str("unknown_conv");
+    }
+    format!("{prefix}_{:016x}", fnv1a_64(raw.as_bytes()))
+}
+
+pub fn conversation_dir(data_dir: &Path, raw_conv_id: &str) -> PathBuf {
+    data_dir
+        .join("conversations")
+        .join(sanitize_conv_id(raw_conv_id))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelPref {
+    pub model: Option<String>,
+    pub allow_unlisted: bool,
+    pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ByteCursor {
+    pub byte_offset: u64,
+    pub line_no: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl ByteRange {
+    pub fn contains_offset(self, offset: u64) -> bool {
+        offset >= self.start && offset < self.end
+    }
+
+    pub fn intersects(self, start: u64, end: u64) -> bool {
+        self.start < end && start < self.end
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolRef {
+    pub name: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewCursor {
+    pub byte_offset: u64,
+    pub line_no: u64,
+    pub max_reviewed_step: i64,
+    pub pairing: BTreeMap<i64, ToolRef>,
+}
+
+impl Default for ReviewCursor {
+    fn default() -> Self {
+        Self {
+            byte_offset: 0,
+            line_no: 0,
+            max_reviewed_step: -1,
+            pairing: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Boundary {
+    pub generation: u64,
+    pub transcript_size: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rewind {
+    pub to_step: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionHandle {
+    pub backend: String,
+    pub session_id: String,
+    pub created_at_ms: u64,
+    pub reviews: u32,
+    pub last_input_tokens: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Receipt {
+    pub note_id: String,
+    pub action: String,
+    pub step: i64,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum HealthStatus {
+    Healthy,
+    Paused { until_ms: u64, reason: String },
+    Halted { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Health {
+    pub status: HealthStatus,
+    pub consecutive_failures: u32,
+    pub last_error: Option<String>,
+    pub last_error_at_ms: Option<u64>,
+}
+
+impl Default for Health {
+    fn default() -> Self {
+        Self {
+            status: HealthStatus::Healthy,
+            consecutive_failures: 0,
+            last_error: None,
+            last_error_at_ms: None,
+        }
+    }
+}
+
+impl Health {
+    pub fn can_run(&self, now: u64) -> bool {
+        match &self.status {
+            HealthStatus::Healthy => true,
+            HealthStatus::Paused { until_ms, .. } => now >= *until_ms,
+            HealthStatus::Halted { .. } => false,
+        }
+    }
+
+    pub fn record_success(&mut self) {
+        self.status = HealthStatus::Healthy;
+        self.consecutive_failures = 0;
+    }
+
+    pub fn record_failure(&mut self, now: u64, reason: String, is_rate_limit: bool) {
+        self.last_error = Some(reason.clone());
+        self.last_error_at_ms = Some(now);
+        if is_rate_limit {
+            self.status = HealthStatus::Paused {
+                until_ms: now.saturating_add(PAUSE_DURATION_MS),
+                reason,
+            };
+            return;
+        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= 3 {
+            self.status = HealthStatus::Halted { reason };
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.status = HealthStatus::Healthy;
+        self.consecutive_failures = 0;
+        self.last_error = None;
+        self.last_error_at_ms = None;
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    pub total_reviews: u64,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProcRef {
+    pub pid: u32,
+    pub start_time_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub conv_id: String,
+    pub enabled_override: Option<bool>,
+    pub is_subagent: Option<bool>,
+    pub workspace_root: String,
+    pub transcript_path: String,
+
+    pub backend_override: Option<String>,
+    pub model_overrides: BTreeMap<String, ModelPref>,
+
+    pub meta: ByteCursor,
+    pub branch_max_step: i64,
+    pub branch_epoch: u64,
+    pub step_offsets: BTreeMap<i64, u64>,
+    pub dead_ranges: Vec<ByteRange>,
+    pub user_turn_steps: Vec<i64>,
+    pub pre_counted_user_hash: Option<String>,
+    pub in_control_turn: bool,
+    pub in_plan_mode: bool,
+    pub turn_substantive_tools: u32,
+    pub turn_has_mutations: bool,
+    pub transcript_size: u64,
+    pub pending_card_flush: bool,
+    pub rewind: Option<Rewind>,
+    pub needs_context_digest: bool,
+
+    pub human_turn_seq: u64,
+    pub loop_seq: u64,
+    pub invocation_count: u64,
+    pub last_review_trigger_inv: u64,
+    pub reviews_this_turn: u32,
+    pub run_seq: u64,
+    pub outbox_seq: u64,
+    pub last_user_input_sha256: String,
+    pub last_boundary_guidance_loop: u64,
+
+    pub continuation_pending: bool,
+    pub pending_continue_user_card: Option<String>,
+    pub continuations_this_turn: u32,
+    pub auto_resume_suppressed: bool,
+    pub immune_start_inv: Option<u64>,
+    pub turn_settled: bool,
+    pub generation: u64,
+    pub final_boundary: Option<Boundary>,
+    pub final_reviewed: Option<Boundary>,
+    pub last_reviewed_was_wip: bool,
+
+    pub review_cursor: ReviewCursor,
+    pub backend_session: Option<SessionHandle>,
+    pub session_to_cleanup: Option<SessionHandle>,
+    pub reconcile_note: Option<String>,
+    pub receipts: Vec<Receipt>,
+    pub consecutive_quarantines: u32,
+
+    pub health: Health,
+    pub usage: Usage,
+    pub reviewer_proc: Option<ProcRef>,
+    pub backend_proc: Option<ProcRef>,
+    pub updated_at_ms: u64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            conv_id: String::new(),
+            enabled_override: None,
+            is_subagent: None,
+            workspace_root: String::new(),
+            transcript_path: String::new(),
+            backend_override: None,
+            model_overrides: BTreeMap::new(),
+            meta: ByteCursor::default(),
+            branch_max_step: -1,
+            branch_epoch: 0,
+            step_offsets: BTreeMap::new(),
+            dead_ranges: Vec::new(),
+            user_turn_steps: Vec::new(),
+            pre_counted_user_hash: None,
+            in_control_turn: false,
+            in_plan_mode: false,
+            turn_substantive_tools: 0,
+            turn_has_mutations: false,
+            transcript_size: 0,
+            pending_card_flush: false,
+            rewind: None,
+            needs_context_digest: false,
+            human_turn_seq: 0,
+            loop_seq: 0,
+            invocation_count: 0,
+            last_review_trigger_inv: 0,
+            reviews_this_turn: 0,
+            run_seq: 0,
+            outbox_seq: 0,
+            last_user_input_sha256: String::new(),
+            last_boundary_guidance_loop: 0,
+            continuation_pending: false,
+            pending_continue_user_card: None,
+            continuations_this_turn: 0,
+            auto_resume_suppressed: false,
+            immune_start_inv: None,
+            turn_settled: false,
+            generation: 0,
+            final_boundary: None,
+            final_reviewed: None,
+            last_reviewed_was_wip: false,
+            review_cursor: ReviewCursor::default(),
+            backend_session: None,
+            session_to_cleanup: None,
+            reconcile_note: None,
+            receipts: Vec::new(),
+            consecutive_quarantines: 0,
+            health: Health::default(),
+            usage: Usage::default(),
+            reviewer_proc: None,
+            backend_proc: None,
+            updated_at_ms: 0,
+        }
+    }
+}
+
+impl State {
+    pub fn effective_enabled(&self, cfg: &Config) -> bool {
+        self.enabled_override.unwrap_or(cfg.enabled)
+    }
+
+    pub fn active_backend_id<'a>(&'a self, cfg: &'a Config) -> &'a str {
+        self.backend_override
+            .as_deref()
+            .unwrap_or(cfg.backend.as_str())
+    }
+
+    pub fn is_final_review_done(&self, fb: Boundary) -> bool {
+        self.final_reviewed.is_some_and(|fr| {
+            fr.generation == fb.generation && fr.transcript_size >= fb.transcript_size
+        })
+    }
+
+    pub fn is_immune(&self, immune_turns: u64) -> bool {
+        self.immune_start_inv
+            .is_some_and(|start| self.invocation_count.saturating_sub(start) < immune_turns)
+    }
+
+    pub fn immune_invocations_left(&self, immune_turns: u64) -> u64 {
+        match self.immune_start_inv {
+            Some(start) => immune_turns.saturating_sub(self.invocation_count.saturating_sub(start)),
+            None => 0,
+        }
+    }
+
+    pub fn record_step_offset(&mut self, step: i64, offset: u64) {
+        self.step_offsets.insert(step, offset);
+        while self.step_offsets.len() > MAX_STEP_OFFSETS {
+            if let Some(&oldest) = self.step_offsets.keys().next() {
+                self.step_offsets.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Insert `[start, end)` into `dead_ranges`, coalescing overlapping or adjacent intervals.
+    pub fn add_dead_range(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        self.dead_ranges.push(ByteRange { start, end });
+        self.dead_ranges.sort_by_key(|r| (r.start, r.end));
+        let mut merged: Vec<ByteRange> = Vec::with_capacity(self.dead_ranges.len());
+        for r in self.dead_ranges.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && r.start <= last.end
+            {
+                last.end = last.end.max(r.end);
+            } else {
+                merged.push(r);
+            }
+        }
+        self.dead_ranges = merged;
+    }
+
+    pub fn prune_dead_ranges_before(&mut self, offset: u64) {
+        self.dead_ranges.retain(|r| r.end > offset);
+    }
+
+    pub fn first_intersecting_dead_range(&self, start: u64, end: u64) -> Option<ByteRange> {
+        self.dead_ranges
+            .iter()
+            .copied()
+            .find(|r| r.intersects(start, end))
+    }
+
+    pub fn record_receipt(&mut self, note_id: String, action: &str, step: i64, detail: Option<String>) {
+        self.receipts.push(Receipt {
+            note_id,
+            action: action.to_string(),
+            step,
+            detail,
+        });
+        // Keep bounded to avoid unbounded growth when reviewer is offline
+        if self.receipts.len() > 64 {
+            let excess = self.receipts.len() - 64;
+            self.receipts.drain(0..excess);
+        }
+    }
+}
+
+pub fn load_state(conv_dir: &Path) -> Result<Option<State>, String> {
+    let path = conv_dir.join("state.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let state: State =
+        serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    Ok(Some(state))
+}
+
+pub fn persist_state(conv_dir: &Path, state: &mut State) -> Result<(), String> {
+    ensure_private_dir(conv_dir).map_err(|e| format!("create {}: {e}", conv_dir.display()))?;
+    state.updated_at_ms = now_ms();
+    let path = conv_dir.join("state.json");
+    let tmp = conv_dir.join(format!("state.json.tmp.{}", std::process::id()));
+    let bytes =
+        serde_json::to_vec_pretty(state).map_err(|e| format!("serialize state.json: {e}"))?;
+    {
+        let mut f = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        f.write_all(&bytes)
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+    }
+    set_private_file_perms(&tmp);
+    fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Non-truncating fixed 8-byte little-endian generation barrier file.
+pub fn write_generation_file(conv_dir: &Path, generation: u64) -> Result<(), String> {
+    ensure_private_dir(conv_dir).map_err(|e| format!("create {}: {e}", conv_dir.display()))?;
+    let path = conv_dir.join("generation");
+    let mut f = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .read(true)
+        .open(&path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    f.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek {}: {e}", path.display()))?;
+    f.write_all(&generation.to_le_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    f.flush()
+        .map_err(|e| format!("flush {}: {e}", path.display()))?;
+    set_private_file_perms(&path);
+    Ok(())
+}
+
+pub fn read_generation_file(conv_dir: &Path) -> u64 {
+    let path = conv_dir.join("generation");
+    let Ok(mut f) = File::open(path) else {
+        return 0;
+    };
+    let mut buf = [0u8; 8];
+    if f.read_exact(&mut buf).is_ok() {
+        u64::from_le_bytes(buf)
+    } else {
+        0
+    }
+}
+
+pub fn touch_heartbeat(conv_dir: &Path) {
+    let path = conv_dir.join("reviewer.heartbeat");
+    let _ = fs::write(&path, format!("{}\n", now_ms()));
+    set_private_file_perms(&path);
+}
+
+pub fn remove_heartbeat(conv_dir: &Path) {
+    let _ = fs::remove_file(conv_dir.join("reviewer.heartbeat"));
+}
+
+/// Level-2 lock guard (`state.lock`). Always acquired AFTER `reviewer.lock` (if both are needed).
+pub struct StateLockGuard {
+    file: File,
+}
+
+impl StateLockGuard {
+    pub fn acquire(conv_dir: &Path, timeout: Duration) -> Result<Self, String> {
+        ensure_private_dir(conv_dir).map_err(|e| format!("create {}: {e}", conv_dir.display()))?;
+        let path = conv_dir.join("state.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        set_private_file_perms(&path);
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { file }),
+                Err(TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(format!("state.lock timed out after {}ms", timeout.as_millis()));
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(TryLockError::Error(e)) => {
+                    return Err(format!("lock {}: {e}", path.display()));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StateLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Level-1 lock guard (`reviewer.lock`). Exclusive holder for the single-instance reviewer daemon.
+pub struct ReviewerLockGuard {
+    file: File,
+}
+
+impl ReviewerLockGuard {
+    pub fn try_acquire(
+        conv_dir: &Path,
+        max_attempts: u32,
+        retry_delay: Duration,
+    ) -> Result<Option<Self>, String> {
+        ensure_private_dir(conv_dir).map_err(|e| format!("create {}: {e}", conv_dir.display()))?;
+        let path = conv_dir.join("reviewer.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        set_private_file_perms(&path);
+
+        let attempts = max_attempts.max(1);
+        for i in 0..attempts {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(Self { file })),
+                Err(TryLockError::WouldBlock) => {
+                    if i + 1 < attempts {
+                        thread::sleep(retry_delay);
+                    }
+                }
+                Err(TryLockError::Error(e)) => {
+                    return Err(format!("lock {}: {e}", path.display()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn acquire_blocking(conv_dir: &Path, timeout: Duration) -> Result<Self, String> {
+        ensure_private_dir(conv_dir).map_err(|e| format!("create {}: {e}", conv_dir.display()))?;
+        let path = conv_dir.join("reviewer.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        set_private_file_perms(&path);
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { file }),
+                Err(TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "reviewer.lock timed out after {}ms",
+                            timeout.as_millis()
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(TryLockError::Error(e)) => {
+                    return Err(format!("lock {}: {e}", path.display()));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ReviewerLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Lock-order-safe non-blocking shared probe (`try_lock_shared`) to detect an active reviewer.
+/// Must ONLY be called OUTSIDE `state.lock` to preserve `reviewer.lock -> state.lock`.
+pub fn is_reviewer_running(conv_dir: &Path) -> bool {
+    let path = conv_dir.join("reviewer.lock");
+    let Ok(file) = OpenOptions::new().read(true).open(&path) else {
+        return false;
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Error(_)) => false,
+    }
+}
+
+/// Fetch OS-level process start time in seconds for PID-reuse-safe termination.
+pub fn proc_start_time_secs(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe {
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            let ret = libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
+                size,
+            );
+            if ret == size {
+                Some(info.pbi_start_tvsec)
+            } else {
+                None
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after_comm = stat.rsplit_once(')')?.1;
+        // Field 22 in /proc/<pid>/stat is field index 19 after ") "
+        let start_ticks: u64 = after_comm.split_whitespace().nth(19)?.parse().ok()?;
+        Some(start_ticks)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+pub fn current_proc_ref() -> ProcRef {
+    let pid = std::process::id();
+    ProcRef {
+        pid,
+        start_time_secs: proc_start_time_secs(pid).unwrap_or(0),
+    }
+}
+
+/// Safely terminate a process group ONLY if its PID still matches the recorded start time.
+pub fn safe_kill_proc_group(proc_ref: ProcRef) -> bool {
+    if proc_ref.pid == 0 {
+        return false;
+    }
+    let Some(live_start) = proc_start_time_secs(proc_ref.pid) else {
+        return false;
+    };
+    if proc_ref.start_time_secs != 0 && live_start != proc_ref.start_time_secs {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let pgid = -(proc_ref.pid as libc::pid_t);
+        unsafe {
+            let _ = libc::kill(pgid, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if proc_start_time_secs(proc_ref.pid) != Some(live_start) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        unsafe {
+            let _ = libc::kill(pgid, libc::SIGKILL);
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn dead_ranges_coalesce_nested_and_adjacent() {
+        let mut s = State::default();
+        s.add_dead_range(100, 200);
+        s.add_dead_range(150, 260);
+        s.add_dead_range(260, 300);
+        s.add_dead_range(50, 80);
+        assert_eq!(
+            s.dead_ranges,
+            vec![
+                ByteRange { start: 50, end: 80 },
+                ByteRange {
+                    start: 100,
+                    end: 300
+                },
+            ]
+        );
+        assert_eq!(
+            s.first_intersecting_dead_range(80, 120),
+            Some(ByteRange {
+                start: 100,
+                end: 300
+            })
+        );
+        s.prune_dead_ranges_before(100);
+        assert_eq!(
+            s.dead_ranges,
+            vec![ByteRange {
+                start: 100,
+                end: 300
+            }]
+        );
+    }
+
+    #[test]
+    fn locks_generation_and_atomic_state_roundtrip() {
+        let tmp = TempDir::new().unwrap();
+        let conv = tmp.path();
+
+        assert!(!is_reviewer_running(conv));
+        let guard = ReviewerLockGuard::try_acquire(conv, 3, Duration::from_millis(2))
+            .unwrap()
+            .expect("acquired reviewer lock");
+        assert!(is_reviewer_running(conv));
+        assert!(
+            ReviewerLockGuard::try_acquire(conv, 2, Duration::from_millis(2))
+                .unwrap()
+                .is_none()
+        );
+        drop(guard);
+        assert!(!is_reviewer_running(conv));
+
+        write_generation_file(conv, 42).unwrap();
+        assert_eq!(read_generation_file(conv), 42);
+        write_generation_file(conv, 43).unwrap();
+        assert_eq!(read_generation_file(conv), 43);
+
+        let mut st = State {
+            conv_id: "test-conv".into(),
+            human_turn_seq: 3,
+            ..State::default()
+        };
+        persist_state(conv, &mut st).unwrap();
+        let loaded = load_state(conv).unwrap().unwrap();
+        assert_eq!(loaded.conv_id, "test-conv");
+        assert_eq!(loaded.human_turn_seq, 3);
+        assert!(proc_start_time_secs(std::process::id()).is_some());
+    }
+
+    #[test]
+    fn health_halts_after_three_failures_and_pauses_on_rate_limit() {
+        let mut h = Health::default();
+        assert!(h.can_run(1000));
+        h.record_failure(1000, "err1".into(), false);
+        assert!(h.can_run(1001));
+        h.record_failure(2000, "err2".into(), false);
+        assert!(h.can_run(2001));
+        h.record_failure(3000, "err3".into(), false);
+        assert!(!h.can_run(3001));
+
+        h.reset();
+        h.record_failure(5000, "429 quota".into(), true);
+        assert!(!h.can_run(5001));
+        assert!(h.can_run(5000 + PAUSE_DURATION_MS));
+    }
+}
