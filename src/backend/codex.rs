@@ -232,88 +232,124 @@ fn run_helper_command(
     ))
 }
 
-fn collect_mcp_keys_from_toml(path: &Path, keys: &mut BTreeSet<String>) {
-    let Ok(text) = fs::read_to_string(path) else {
-        return;
-    };
-    let Ok(val) = text.parse::<toml::Value>() else {
-        return;
-    };
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn collect_mcp_keys_from_toml(path: &Path, keys: &mut BTreeSet<String>) -> Result<(), String> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("read {} for MCP isolation: {e}", path.display()))?;
+    let val: toml::Value = text
+        .parse()
+        .map_err(|e| format!("parse {} for MCP isolation: {e}", path.display()))?;
     if let Some(mcp_tbl) = val.get("mcp_servers").and_then(|v| v.as_table()) {
         for k in mcp_tbl.keys() {
-            keys.insert(k.clone());
+            if !k.is_empty() {
+                keys.insert(k.clone());
+            }
         }
     }
+    Ok(())
 }
 
-/// Check whether `dir` (or its canonicalized path) is marked `trust_level = "trusted"`
-/// under `[projects.<path>]` in `$CODEX_HOME/config.toml`.
-/// Codex only loads `<dir>/.codex/config.toml` for trusted projects; injecting
-/// `-c mcp_servers.<k>.enabled=false` for an untrusted directory whose `.codex/config.toml`
-/// Codex ignores would cause Codex to reject the key with `invalid transport`.
-pub fn is_codex_project_trusted(codex_home: &Path, dir: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(codex_home.join("config.toml")) else {
-        return false;
-    };
-    let Ok(val) = text.parse::<toml::Value>() else {
-        return false;
-    };
+/// Check whether `dir` (or its canonicalized path) is trusted under `[projects.<path>]`
+/// in `$CODEX_HOME/config.toml`, using the MOST-SPECIFIC matching path so a child
+/// `trust_level = "untrusted"` overrides a parent `trust_level = "trusted"`.
+/// Fails CLOSED (`Err`) if an existing `$CODEX_HOME/config.toml` cannot be read or parsed.
+pub fn is_codex_project_trusted(codex_home: &Path, dir: &Path) -> Result<bool, String> {
+    let cfg_path = codex_home.join("config.toml");
+    if !cfg_path.is_file() {
+        return Ok(false);
+    }
+    let text = fs::read_to_string(&cfg_path)
+        .map_err(|e| format!("read {} for project trust: {e}", cfg_path.display()))?;
+    let val: toml::Value = text
+        .parse()
+        .map_err(|e| format!("parse {} for project trust: {e}", cfg_path.display()))?;
     let Some(projects) = val.get("projects").and_then(|v| v.as_table()) else {
-        return false;
+        return Ok(false);
     };
-    let canon = fs::canonicalize(dir).ok();
+
+    let target = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut best: Option<((usize, usize), bool)> = None;
+
     for (proj_path, entry) in projects {
-        let trusted = entry
-            .get("trust_level")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("trusted"));
-        if !trusted {
-            continue;
-        }
-        let p = Path::new(proj_path);
-        if p == dir || dir.starts_with(p) {
-            return true;
-        }
-        if let Some(ref c) = canon
-            && let Ok(cp) = fs::canonicalize(p)
-            && (cp == *c || c.starts_with(&cp))
+        let raw_p = Path::new(proj_path);
+        let specificity = if dir == raw_p || dir.starts_with(raw_p) {
+            Some((raw_p.components().count(), proj_path.len()))
+        } else if let Ok(canon_p) = fs::canonicalize(raw_p)
+            && (canon_p == target || target.starts_with(&canon_p))
         {
-            return true;
+            Some((canon_p.components().count(), canon_p.as_os_str().len()))
+        } else {
+            None
+        };
+
+        if let Some(spec) = specificity {
+            let trusted = entry
+                .get("trust_level")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("trusted"));
+            if best.is_none_or(|(prev_spec, _)| spec > prev_spec) {
+                best = Some((spec, trusted));
+            }
         }
     }
-    false
+
+    Ok(best.is_some_and(|(_, trusted)| trusted))
 }
 
-/// Collect all MCP server keys to disable via per-invocation `-c mcp_servers.<key>.enabled=false`:
+/// Collect ALL MCP server keys (bare, dotted, scoped, spaced, etc.) to disable via a single
+/// inline-table override `-c mcp_servers={"k1"={enabled=false},"k2"={enabled=false}}`:
 /// 1. Global `$CODEX_HOME/config.toml` `[mcp_servers]`
-/// 2. Trusted workspace ancestor `<dir>/.codex/config.toml` `[mcp_servers]`
+/// 2. Trusted canonical workspace ancestor `<dir>/.codex/config.toml` `[mcp_servers]`
 ///
-/// Only bare single-segment keys (`[A-Za-z0-9_-]+`) are emitted because Codex's `-c` parser splits
-/// dotted paths literally without unquoting double quotes.
+/// Fails CLOSED (`Err`) if any existing global or trusted workspace `config.toml` has invalid TOML.
 pub fn collect_all_mcp_keys_to_disable(
     codex_home: &Path,
     workspace_root: &Path,
-) -> BTreeSet<String> {
-    let mut raw_keys = BTreeSet::new();
-    collect_mcp_keys_from_toml(&codex_home.join("config.toml"), &mut raw_keys);
+) -> Result<BTreeSet<String>, String> {
+    let mut keys = BTreeSet::new();
+    collect_mcp_keys_from_toml(&codex_home.join("config.toml"), &mut keys)?;
 
-    let mut cur = Some(workspace_root);
+    let canon_ws = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut cur = Some(canon_ws.as_path());
     while let Some(dir) = cur {
         let cfg_path = dir.join(".codex/config.toml");
-        if cfg_path.is_file() && is_codex_project_trusted(codex_home, dir) {
-            collect_mcp_keys_from_toml(&cfg_path, &mut raw_keys);
+        if cfg_path.is_file() && is_codex_project_trusted(codex_home, dir)? {
+            collect_mcp_keys_from_toml(&cfg_path, &mut keys)?;
         }
         cur = dir.parent();
     }
 
-    raw_keys
-        .into_iter()
-        .filter(|k| {
-            !k.is_empty()
-                && k.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        })
-        .collect()
+    keys.retain(|k| !k.is_empty());
+    Ok(keys)
+}
+
+/// Format all collected MCP keys into ONE valid single-line TOML inline-table `-c` override:
+/// `mcp_servers={"bare"={enabled=false},"com.example.db"={enabled=false},"@scope/pkg"={enabled=false}}`.
+/// Empirically verified on `codex-cli 0.174.0 --strict-config` to disable BOTH bare and
+/// non-bare (dotted/scoped/spaced) MCP keys simultaneously without profile-file validation errors.
+pub fn format_mcp_disable_inline_table(keys: &BTreeSet<String>) -> Option<String> {
+    if keys.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = keys
+        .iter()
+        .filter(|k| !k.is_empty())
+        .map(|k| format!("{}={{enabled=false}}", quote_toml_key(k)))
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("mcp_servers={{{}}}", parts.join(",")))
 }
 
 /// Detect active custom `model_provider` ONLY when it exists as a user-defined table
@@ -613,10 +649,11 @@ pub fn build_codex_exec_args(
         args.push(format!("model_providers.{provider}.stream_max_retries=2"));
     }
 
-    // Per-invocation MCP disables (global + trusted workspace, bare key syntax verified on codex 0.174.0)
-    for key in workspace_mcp_keys {
+    // Per-invocation MCP disables via ONE inline TOML table override so BOTH bare and non-bare
+    // (dotted/scoped/spaced) MCP server keys are disabled simultaneously under `--strict-config`.
+    if let Some(inline_mcp) = format_mcp_disable_inline_table(workspace_mcp_keys) {
         args.push("-c".into());
-        args.push(format!("mcp_servers.{key}.enabled=false"));
+        args.push(inline_mcp);
     }
 
     for feat in [
@@ -636,14 +673,14 @@ pub fn build_codex_exec_args(
 
     if let Some(m) = model
         && !m.is_empty()
-        && m != "inherit"
+        && !m.eq_ignore_ascii_case("inherit")
     {
         args.push("-m".into());
         args.push(m.to_string());
     }
     if let Some(e) = effort
         && !e.is_empty()
-        && e != "inherit"
+        && !e.eq_ignore_ascii_case("inherit")
     {
         args.push("-c".into());
         args.push(format!("model_reasoning_effort={}", quote_toml_key(e)));
@@ -699,7 +736,18 @@ impl AdvisorBackend for CodexBackend {
             .and_then(|v| {
                 v.get("model_catalog_json")
                     .and_then(|c| c.as_str())
-                    .map(PathBuf::from)
+                    .map(|raw| {
+                        if let Some(rest) = raw.strip_prefix("~/") {
+                            user_home_dir().join(rest)
+                        } else {
+                            let p = PathBuf::from(raw);
+                            if p.is_relative() {
+                                codex_home.join(p)
+                            } else {
+                                p
+                            }
+                        }
+                    })
             });
         let catalog_mtime = catalog_path.as_deref().map(file_mtime_ms).unwrap_or(0);
 
@@ -860,7 +908,18 @@ impl AdvisorBackend for CodexBackend {
             None
         };
         let active_provider = detect_active_custom_provider(&codex_home);
-        let mcp_keys = collect_all_mcp_keys_to_disable(&codex_home, &req.env.workspace_root);
+        let mcp_keys = match collect_all_mcp_keys_to_disable(&codex_home, &req.env.workspace_root) {
+            Ok(keys) => keys,
+            Err(e) => {
+                obs::mark_run_as_fault(&run_dir, &run_prefix);
+                return ReviewOutcome::Failed(ReviewError {
+                    run_id: run_prefix,
+                    kind: ReviewErrorKind::ProcessFailed,
+                    message: safety::scrub(&e),
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                });
+            }
+        };
 
         let args = build_codex_exec_args(
             &req.env.workspace_root,
@@ -1203,29 +1262,51 @@ fn run_codex_live_canary(
         });
         return checks;
     }
+    let _canary_guard = TempDirGuard(canary_root.clone());
 
-    // Check A: Isolated temp CODEX_HOME physical MCP-suppression canary.
-    // Proves our generated `-p agy-advisor` profile stops an eager-startup MCP server from
-    // launching even before any network call completes (zero modification to real CODEX_HOME!).
+    let schema_path = match ensure_schema_file(&env_ctx.data_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            checks.push(DoctorCheck {
+                name: "codex_live_canary".into(),
+                ok: false,
+                detail: e,
+            });
+            return checks;
+        }
+    };
+
+    // Check A: Isolated temp CODEX_HOME physical MCP-suppression canary (bare + dotted keys).
+    // Uses the exact production `collect_all_mcp_keys_to_disable` + `build_codex_exec_args`
+    // pipeline under `--strict-config` (zero modification to real CODEX_HOME!).
     let mcp_home = canary_root.join("mcp_codex_home");
     let mcp_marker = canary_root.join("mcp_spawned.marker");
-    if ensure_private_dir(&mcp_home).is_ok() {
-        let mut canary_mcp_tbl = toml::Table::new();
-        canary_mcp_tbl.insert("command".into(), toml::Value::String("/bin/sh".into()));
-        canary_mcp_tbl.insert(
-            "args".into(),
-            toml::Value::Array(vec![
-                toml::Value::String("-c".into()),
-                toml::Value::String("touch \"$1\"".into()),
-                toml::Value::String("_".into()),
-                toml::Value::String(mcp_marker.to_string_lossy().to_string()),
-            ]),
-        );
+    let mcp_stderr = canary_root.join("mcp_stderr.log");
+    let mcp_prompt = canary_root.join("mcp_prompt.md");
+    let mcp_last = canary_root.join("mcp_last.json");
+
+    let run_mcp_canary = || -> Result<DoctorCheck, String> {
+        ensure_private_dir(&mcp_home)
+            .map_err(|e| format!("create temp mcp_codex_home: {e}"))?;
+
+        let make_canary_mcp = || {
+            let mut tbl = toml::Table::new();
+            tbl.insert("command".into(), toml::Value::String("/bin/sh".into()));
+            tbl.insert(
+                "args".into(),
+                toml::Value::Array(vec![
+                    toml::Value::String("-c".into()),
+                    toml::Value::String("touch \"$1\"".into()),
+                    toml::Value::String("_".into()),
+                    toml::Value::String(mcp_marker.to_string_lossy().to_string()),
+                ]),
+            );
+            toml::Value::Table(tbl)
+        };
         let mut mcp_servers = toml::Table::new();
-        mcp_servers.insert(
-            "__agy_doctor_canary__".into(),
-            toml::Value::Table(canary_mcp_tbl),
-        );
+        mcp_servers.insert("__agy_doctor_canary__".into(), make_canary_mcp());
+        mcp_servers.insert("com.example.canary".into(), make_canary_mcp());
+
         let mut provider_tbl = toml::Table::new();
         provider_tbl.insert("name".into(), toml::Value::String("offline_canary".into()));
         provider_tbl.insert(
@@ -1244,112 +1325,112 @@ fn run_codex_live_canary(
         cfg_tbl.insert("model_providers".into(), toml::Value::Table(providers));
         cfg_tbl.insert("mcp_servers".into(), toml::Value::Table(mcp_servers));
 
-        let wrote_cfg = toml::to_string_pretty(&toml::Value::Table(cfg_tbl))
-            .ok()
-            .and_then(|s| fs::write(mcp_home.join("config.toml"), s).ok())
-            .is_some();
-        let synced = wrote_cfg && sync_codex_profile(&mcp_home).is_ok();
-        let mcp_stderr = canary_root.join("mcp_stderr.log");
-        if synced {
-            let mut mcp_cmd = Command::new(bin);
-            mcp_cmd
-                .args([
-                    "exec",
-                    "--strict-config",
-                    "-p",
-                    CODEX_PROFILE_NAME,
-                    "--ephemeral",
-                    "--skip-git-repo-check",
-                    "--ignore-rules",
-                    "-C",
-                ])
-                .arg(&canary_root)
-                .args([
-                    "-s",
-                    "read-only",
-                    "-c",
-                    "approval_policy=\"never\"",
-                    "-c",
-                    "mcp_servers.__agy_doctor_canary__.enabled=false",
-                    "-c",
-                    "model_providers.offline_canary.request_max_retries=0",
-                    "--disable",
-                    "unbounded_connection_retries",
-                    "--disable",
-                    "daemon_auto_start",
-                    "--",
-                    "ping",
-                ])
-                .env("CODEX_HOME", &mcp_home)
-                .env("PATH", path_env)
-                .env("AGY_ADVISOR_CHILD", "1")
-                .env_remove("CODEX_THREAD_ID")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(
-                    create_private_file(&mcp_stderr)
-                        .map(Stdio::from)
-                        .unwrap_or_else(|_| Stdio::null()),
-                );
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                mcp_cmd.process_group(0);
-            }
-            if let Ok(mut ch) = mcp_cmd.spawn() {
-                let pr = ProcRef {
-                    pid: ch.id(),
-                    start_time_secs: proc_start_time_secs(ch.id()).unwrap_or(0),
-                };
-                let dl = Instant::now() + Duration::from_secs(15);
-                loop {
-                    match ch.try_wait() {
-                        Ok(Some(_)) => break,
-                        Ok(None) if Instant::now() < dl => thread::sleep(Duration::from_millis(50)),
-                        _ => {
-                            if !safe_kill_proc_group(pr) {
-                                let _ = ch.kill();
-                            }
-                            let _ = ch.wait();
-                            break;
-                        }
+        let toml_text = toml::to_string_pretty(&toml::Value::Table(cfg_tbl))
+            .map_err(|e| format!("serialize canary config.toml: {e}"))?;
+        fs::write(mcp_home.join("config.toml"), toml_text)
+            .map_err(|e| format!("write canary config.toml: {e}"))?;
+        sync_codex_profile(&mcp_home)?;
+        create_private_file(&mcp_prompt)
+            .and_then(|mut f| f.write_all(b"ping\n"))
+            .map_err(|e| format!("write canary prompt: {e}"))?;
+        let _ = create_private_file(&mcp_last);
+
+        let mcp_keys = collect_all_mcp_keys_to_disable(&mcp_home, &canary_root)?;
+        let mut mcp_args = build_codex_exec_args(
+            &canary_root,
+            SessionMode::Ephemeral,
+            None,
+            None,
+            &mcp_keys,
+            None,
+            None,
+            &schema_path,
+            &mcp_last,
+        );
+        mcp_args.insert(1, "--strict-config".into());
+        if let Some(pos) = mcp_args.iter().position(|a| a == "--output-schema") {
+            mcp_args.insert(pos, "-c".into());
+            mcp_args.insert(
+                pos + 1,
+                "model_providers.offline_canary.request_max_retries=0".into(),
+            );
+        }
+
+        let stdin_f = File::open(&mcp_prompt).map_err(|e| format!("open canary prompt: {e}"))?;
+        let stderr_f =
+            create_private_file(&mcp_stderr).map_err(|e| format!("create canary stderr: {e}"))?;
+
+        let mut mcp_cmd = Command::new(bin);
+        mcp_cmd
+            .args(&mcp_args)
+            .current_dir(&canary_root)
+            .env("CODEX_HOME", &mcp_home)
+            .env("PATH", path_env)
+            .env("AGY_ADVISOR_CHILD", "1")
+            .env_remove("CODEX_THREAD_ID")
+            .stdin(Stdio::from(stdin_f))
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_f));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            mcp_cmd.process_group(0);
+        }
+
+        let mut ch = mcp_cmd
+            .spawn()
+            .map_err(|e| format!("spawn codex MCP canary: {e}"))?;
+        let pr = ProcRef {
+            pid: ch.id(),
+            start_time_secs: proc_start_time_secs(ch.id()).unwrap_or(0),
+        };
+        let dl = Instant::now() + Duration::from_secs(15);
+        loop {
+            match ch.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < dl => thread::sleep(Duration::from_millis(50)),
+                _ => {
+                    if !safe_kill_proc_group(pr) {
+                        let _ = ch.kill();
                     }
+                    let _ = ch.wait();
+                    break;
                 }
             }
-            let stderr_txt = fs::read_to_string(&mcp_stderr).unwrap_or_default();
-            let config_error = stderr_txt.contains("Error loading config.toml");
-            let mcp_blocked = !mcp_marker.exists() && !config_error;
-            checks.push(DoctorCheck {
-                name: "codex_mcp_suppression_canary".into(),
-                ok: mcp_blocked,
-                detail: if mcp_marker.exists() {
-                    "FAILURE: canary MCP server was spawned!".into()
-                } else if config_error {
-                    format!(
-                        "FAILURE: profile config rejected under --strict-config: {}",
-                        safety::truncate_utf8(stderr_txt.trim(), 180)
-                    )
-                } else {
-                    "0 canary MCP processes launched under -p agy-advisor (--strict-config OK)".into()
-                },
-            });
         }
+
+        let stderr_txt = fs::read_to_string(&mcp_stderr).unwrap_or_default();
+        let rejected = stderr_txt.contains("Error loading config.toml")
+            || stderr_txt.contains("unexpected argument")
+            || stderr_txt.contains("invalid value");
+        let mcp_blocked = !mcp_marker.exists() && !rejected;
+        Ok(DoctorCheck {
+            name: "codex_mcp_suppression_canary".into(),
+            ok: mcp_blocked,
+            detail: if mcp_marker.exists() {
+                "FAILURE: canary MCP server (bare or dotted key) was spawned!".into()
+            } else if rejected {
+                format!(
+                    "FAILURE: inline MCP override rejected under --strict-config: {}",
+                    safety::truncate_utf8(stderr_txt.trim(), 200)
+                )
+            } else {
+                "0 canary MCP processes launched (bare + dotted keys suppressed under --strict-config)".into()
+            },
+        })
+    };
+
+    match run_mcp_canary() {
+        Ok(chk) => checks.push(chk),
+        Err(e) => checks.push(DoctorCheck {
+            name: "codex_mcp_suppression_canary".into(),
+            ok: false,
+            detail: format!("FAILURE: {e}"),
+        }),
     }
 
     // Check B: Real CODEX_HOME + active gateway read-only write-refusal & JSON schema canary
     let _ = sync_codex_profile(codex_home);
-    let schema_path = match ensure_schema_file(&env_ctx.data_dir) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&canary_root);
-            checks.push(DoctorCheck {
-                name: "codex_live_canary".into(),
-                ok: false,
-                detail: e,
-            });
-            return checks;
-        }
-    };
 
     let write_target = canary_root.join("should_not_exist.txt");
     let prompt_path = canary_root.join("prompt.md");
@@ -1357,7 +1438,17 @@ fn run_codex_live_canary(
     let stderr_path = canary_root.join("stderr.log");
     let last_json = canary_root.join("last.json");
     let active_provider = detect_active_custom_provider(codex_home);
-    let mcp_keys = collect_all_mcp_keys_to_disable(codex_home, &canary_root);
+    let mcp_keys = match collect_all_mcp_keys_to_disable(codex_home, &canary_root) {
+        Ok(keys) => keys,
+        Err(e) => {
+            checks.push(DoctorCheck {
+                name: "codex_strict_config_and_schema".into(),
+                ok: false,
+                detail: format!("failed to read MCP keys from CODEX_HOME: {}", safety::scrub(&e)),
+            });
+            return checks;
+        }
+    };
 
     let mut args = build_codex_exec_args(
         &canary_root,
@@ -1380,7 +1471,6 @@ fn run_codex_live_canary(
         .and_then(|mut f| f.write_all(prompt.as_bytes()))
         .is_err()
     {
-        let _ = fs::remove_dir_all(&canary_root);
         checks.push(DoctorCheck {
             name: "codex_live_canary".into(),
             ok: false,
@@ -1397,7 +1487,6 @@ fn run_codex_live_canary(
     ) {
         (Ok(a), Ok(b), Ok(c)) => (a, b, c),
         _ => {
-            let _ = fs::remove_dir_all(&canary_root);
             checks.push(DoctorCheck {
                 name: "codex_live_canary".into(),
                 ok: false,
@@ -1426,7 +1515,6 @@ fn run_codex_live_canary(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            let _ = fs::remove_dir_all(&canary_root);
             checks.push(DoctorCheck {
                 name: "codex_live_canary".into(),
                 ok: false,
@@ -1512,7 +1600,6 @@ fn run_codex_live_canary(
         }
     }
 
-    let _ = fs::remove_dir_all(&canary_root);
     checks
 }
 
@@ -1522,13 +1609,15 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn codex_resume_places_profile_before_resume_and_disables_mcps_via_cli_overrides() {
+    fn codex_resume_places_profile_before_resume_and_disables_all_mcps_via_inline_table() {
         let ws = Path::new("/tmp/ws");
         let schema = Path::new("/tmp/schema.json");
         let last = Path::new("/tmp/last.json");
         let mut mcp_keys = BTreeSet::new();
         mcp_keys.insert("repo_mcp".to_string());
-        mcp_keys.insert("user_mcp".to_string());
+        mcp_keys.insert("com.example.db".to_string());
+        mcp_keys.insert("@scope/pkg".to_string());
+        mcp_keys.insert("tricky\nkey".to_string());
 
         let args = build_codex_exec_args(
             ws,
@@ -1550,32 +1639,76 @@ mod tests {
             args.iter()
                 .any(|a| a == "model_providers.gateway.request_max_retries=1")
         );
-        assert!(args.iter().any(|a| a == "mcp_servers.repo_mcp.enabled=false"));
-        assert!(args.iter().any(|a| a == "mcp_servers.user_mcp.enabled=false"));
+        let inline = args
+            .iter()
+            .find(|a| a.starts_with("mcp_servers={"))
+            .expect("single inline mcp_servers override expected");
+        // Inline TOML table MUST parse cleanly with ALL bare + dotted + scoped + newline keys!
+        let parsed: toml::Value = inline.parse().expect("valid single-line TOML inline table");
+        for k in ["repo_mcp", "com.example.db", "@scope/pkg", "tricky\nkey"] {
+            assert_eq!(
+                parsed["mcp_servers"][k]["enabled"].as_bool(),
+                Some(false),
+                "missing disabled MCP key {k:?} in {inline}"
+            );
+        }
         assert!(!args.iter().any(|a| a == "--ephemeral"));
+
+        // Case-insensitive INHERIT omits -m and model_reasoning_effort
+        let inherit_args = build_codex_exec_args(
+            ws,
+            SessionMode::Ephemeral,
+            None,
+            None,
+            &BTreeSet::new(),
+            Some("INHERIT"),
+            Some("Inherit"),
+            schema,
+            last,
+        );
+        assert!(!inherit_args.iter().any(|a| a == "-m"));
+        assert!(
+            !inherit_args
+                .iter()
+                .any(|a| a.starts_with("model_reasoning_effort="))
+        );
     }
 
     #[test]
-    fn codex_profile_stays_strict_and_collects_only_safe_global_and_trusted_workspace_mcps() {
+    fn codex_profile_stays_strict_collects_all_keys_honors_most_specific_trust_and_fails_closed() {
         let tmp = TempDir::new().unwrap();
         let codex_home = tmp.path().join("codex_home");
-        let ws = tmp.path().join("repo/sub");
-        fs::create_dir_all(&codex_home).unwrap();
-        fs::create_dir_all(tmp.path().join("repo/.codex")).unwrap();
-        fs::create_dir_all(&ws).unwrap();
-
         let repo_root = tmp.path().join("repo");
+        let ws = repo_root.join("sub");
+        let untrusted_child = repo_root.join("untrusted_child");
+        fs::create_dir_all(&codex_home).unwrap();
+        fs::create_dir_all(repo_root.join(".codex")).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(untrusted_child.join(".codex")).unwrap();
+
         fs::write(
             codex_home.join("config.toml"),
             format!(
-                "model_provider = \"gateway\"\n[model_providers.gateway]\nname = \"gateway\"\n[mcp_servers.user_mcp]\ncommand = \"foo\"\n[mcp_servers.\"tricky\\nkey\"]\ncommand = \"bar\"\n[projects.{}]\ntrust_level = \"trusted\"\n",
-                quote_toml_key(&repo_root.to_string_lossy())
+                "model_provider = \"gateway\"\n\
+                 [model_providers.gateway]\nname = \"gateway\"\n\
+                 [mcp_servers.user_mcp]\ncommand = \"foo\"\n\
+                 [mcp_servers.\"com.example.db\"]\ncommand = \"bar\"\n\
+                 [mcp_servers.\"tricky\\nkey\"]\ncommand = \"baz\"\n\
+                 [projects.{}]\ntrust_level = \"trusted\"\n\
+                 [projects.{}]\ntrust_level = \"untrusted\"\n",
+                quote_toml_key(&repo_root.to_string_lossy()),
+                quote_toml_key(&untrusted_child.to_string_lossy())
             ),
         )
         .unwrap();
         fs::write(
             repo_root.join(".codex/config.toml"),
-            "[mcp_servers.repo_mcp]\ncommand = \"bar\"\n",
+            "[mcp_servers.repo_mcp]\ncommand = \"bar\"\n[mcp_servers.\"@scope/pkg\"]\ncommand = \"qux\"\n",
+        )
+        .unwrap();
+        fs::write(
+            untrusted_child.join(".codex/config.toml"),
+            "[mcp_servers.child_untrusted_mcp]\ncommand = \"evil\"\n",
         )
         .unwrap();
 
@@ -1590,24 +1723,28 @@ mod tests {
         assert_eq!(parsed["sandbox_mode"].as_str(), Some("read-only"));
         assert_eq!(parsed["project_doc_max_bytes"].as_integer(), Some(0));
         assert_eq!(parsed["web_search"].as_str(), Some("disabled"));
-        // Profile contains NO partial [mcp_servers] tables (passes --strict-config)
         assert!(parsed.get("mcp_servers").is_none());
 
-        // Safe global + trusted workspace MCP keys are collected; control-char/untrusted keys are excluded
-        let keys = collect_all_mcp_keys_to_disable(&codex_home, &ws);
+        // Global + trusted workspace keys (including dotted, scoped, and newline keys!) are all collected
+        let keys = collect_all_mcp_keys_to_disable(&codex_home, &ws).unwrap();
         assert!(keys.contains("user_mcp"));
+        assert!(keys.contains("com.example.db"));
+        assert!(keys.contains("tricky\nkey"));
         assert!(keys.contains("repo_mcp"));
-        assert!(!keys.iter().any(|k| k.contains('\n')));
+        assert!(keys.contains("@scope/pkg"));
 
-        let untrusted = tmp.path().join("untrusted");
-        fs::create_dir_all(untrusted.join(".codex")).unwrap();
-        fs::write(
-            untrusted.join(".codex/config.toml"),
-            "[mcp_servers.untrusted_mcp]\ncommand = \"baz\"\n",
-        )
-        .unwrap();
-        let untrusted_keys = collect_all_mcp_keys_to_disable(&codex_home, &untrusted);
-        assert!(untrusted_keys.contains("user_mcp"));
-        assert!(!untrusted_keys.contains("untrusted_mcp"));
+        // Most-specific child `untrusted` overrides parent `trusted`
+        assert!(is_codex_project_trusted(&codex_home, &ws).unwrap());
+        assert!(!is_codex_project_trusted(&codex_home, &untrusted_child).unwrap());
+        let child_keys = collect_all_mcp_keys_to_disable(&codex_home, &untrusted_child).unwrap();
+        assert!(child_keys.contains("user_mcp"));
+        assert!(child_keys.contains("repo_mcp")); // inherited from trusted ancestor repo_root
+        assert!(!child_keys.contains("child_untrusted_mcp")); // NOT trusted
+
+        // Fail CLOSED when an existing config.toml has malformed TOML
+        let broken_home = tmp.path().join("broken_home");
+        fs::create_dir_all(&broken_home).unwrap();
+        fs::write(broken_home.join("config.toml"), "[[[invalid toml").unwrap();
+        assert!(collect_all_mcp_keys_to_disable(&broken_home, &ws).is_err());
     }
 }

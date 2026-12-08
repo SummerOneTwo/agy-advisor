@@ -72,6 +72,7 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
         let mut idle_ticks = 0u32;
         let mut transient_failures = 0u32;
         let mut last_scanned_end_offset = 0u64;
+        let mut last_scanned_branch_epoch = 0u64;
         let exit_reason: &'static str;
 
         loop {
@@ -143,6 +144,7 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                 cfg,
             )?;
             last_scanned_end_offset = batch.end_offset;
+            last_scanned_branch_epoch = snap.branch_epoch;
 
             let final_needed = snap.final_boundary.is_some_and(|fb| {
                 fb.generation == snap.generation && !snap.is_final_review_done(fb)
@@ -298,15 +300,20 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                     (!st.workspace_root.is_empty()).then_some(ws_root.as_path()),
                 );
                 let cfg = &loaded.config;
-                let final_pending = st.final_boundary.is_some_and(|fb| {
-                    fb.generation == st.generation && !st.is_final_review_done(fb)
-                });
-                let new_bytes_arrived = st.meta.byte_offset > last_scanned_end_offset;
-                let allow_turn_reenter = exit_reason == "idle_timeout"
-                    || (matches!(
+                let transcript_exists =
+                    !st.transcript_path.is_empty() && Path::new(&st.transcript_path).is_file();
+                let final_pending = transcript_exists
+                    && st.final_boundary.is_some_and(|fb| {
+                        fb.generation == st.generation && !st.is_final_review_done(fb)
+                    });
+                let new_bytes_or_rewind = st.meta.byte_offset > last_scanned_end_offset
+                    || st.branch_epoch != last_scanned_branch_epoch;
+                let allow_turn_reenter = transcript_exists
+                    && new_bytes_or_rewind
+                    && matches!(
                         exit_reason,
-                        "min_batch_steps_not_met" | "pure_chat_skipped"
-                    ) && new_bytes_arrived);
+                        "idle_timeout" | "min_batch_steps_not_met" | "pure_chat_skipped"
+                    );
                 let new_turn_work = cfg.review_mode == ReviewMode::Turn
                     && allow_turn_reenter
                     && st.meta.byte_offset > st.review_cursor.byte_offset

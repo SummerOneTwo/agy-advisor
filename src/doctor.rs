@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::backend::{DoctorCheck, HostEnv, create_backend};
-use crate::config::{Config, default_plugin_dir, resolve_data_dir};
+use crate::config::{Config, default_plugin_dir, ensure_private_dir, resolve_data_dir};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FullDoctorReport {
@@ -31,26 +31,32 @@ pub fn collect_doctor_report(
 
     let mut host_checks = Vec::new();
 
-    // 1. Data directory accessibility
-    let data_ok = data_dir.is_dir() || fs::create_dir_all(&data_dir).is_ok();
+    // 1. Data directory accessibility with private 0700 perms
+    let data_ok = ensure_private_dir(&data_dir).is_ok();
     host_checks.push(DoctorCheck {
         name: "data_dir".into(),
         ok: data_ok,
         detail: format!("{}", data_dir.display()),
     });
 
-    // 2. Global advisor.toml syntax check (if present)
+    // 2. Global advisor.toml full Config schema validation (not just raw TOML syntax)
     let global_toml = data_dir.join("advisor.toml");
     if global_toml.exists() {
-        let parse_ok = fs::read_to_string(&global_toml)
-            .ok()
-            .and_then(|s| s.parse::<toml::Value>().ok())
-            .is_some();
-        host_checks.push(DoctorCheck {
-            name: "global_config_toml".into(),
-            ok: parse_ok,
-            detail: format!("{}", global_toml.display()),
-        });
+        let parse_res: Result<Config, String> = fs::read_to_string(&global_toml)
+            .map_err(|e| format!("read error: {e}"))
+            .and_then(|s| toml::from_str::<Config>(&s).map_err(|e| format!("invalid config: {e}")));
+        match parse_res {
+            Ok(_) => host_checks.push(DoctorCheck {
+                name: "global_config_toml".into(),
+                ok: true,
+                detail: format!("{} (valid schema)", global_toml.display()),
+            }),
+            Err(e) => host_checks.push(DoctorCheck {
+                name: "global_config_toml".into(),
+                ok: false,
+                detail: format!("{}: {e}", global_toml.display()),
+            }),
+        }
     } else {
         host_checks.push(DoctorCheck {
             name: "global_config_toml".into(),
@@ -59,7 +65,7 @@ pub fn collect_doctor_report(
         });
     }
 
-    // 3. Plugin bundle inspection (non-fatal informational check if not yet installed)
+    // 3. Plugin bundle inspection
     let hooks_path = plugin_dir.join("hooks.json");
     if hooks_path.exists() {
         let hooks_valid = fs::read_to_string(&hooks_path)
@@ -82,7 +88,14 @@ pub fn collect_doctor_report(
         host_checks.push(DoctorCheck {
             name: "plugin_hooks_json".into(),
             ok: hooks_valid,
-            detail: format!("{} (flat arrays verified)", hooks_path.display()),
+            detail: if hooks_valid {
+                format!("{} (flat arrays verified)", hooks_path.display())
+            } else {
+                format!(
+                    "{} (INVALID schema: expected flat PreInvocation/PostInvocation/Stop arrays)",
+                    hooks_path.display()
+                )
+            },
         });
     } else {
         host_checks.push(DoctorCheck {

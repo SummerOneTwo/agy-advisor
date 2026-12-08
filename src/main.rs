@@ -82,6 +82,9 @@ fn main() -> ExitCode {
                     return Ok(());
                 }
                 let _ = e.print();
+                if e.exit_code() == 0 {
+                    return Ok(());
+                }
                 return Err(String::new());
             }
         };

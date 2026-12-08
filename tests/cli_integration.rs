@@ -222,3 +222,197 @@ fn replay_dry_render_succeeds_on_fixture_transcript() {
     assert!(out.contains("2 meaningful steps"));
     assert!(Path::new(&tr).is_file());
 }
+
+#[test]
+fn cli_help_version_install_disabled_uninstall_guard_and_empty_conv() {
+    let (ok_h, out_h, _) = run_cmd(&["--help"], &[]);
+    assert!(ok_h, "--help must exit 0");
+    assert!(out_h.contains("agy-advisor"));
+
+    let (ok_v, out_v, _) = run_cmd(&["--version"], &[]);
+    assert!(ok_v, "--version must exit 0");
+    assert!(out_v.contains("agy-advisor"));
+
+    let tmp = TempDir::new().unwrap();
+    let plugin_dir = tmp.path().join("plugin_disabled");
+    let data_dir = tmp.path().join("data_disabled");
+    let codex_home = tmp.path().join("codex_home");
+    fs::create_dir_all(&codex_home).unwrap();
+
+    let (ok_i, _, err_i) = run_cmd(
+        &[
+            "install",
+            "--disabled",
+            "--plugin-dir",
+            plugin_dir.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+        ],
+        &[("CODEX_HOME", codex_home.to_str().unwrap())],
+    );
+    assert!(ok_i, "install --disabled failed: {err_i}");
+
+    // plugin.json MUST stick strictly to the 4 official allowlist fields (no `disabled` field!)
+    let pj: Value =
+        serde_json::from_str(&fs::read_to_string(plugin_dir.join("plugin.json")).unwrap()).unwrap();
+    let obj = pj.as_object().unwrap();
+    assert_eq!(obj.len(), 4);
+    assert!(obj.get("disabled").is_none());
+
+    // `enabled = false` is persisted in advisor.toml instead
+    let cfg_text = fs::read_to_string(data_dir.join("advisor.toml")).unwrap();
+    let cfg_val: toml::Value = cfg_text.parse().unwrap();
+    assert_eq!(cfg_val["enabled"].as_bool(), Some(false));
+
+    // Uninstall MUST refuse a directory that lacks a valid agy-advisor plugin.json marker
+    let foreign_dir = tmp.path().join("not_advisor_plugin");
+    fs::create_dir_all(&foreign_dir).unwrap();
+    fs::write(foreign_dir.join("plugin.json"), r#"{"name":"other-plugin"}"#).unwrap();
+    let (ok_u, _, _) = run_cmd(
+        &[
+            "uninstall",
+            "--plugin-dir",
+            foreign_dir.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+        ],
+        &[("CODEX_HOME", codex_home.to_str().unwrap())],
+    );
+    assert!(!ok_u, "uninstall must refuse non-agy-advisor directory");
+    assert!(foreign_dir.exists());
+
+    // Empty `--conv ""` must be rejected cleanly
+    let (ok_c, _, _) = run_cmd(
+        &["ctl", "--data-dir", data_dir.to_str().unwrap(), "--conv", "   ", "status"],
+        &[],
+    );
+    assert!(!ok_c, "empty --conv must fail");
+}
+
+#[test]
+fn ctl_diag_scrubs_env_jwt_binary_filters_global_errors_and_dump_raw_works_without_audit() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(data.join("advisor.toml"), "backend = \"script\"\n").unwrap();
+
+    let conv_id = "conv-diag-target";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    fs::create_dir_all(conv_dir.join("run")).unwrap();
+    let mut st = agy_advisor::state::State {
+        conv_id: conv_id.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    // Non-UTF-8 bytes + OPENAI_API_KEY + bare JWT in stderr.log (with NO advisor.jsonl present!)
+    let mut raw_stderr = Vec::new();
+    raw_stderr.extend_from_slice(&[0xff, 0xfe, b'\n']);
+    raw_stderr.extend_from_slice(
+        b"OPENAI_API_KEY=custom_live_secret_9876543210\nbare=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\n",
+    );
+    fs::write(conv_dir.join("run/000001-42.err.stderr.log"), raw_stderr).unwrap();
+
+    // Global error log containing target conv, global (null), AND an unrelated conv
+    fs::write(
+        data.join("global-error.jsonl"),
+        concat!(
+            r#"{"ts_ms":1,"source":"hook","stage":"x","conv_id":"conv-diag-target","error":"target err"}"#,
+            "\n",
+            r#"{"ts_ms":2,"source":"hook","stage":"x","conv_id":null,"error":"global err"}"#,
+            "\n",
+            r#"{"ts_ms":3,"source":"hook","stage":"x","conv_id":"other-secret-conv","error":"UNRELATED_LEAK"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let data_str = data.to_str().unwrap();
+
+    // `ctl dump raw` MUST still display run/ files even though advisor.jsonl does not exist yet
+    let (ok_dump, out_dump, err_dump) = run_cmd(
+        &["ctl", "--data-dir", data_str, "--conv", conv_id, "dump", "raw"],
+        &[],
+    );
+    assert!(ok_dump, "ctl dump raw failed: {err_dump}");
+    assert!(out_dump.contains("Recent raw backend runs"));
+    assert!(out_dump.contains("[REDACTED:"));
+    assert!(!out_dump.contains("custom_live_secret_9876543210"));
+
+    // `ctl diag` MUST survive non-UTF-8, scrub env/JWT secrets, and drop unrelated conv errors
+    let diag_out = tmp.path().join("diag_out");
+    let (ok_diag, _, err_diag) = run_cmd(
+        &[
+            "ctl",
+            "--data-dir",
+            data_str,
+            "--conv",
+            conv_id,
+            "diag",
+            "--out",
+            diag_out.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(ok_diag, "ctl diag failed: {err_diag}");
+    let exp_err = fs::read_to_string(diag_out.join("run/000001-42.err.stderr.log")).unwrap();
+    assert!(!exp_err.contains("custom_live_secret_9876543210"));
+    assert!(!exp_err.contains("eyJhbGci"));
+    assert!(exp_err.contains("[REDACTED:SECRET]"));
+    assert!(exp_err.contains("[REDACTED:JWT]"));
+
+    let exp_global = fs::read_to_string(diag_out.join("global-error.jsonl")).unwrap();
+    assert!(exp_global.contains("target err"));
+    assert!(exp_global.contains("global err"));
+    assert!(!exp_global.contains("UNRELATED_LEAK"));
+}
+
+#[test]
+fn ctl_gc_respects_active_env_conv_skips_symlinks_and_removes_expired_dirs() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    fs::create_dir_all(data.join("conversations")).unwrap();
+
+    let active_id = "conv-gc-active";
+    let expired_id = "conv-gc-expired";
+    let active_dir = agy_advisor::state::conversation_dir(&data, active_id);
+    let expired_dir = agy_advisor::state::conversation_dir(&data, expired_id);
+
+    let mut st_a = agy_advisor::state::State {
+        conv_id: active_id.into(),
+        ..Default::default()
+    };
+    let mut st_e = agy_advisor::state::State {
+        conv_id: expired_id.into(),
+        ..Default::default()
+    };
+    agy_advisor::state::persist_state(&active_dir, &mut st_a).unwrap();
+    agy_advisor::state::persist_state(&expired_dir, &mut st_e).unwrap();
+
+    // Plant a symlink outside conversations/ to ensure list/gc NEVER follow or delete it
+    let victim_dir = tmp.path().join("outside_victim");
+    fs::create_dir_all(&victim_dir).unwrap();
+    let mut st_v = agy_advisor::state::State {
+        conv_id: "victim".into(),
+        ..Default::default()
+    };
+    agy_advisor::state::persist_state(&victim_dir, &mut st_v).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&victim_dir, data.join("conversations/symlinked_victim")).unwrap();
+
+    // Sleep briefly so both dirs have mtime strictly < now_ms() when `--days 0` runs
+    std::thread::sleep(std::time::Duration::from_millis(25));
+
+    let (ok, out, err) = run_cmd(
+        &["ctl", "--data-dir", data.to_str().unwrap(), "gc", "--days", "0"],
+        &[("ANTIGRAVITY_CONVERSATION_ID", active_id)],
+    );
+    assert!(ok, "ctl gc failed: {err}");
+    assert!(out.contains("removed 1 conversation(s)"), "unexpected gc out: {out}");
+    assert!(active_dir.exists(), "active env conversation must be spared");
+    assert!(!expired_dir.exists(), "expired inactive conversation should be removed");
+    assert!(victim_dir.exists(), "symlink target must NEVER be touched or deleted");
+}

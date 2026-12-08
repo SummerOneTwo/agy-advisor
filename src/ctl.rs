@@ -18,8 +18,8 @@ use crate::outbox::Outbox;
 use crate::reviewer;
 use crate::safety;
 use crate::state::{
-    HealthStatus, ModelPref, State, StateLockGuard, conversation_dir, is_reviewer_running,
-    load_state, now_ms, persist_state, safe_kill_proc_group, sanitize_conv_id,
+    HealthStatus, ModelPref, ReviewerLockGuard, State, StateLockGuard, conversation_dir,
+    is_reviewer_running, load_state, now_ms, persist_state, safe_kill_proc_group, sanitize_conv_id,
     write_generation_file,
 };
 use crate::transcript;
@@ -36,13 +36,27 @@ struct ConvEntry {
 
 fn list_all_conversations(data_dir: &Path) -> Vec<ConvEntry> {
     let convs_root = data_dir.join("conversations");
+    let Ok(canon_root) = fs::canonicalize(&convs_root) else {
+        return Vec::new();
+    };
     let Ok(entries) = fs::read_dir(&convs_root) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
+        if !entry
+            .file_type()
+            .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+        {
+            continue;
+        }
         let dir = entry.path();
-        if !dir.is_dir() {
+        if fs::canonicalize(&dir)
+            .ok()
+            .and_then(|c| c.parent().map(Path::to_path_buf))
+            .as_ref()
+            != Some(&canon_root)
+        {
             continue;
         }
         let state_path = dir.join("state.json");
@@ -82,6 +96,9 @@ fn resolve_conversation(
 ) -> Result<(String, PathBuf), String> {
     if let Some(ref prefix) = target.conv {
         let p = prefix.trim();
+        if p.is_empty() {
+            return Err("--conv cannot be empty".to_string());
+        }
         let exact_dir = conversation_dir(data_dir, p);
         if exact_dir.join("state.json").exists() {
             return Ok((p.to_string(), exact_dir));
@@ -236,6 +253,7 @@ fn cmd_toggle(data_dir: &Path, target: &ConvTarget, enable: bool) -> Result<(), 
         });
         st.enabled_override = Some(enable);
         let mut kill_proc = None;
+        let mut new_gen_to_write = None;
         if enable {
             if !st.transcript_path.is_empty() {
                 let tr = PathBuf::from(&st.transcript_path);
@@ -244,11 +262,14 @@ fn cmd_toggle(data_dir: &Path, target: &ConvTarget, enable: bool) -> Result<(), 
             st.needs_context_digest = true;
         } else {
             st.generation = st.generation.saturating_add(1);
-            let new_gen = st.generation;
-            let _ = write_generation_file(&conv_dir, new_gen);
+            new_gen_to_write = Some(st.generation);
             kill_proc = st.backend_proc.take();
         }
+        // Invariant 5: persist state.json strictly BEFORE writing generation barrier!
         persist_state(&conv_dir, &mut st)?;
+        if let Some(new_gen) = new_gen_to_write {
+            let _ = write_generation_file(&conv_dir, new_gen);
+        }
         kill_proc
     };
 
@@ -267,6 +288,7 @@ fn cmd_toggle(data_dir: &Path, target: &ConvTarget, enable: bool) -> Result<(), 
 fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
     let (conv_id, conv_dir) = match resolve_conversation(data_dir, target) {
         Ok(v) => v,
+        Err(e) if target.conv.is_some() || target.latest => return Err(e),
         Err(_) => {
             // Fall back to global status when called outside any active session
             let ws = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -410,15 +432,16 @@ fn cmd_logs(
             thread::sleep(Duration::from_millis(500));
             let cur = obs::render_timeline(&conv_dir, &global_err, limit);
             if cur != last_rendered {
-                // Print newly appended lines
+                // Find longest suffix of old_lines matching prefix of new_lines so sliding windows
+                // don't reprint all `limit` lines on eviction.
                 let old_lines: Vec<&str> = last_rendered.lines().collect();
                 let new_lines: Vec<&str> = cur.lines().collect();
-                let common = old_lines
-                    .iter()
-                    .zip(new_lines.iter())
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                for line in &new_lines[common..] {
+                let max_k = old_lines.len().min(new_lines.len());
+                let overlap = (0..=max_k)
+                    .rev()
+                    .find(|&k| old_lines[old_lines.len() - k..] == new_lines[..k])
+                    .unwrap_or(0);
+                for line in &new_lines[overlap..] {
                     println!("{line}");
                 }
                 last_rendered = cur;
@@ -512,14 +535,12 @@ fn cmd_set_model(
             toml::Value::String(slug.to_string()),
             true,
         )?;
-        if allow_unlisted {
-            upsert_toml_value(
-                &path,
-                &["backends", &bid, "allow_unlisted_model"],
-                toml::Value::Boolean(true),
-                true,
-            )?;
-        }
+        upsert_toml_value(
+            &path,
+            &["backends", &bid, "allow_unlisted_model"],
+            toml::Value::Boolean(allow_unlisted),
+            true,
+        )?;
         println!("Set global [{bid}] model = {slug} ({})", path.display());
         return Ok(());
     }
@@ -532,14 +553,12 @@ fn cmd_set_model(
             toml::Value::String(slug.to_string()),
             false,
         )?;
-        if allow_unlisted {
-            upsert_toml_value(
-                &path,
-                &["backends", &bid, "allow_unlisted_model"],
-                toml::Value::Boolean(true),
-                false,
-            )?;
-        }
+        upsert_toml_value(
+            &path,
+            &["backends", &bid, "allow_unlisted_model"],
+            toml::Value::Boolean(allow_unlisted),
+            false,
+        )?;
         println!("Set workspace [{bid}] model = {slug} ({})", path.display());
         return Ok(());
     }
@@ -693,17 +712,24 @@ fn cmd_set_backend(
 fn cmd_dump(data_dir: &Path, target: &ConvTarget, show_raw: bool, limit: usize) -> Result<(), String> {
     let (conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
     let audit_path = conv_dir.join("advisor.jsonl");
-    if !audit_path.exists() {
+    if audit_path.exists() {
+        let text = fs::read_to_string(&audit_path)
+            .map_err(|e| format!("read {}: {e}", audit_path.display()))?;
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines.len().saturating_sub(limit);
+        println!(
+            "=== advisor.jsonl (last {} of {}) ===",
+            lines.len() - start,
+            lines.len()
+        );
+        for line in &lines[start..] {
+            println!("{}", safety::scrub(line));
+        }
+    } else {
         println!("No advisor audit records yet for {conv_id}.");
-        return Ok(());
-    }
-    let text = fs::read_to_string(&audit_path)
-        .map_err(|e| format!("read {}: {e}", audit_path.display()))?;
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(limit);
-    println!("=== advisor.jsonl (last {} of {}) ===", lines.len() - start, lines.len());
-    for line in &lines[start..] {
-        println!("{}", safety::scrub(line));
+        if !show_raw {
+            return Ok(());
+        }
     }
 
     if show_raw {
@@ -740,10 +766,51 @@ fn copy_scrubbed(src: &Path, dst: &Path) -> Result<(), String> {
     if !src.is_file() {
         return Ok(());
     }
-    let raw = fs::read_to_string(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+    let raw_bytes = fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+    let raw = String::from_utf8_lossy(&raw_bytes);
     let scrubbed = safety::scrub(&raw);
     let mut f = create_private_file(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
     f.write_all(scrubbed.as_bytes())
+        .map_err(|e| format!("write {}: {e}", dst.display()))?;
+    Ok(())
+}
+
+/// Filter `global-error.jsonl` to entries with no `conv_id` or matching `conv_id` /
+/// `sanitize_conv_id(conv_id)`, capped to the last 200 entries and scrubbed for secrets.
+fn copy_filtered_global_errors(src: &Path, dst: &Path, conv_id: &str) -> Result<(), String> {
+    if !src.is_file() {
+        return Ok(());
+    }
+    let raw_bytes = fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+    let raw = String::from_utf8_lossy(&raw_bytes);
+    let sanitized = sanitize_conv_id(conv_id);
+    let mut kept = Vec::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let include = match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(v) => match v.get("conv_id") {
+                None | Some(serde_json::Value::Null) => true,
+                Some(serde_json::Value::String(s)) => {
+                    s.is_empty() || s == conv_id || s == &sanitized
+                }
+                _ => false,
+            },
+            Err(_) => true,
+        };
+        if include {
+            kept.push(safety::scrub(line));
+        }
+    }
+    let start = kept.len().saturating_sub(200);
+    let mut out = String::new();
+    for line in &kept[start..] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    let mut f = create_private_file(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+    f.write_all(out.as_bytes())
         .map_err(|e| format!("write {}: {e}", dst.display()))?;
     Ok(())
 }
@@ -775,8 +842,12 @@ fn cmd_diag(data_dir: &Path, target: &ConvTarget, out_opt: Option<PathBuf>) -> R
         .and_then(|mut f| f.write_all(cfg_scrubbed.as_bytes()))
         .map_err(|e| format!("write effective_config.toml: {e}"))?;
 
-    // 3. Scrubbed state, guard, and all 4 JSONL streams
-    copy_scrubbed(&data_dir.join("global-error.jsonl"), &out_dir.join("global-error.jsonl"))?;
+    // 3. Scrubbed state, guard, and all 4 JSONL streams (global-error filtered to this conv)
+    copy_filtered_global_errors(
+        &data_dir.join("global-error.jsonl"),
+        &out_dir.join("global-error.jsonl"),
+        &conv_id,
+    )?;
     for fname in ["state.json", "guard.json", "hook.jsonl", "reviewer.jsonl", "advisor.jsonl"] {
         copy_scrubbed(&conv_dir.join(fname), &out_dir.join(fname))?;
     }
@@ -852,7 +923,28 @@ fn cmd_ask(data_dir: &Path, target: &ConvTarget, focus: Option<String>) -> Resul
 
 fn cmd_reset(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
     let (conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
+
+    // Phase 1: preempt any in-flight backend review immediately (bump generation & kill proc)
+    let proc_to_kill = {
+        let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
+        let mut st = load_state(&conv_dir)?.ok_or_else(|| {
+            format!("no advisor state exists yet for conversation '{conv_id}'")
+        })?;
+        st.generation = st.generation.saturating_add(1);
+        let new_gen = st.generation;
+        let kill_proc = st.backend_proc.take();
+        persist_state(&conv_dir, &mut st)?;
+        let _ = write_generation_file(&conv_dir, new_gen);
+        kill_proc
+    };
+    if let Some(p) = proc_to_kill {
+        let _ = safe_kill_proc_group(p);
+    }
+
+    // Phase 2: strictly follow lock hierarchy (`reviewer.lock -> state.lock`) so we cannot race
+    // with a finishing reviewer daemon overwriting guard.json or backend_session.
     let (ws, sessions_to_clean) = {
+        let _rev_lock = ReviewerLockGuard::acquire_blocking(&conv_dir, Duration::from_secs(10))?;
         let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
         let mut st = load_state(&conv_dir)?.ok_or_else(|| {
             format!("no advisor state exists yet for conversation '{conv_id}'")
@@ -895,30 +987,74 @@ fn cmd_reset(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
 
 fn cmd_gc(data_dir: &Path, days: u64) -> Result<(), String> {
     let cutoff_ms = now_ms().saturating_sub(days.saturating_mul(86_400_000));
+    let active_env_conv = env::var("ANTIGRAVITY_CONVERSATION_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let all = list_all_conversations(data_dir);
     let mut removed = 0usize;
 
     for entry in all {
-        if entry.mtime_ms >= cutoff_ms || is_reviewer_running(&entry.dir) {
+        if entry.mtime_ms >= cutoff_ms {
             continue;
         }
-        let ws = current_workspace_for_state(Some(&entry.state));
+        let dir_name = entry
+            .dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if active_env_conv
+            .as_deref()
+            .is_some_and(|ac| ac == entry.conv_id || sanitize_conv_id(ac) == dir_name)
+        {
+            continue;
+        }
+
+        // Strict lock order: `reviewer.lock -> state.lock`, then re-verify mtime under locks
+        let Ok(Some(rev_lock)) =
+            ReviewerLockGuard::try_acquire(&entry.dir, 1, Duration::from_millis(5))
+        else {
+            continue;
+        };
+
+        let to_cleanup = {
+            let Ok(_slock) = StateLockGuard::acquire(&entry.dir, Duration::from_millis(200)) else {
+                continue;
+            };
+            let state_path = entry.dir.join("state.json");
+            let fresh_mtime = fs::metadata(&state_path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            if fresh_mtime >= cutoff_ms {
+                continue;
+            }
+            let st = match load_state(&entry.dir) {
+                Ok(Some(s)) => s,
+                _ => continue,
+            };
+            let _ = fs::remove_file(&state_path);
+            (
+                current_workspace_for_state(Some(&st)),
+                [st.backend_session, st.session_to_cleanup],
+            )
+        };
+
+        let (ws, sessions) = to_cleanup;
         let loaded = Config::load(data_dir, Some(&ws));
         let env_ctx = HostEnv {
             data_dir: data_dir.to_path_buf(),
             workspace_root: ws,
             cfg: loaded.config,
         };
-        if let Some(sess) = entry.state.backend_session
-            && let Ok(be) = create_backend(&sess.backend)
-        {
-            be.end_session(&env_ctx, &sess);
+        for sess in sessions.into_iter().flatten() {
+            if let Ok(be) = create_backend(&sess.backend) {
+                be.end_session(&env_ctx, &sess);
+            }
         }
-        if let Some(sess) = entry.state.session_to_cleanup
-            && let Ok(be) = create_backend(&sess.backend)
-        {
-            be.end_session(&env_ctx, &sess);
-        }
+        drop(rev_lock);
         if fs::remove_dir_all(&entry.dir).is_ok() {
             removed += 1;
         }

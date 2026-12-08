@@ -506,13 +506,14 @@ pub fn render_run_detail(conv_dir: &Path, selector: &str) -> Result<String, Stri
                     .is_some_and(|n| n.ends_with(ext))
             })
         {
-            let content = fs::read_to_string(p).unwrap_or_default();
+            let raw_bytes = fs::read(p).unwrap_or_default();
+            let content = String::from_utf8_lossy(&raw_bytes);
             let scrubbed = safety::scrub(&content);
             let excerpt = safety::truncate_utf8_head_tail(&scrubbed, 2048, 1024);
             out.push_str(&format!(
                 "\n--- {} ({} bytes) ---\n{}\n",
                 p.display(),
-                content.len(),
+                raw_bytes.len(),
                 excerpt
             ));
         }

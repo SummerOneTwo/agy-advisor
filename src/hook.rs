@@ -10,7 +10,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::HookStage;
-use crate::config::{Config, ReviewMode, Severity, StopWait, StopWaitOn, WipConcern, resolve_data_dir};
+use crate::config::{
+    Config, ReviewMode, Severity, StopWait, StopWaitOn, WipConcern, default_plugin_dir,
+    resolve_data_dir,
+};
 use crate::delivery;
 use crate::obs::{self, HookEvent};
 use crate::outbox::{Outbox, split_by_budget};
@@ -319,6 +322,24 @@ pub fn handle_hook_input(
     }
 }
 
+/// Read the actually installed `Stop` hook timeout from `hooks.json` so Stop wait budgets can
+/// never exceed `installed_stop_timeout - 5s` even if the user raised `stop_wait` without reinstalling.
+fn read_installed_stop_timeout_secs() -> Option<u64> {
+    let plugin_root = env::var("PLUGIN_ROOT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_plugin_dir);
+    let text = std::fs::read_to_string(plugin_root.join("hooks.json")).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    v.get("agy-advisor")
+        .and_then(|a| a.get("Stop"))
+        .and_then(|s| s.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|entry| entry.get("timeout"))
+        .and_then(|t| t.as_u64())
+}
+
 /// Load existing `State` or seed a new conversation from the tail of `transcript.jsonl`.
 fn load_or_init_state(
     input: &HookInput,
@@ -329,7 +350,16 @@ fn load_or_init_state(
 ) -> Result<State, String> {
     let mut seeded = false;
     let mut st = match load_state(conv_dir)? {
-        Some(existing) => existing,
+        Some(mut existing) => {
+            if existing.transcript_path.is_empty()
+                && existing.meta.byte_offset == 0
+                && !input.transcript_path.is_empty()
+            {
+                seeded = true;
+                transcript::seed_state_from_tail(&mut existing, transcript_path)?;
+            }
+            existing
+        }
         None => {
             seeded = true;
             let mut fresh = State {
@@ -767,7 +797,7 @@ fn handle_stop(
     }
 
     let outbox = Outbox::new(conv_dir);
-    let wait_budget = cfg.effective_stop_wait_budget();
+    let wait_budget = cfg.effective_stop_wait_budget_capped(read_installed_stop_timeout_secs());
     let deadline = wait_budget.map(|d| Instant::now() + d);
     let mut enter_logs = Vec::new();
 
@@ -910,7 +940,7 @@ fn handle_stop(
     let StopPhase1::Proceed {
         fb,
         should_spawn_bg,
-        need_wait,
+        mut need_wait,
         early_zero_wait_reason,
         already_done,
     } = phase1
@@ -919,7 +949,28 @@ fn handle_stop(
     };
 
     if should_spawn_bg && !already_done && !is_reviewer_running(conv_dir) {
-        let _ = spawn_detached_reviewer(data_dir, &input.conversation_id);
+        let mut spawn_logs = Vec::new();
+        let st_snap = load_state(conv_dir).ok().flatten().unwrap_or_default();
+        match spawn_detached_reviewer(data_dir, &input.conversation_id) {
+            Ok(child_pid) => push_log(
+                &mut spawn_logs,
+                &st_snap,
+                "spawn",
+                "spawned_reviewer",
+                json!({ "child_pid": child_pid }),
+            ),
+            Err(e) => {
+                push_log(
+                    &mut spawn_logs,
+                    &st_snap,
+                    "error",
+                    "spawn_failed",
+                    json!({ "error": e }),
+                );
+                need_wait = false;
+            }
+        }
+        flush_hook_logs(conv_dir, "Stop", t0, spawn_logs);
     }
 
     let wait_start = Instant::now();

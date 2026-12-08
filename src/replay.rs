@@ -1,18 +1,26 @@
 use std::env;
 use std::fs;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use uuid::Uuid;
 
 use crate::backend::{HostEnv, ReviewOutcome, ReviewRequest, create_backend};
 use crate::config::{Config, SessionMode, ensure_private_dir, resolve_data_dir};
 use crate::context::LoadedContext;
+use crate::model;
 use crate::outbox::Outbox;
 use crate::probe::discover_local_transcripts;
 use crate::prompt::{self, UpdateRenderInput};
-use crate::state::State;
+use crate::state::{ModelPref, State};
 use crate::transcript;
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct ReplaySummary {
@@ -31,8 +39,9 @@ pub fn dry_render_single_transcript(
     cfg: &Config,
     summary: &mut ReplaySummary,
 ) -> Result<Vec<String>, String> {
-    let tmp_root = env::temp_dir().join(format!("agy-replay-{}", Uuid::new_v4().simple()));
-    let ob = Outbox::new(&tmp_root);
+    let tmp_root =
+        TempDirGuard(env::temp_dir().join(format!("agy-replay-{}", Uuid::new_v4().simple())));
+    let ob = Outbox::new(&tmp_root.0);
     let _ = ob.ensure_dirs();
 
     summary.sessions_scanned += 1;
@@ -40,18 +49,15 @@ pub fn dry_render_single_transcript(
         summary.subagents_detected += 1;
     }
 
-    // 1. Validate tail seeding on real file
     let mut seed_st = State::default();
     transcript::seed_state_from_tail(&mut seed_st, transcript_path)?;
 
-    // 2. Validate full incremental sync_transcript + dead_ranges rewind logic
     let mut st = State::default();
     let report = transcript::sync_transcript(&mut st, &ob, transcript_path)?;
     summary.total_lines += report.lines_scanned;
     summary.total_parse_errors += report.parse_errors;
     summary.total_rewinds += report.rewinds.len();
 
-    // 3. Validate batched read_batch rendering all the way to EOF (verifying 0 UTF-8 panics)
     let mut rendered_batches = Vec::new();
     let mut cursor = st.review_cursor.clone();
     loop {
@@ -69,7 +75,6 @@ pub fn dry_render_single_transcript(
         }
     }
 
-    let _ = fs::remove_dir_all(&tmp_root);
     Ok(rendered_batches)
 }
 
@@ -82,7 +87,8 @@ pub fn run_replay(
     effort_opt: Option<&str>,
 ) -> Result<(), String> {
     let data_dir = resolve_data_dir(None);
-    let cfg = Config::load(&data_dir, None).config;
+    let loaded_cfg = Config::load(&data_dir, None);
+    let cfg = &loaded_cfg.config;
 
     if scan_all_local {
         let t0 = Instant::now();
@@ -93,7 +99,7 @@ pub fn run_replay(
         }
         let mut sum = ReplaySummary::default();
         for f in &files {
-            dry_render_single_transcript(f, &cfg, &mut sum)?;
+            dry_render_single_transcript(f, cfg, &mut sum)?;
         }
         println!(
             "Dry-replay sweep complete in {:.2}s:",
@@ -118,7 +124,7 @@ pub fn run_replay(
 
     if dry_render {
         let mut sum = ReplaySummary::default();
-        let batches = dry_render_single_transcript(tr_path, &cfg, &mut sum)?;
+        let batches = dry_render_single_transcript(tr_path, cfg, &mut sum)?;
         println!(
             "Dry-render {} ({} lines, {} rewinds, {} batches, {} meaningful steps):",
             tr_path.display(),
@@ -133,10 +139,11 @@ pub fn run_replay(
         return Ok(());
     }
 
-    // Live `--transcript-only` offline evaluation inside an isolated empty TempDir (DESIGN.md §18.4)
-    let eval_root = env::temp_dir().join(format!("agy-eval-{}", Uuid::new_v4().simple()));
-    let empty_ws = eval_root.join("empty_ws");
-    let conv_dir = eval_root.join("conv");
+    // Live `--transcript-only` offline evaluation inside an isolated RAII empty TempDir (DESIGN.md §18.4)
+    let eval_root =
+        TempDirGuard(env::temp_dir().join(format!("agy-eval-{}", Uuid::new_v4().simple())));
+    let empty_ws = eval_root.0.join("empty_ws");
+    let conv_dir = eval_root.0.join("conv");
     ensure_private_dir(&empty_ws).map_err(|e| format!("create empty_ws: {e}"))?;
     ensure_private_dir(&conv_dir).map_err(|e| format!("create conv: {e}"))?;
 
@@ -153,59 +160,107 @@ pub fn run_replay(
     let ob = Outbox::new(&conv_dir);
     let _ = ob.ensure_dirs();
     let mut st = State::default();
-    transcript::sync_transcript(&mut st, &ob, tr_path)?;
-    let batch = transcript::read_batch(&st.review_cursor, &st.dead_ranges, tr_path, &eval_cfg)?;
-    let update_in = UpdateRenderInput {
-        batch: &batch,
-        is_final: true,
-        pending_notes: &[],
-        receipts: &[],
-        reconcile_note: None,
-        rewind: None,
-        digest: None,
-        ephemeral_prior_notes: &[],
-        focus: Some("Offline transcript-only evaluation replay"),
-        state: &st,
-        workspace_root: &empty_ws,
-        cfg: &eval_cfg,
-    };
-    let full_prompt = prompt::compose_full_prompt(
-        true,
-        backend.caps().verification_tools_prompt,
-        &LoadedContext::default(),
-        &update_in,
-    );
-
-    let noop_spawn = |_| {};
-    let outcome = backend.review(ReviewRequest {
-        env: &host_env,
-        conv_dir: &conv_dir,
-        run_seq: 1,
-        session: None,
-        model: model_opt.map(str::to_string),
-        effort: effort_opt.map(str::to_string),
-        prompt: &full_prompt,
-        timeout: Duration::from_secs(120),
-        expected_generation: 0,
-        on_spawn: &noop_spawn,
-    });
-    let _ = fs::remove_dir_all(&eval_root);
-
-    match outcome {
-        ReviewOutcome::Succeeded(res) => {
-            println!(
-                "Replay evaluation OK ({:.1}s, tok={}in/{}out, notes={}):",
-                res.elapsed_ms as f64 / 1000.0,
-                res.usage.input_tokens,
-                res.usage.output_tokens,
-                res.output.notes.len()
-            );
-            for n in res.output.notes {
-                println!("  - [{}] {}", n.severity.as_str(), n.note);
-            }
-            Ok(())
-        }
-        ReviewOutcome::Failed(e) => Err(format!("replay failed ({:?}): {}", e.kind, e.message)),
-        ReviewOutcome::Preempted { .. } => Err("replay unexpectedly preempted".into()),
+    if model_opt.is_some() || effort_opt.is_some() {
+        st.model_overrides.insert(
+            backend_id.to_string(),
+            ModelPref {
+                model: model_opt.map(str::to_string),
+                allow_unlisted: true,
+                effort: effort_opt.map(str::to_string),
+            },
+        );
     }
+    let resolved = model::resolve_for_backend(backend.as_ref(), &host_env, &loaded_cfg, &st);
+
+    transcript::sync_transcript(&mut st, &ob, tr_path)?;
+    let mut cursor = st.review_cursor.clone();
+    let mut run_seq = 0u64;
+    let mut total_notes = 0usize;
+    let mut total_in = 0u64;
+    let mut total_out = 0u64;
+    let t_all = Instant::now();
+    let noop_spawn = |_| {};
+
+    loop {
+        let batch = transcript::read_batch(&cursor, &st.dead_ranges, tr_path, &eval_cfg)?;
+        let advanced = batch.end_offset > cursor.byte_offset;
+        if batch.meaningful_steps > 0 {
+            run_seq += 1;
+            let is_final = !batch.capped_mid_stream;
+            let update_in = UpdateRenderInput {
+                batch: &batch,
+                is_final,
+                pending_notes: &[],
+                receipts: &[],
+                reconcile_note: None,
+                rewind: None,
+                digest: None,
+                ephemeral_prior_notes: &[],
+                focus: Some(
+                    "Offline --transcript-only evaluation replay: judge ONLY from the transcript excerpt; DO NOT inspect files on the host filesystem (they may reflect a different point in time).",
+                ),
+                state: &st,
+                workspace_root: &empty_ws,
+                cfg: &eval_cfg,
+            };
+            let full_prompt = prompt::compose_full_prompt(
+                true,
+                "NO filesystem tools (transcript-only offline replay; do not read host files)",
+                &LoadedContext::default(),
+                &update_in,
+            );
+
+            match backend.review(ReviewRequest {
+                env: &host_env,
+                conv_dir: &conv_dir,
+                run_seq,
+                session: None,
+                model: resolved.model.clone(),
+                effort: resolved.effort.clone(),
+                prompt: &full_prompt,
+                timeout: eval_cfg.backend_timeout(backend.id()),
+                expected_generation: 0,
+                on_spawn: &noop_spawn,
+            }) {
+                ReviewOutcome::Succeeded(res) => {
+                    total_in += res.usage.input_tokens;
+                    total_out += res.usage.output_tokens;
+                    total_notes += res.output.notes.len();
+                    println!(
+                        "Batch #{run_seq} OK ({:.1}s, tok={}in/{}out, notes={}):",
+                        res.elapsed_ms as f64 / 1000.0,
+                        res.usage.input_tokens,
+                        res.usage.output_tokens,
+                        res.output.notes.len()
+                    );
+                    for n in res.output.notes {
+                        println!("  - [{}] {}", n.severity.as_str(), n.note);
+                    }
+                }
+                ReviewOutcome::Failed(e) => {
+                    return Err(format!(
+                        "replay batch #{run_seq} failed ({:?}): {}",
+                        e.kind, e.message
+                    ));
+                }
+                ReviewOutcome::Preempted { .. } => {
+                    return Err(format!("replay batch #{run_seq} unexpectedly preempted"));
+                }
+            }
+        }
+        cursor = batch.next_cursor;
+        if !advanced || !batch.capped_mid_stream {
+            break;
+        }
+    }
+
+    println!(
+        "\nReplay evaluation complete ({run_seq} batches in {:.1}s, model={}, effort={}, tok={}in/{}out, total_notes={total_notes}).",
+        t_all.elapsed().as_secs_f64(),
+        resolved.model.as_deref().unwrap_or("(default)"),
+        resolved.effort.as_deref().unwrap_or("(default)"),
+        total_in,
+        total_out
+    );
+    Ok(())
 }

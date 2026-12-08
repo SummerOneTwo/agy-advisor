@@ -104,6 +104,10 @@ fn scrub_rules() -> &'static [ScrubRule] {
                 "[REDACTED:SLACK_TOKEN]",
             ),
             (
+                r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b",
+                "[REDACTED:JWT]",
+            ),
+            (
                 r"(?i)\b(Bearer\s+)[A-Za-z0-9._\-+/=]{16,}",
                 "${1}[REDACTED:BEARER]",
             ),
@@ -111,9 +115,9 @@ fn scrub_rules() -> &'static [ScrubRule] {
                 r"(https?://)([^/\s:@]{1,64}):([^@\s]{4,128})@",
                 "${1}${2}:[REDACTED:PASS]@",
             ),
-            // Handles both key=value and JSON `"api_key": "value"` / `\"api_key\": \"value\"`
+            // Handles bare AND underscore-prefixed env/JSON secrets (e.g. OPENAI_API_KEY=..., DB_PASSWORD=..., "access_token": "...")
             (
-                r#"(?i)\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|secret[_-]?key|password|experimental_bearer_token)\\?["']?\s*[:=]\s*\\?["']?)[A-Za-z0-9._\-+/=]{16,}(\\?["']?)"#,
+                r#"(?i)\b([A-Za-z0-9_]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|secret[_-]?access[_-]?key|secret[_-]?key|password|experimental_bearer_token)\\?["']?\s*[:=]\s*\\?["']?)[A-Za-z0-9._\-+/=]{12,}(\\?["']?)"#,
                 "${1}[REDACTED:SECRET]${2}",
             ),
         ];
@@ -248,9 +252,13 @@ mod tests {
     }
 
     #[test]
-    fn scrub_redacts_json_secrets_and_truncated_pem_keys() {
+    fn scrub_redacts_json_secrets_underscore_env_jwts_and_truncated_pem_keys() {
         let text = r#"{"access_token": "tok_1234567890abcdefghij", "password": "super_secret_password_99"}
-Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc
+OPENAI_API_KEY=plain_custom_gateway_key_99887766
+DB_PASSWORD=my_prod_database_pass
+AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+bare_jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c
+Authorization: Bearer rawtoken1234567890abcdef
 key=sk-proj-1234567890abcdefghijklmnop
 https://alice:supersecretpass@example.com/repo.git
 -----BEGIN RSA PRIVATE KEY-----
@@ -258,11 +266,16 @@ MIIEpAIBAAKCAQEA0123456789abcdef"#;
         let scrubbed = scrub(text);
         assert!(!scrubbed.contains("tok_1234567890"));
         assert!(!scrubbed.contains("super_secret_password_99"));
+        assert!(!scrubbed.contains("plain_custom_gateway_key"));
+        assert!(!scrubbed.contains("my_prod_database_pass"));
+        assert!(!scrubbed.contains("wJalrXUtnFEMI"));
         assert!(!scrubbed.contains("eyJhbGci"));
+        assert!(!scrubbed.contains("rawtoken1234"));
         assert!(!scrubbed.contains("sk-proj-1234"));
         assert!(!scrubbed.contains("supersecretpass"));
         assert!(!scrubbed.contains("MIIEpAIBAAKCAQEA"));
         assert!(scrubbed.contains("[REDACTED:SECRET]"));
+        assert!(scrubbed.contains("[REDACTED:JWT]"));
         assert!(scrubbed.contains("[REDACTED:PRIVATE_KEY]"));
 
         let gs = build_globset(&default_redact_globs());

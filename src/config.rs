@@ -356,6 +356,22 @@ fn sanitize_workspace_overlay(
         tbl.remove("include_reasoning");
     }
 
+    // Prevent untrusted workspace config from raising stop_wait above the user's global wait budget
+    // (which could exceed the installed hooks.json Stop timeout and trigger hard SIGKILL!)
+    if let Some(ws_sw_raw) = tbl.get("stop_wait").and_then(|v| v.as_str())
+        && let Ok(ws_sw) = StopWait::parse_str(ws_sw_raw)
+    {
+        let global_secs = global_cfg
+            .stop_wait
+            .duration()
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let ws_secs = ws_sw.duration().map(|d| d.as_secs()).unwrap_or(0);
+        if ws_secs > global_secs {
+            tbl.remove("stop_wait");
+        }
+    }
+
     if let Some(backends) = tbl.get_mut("backends").and_then(|v| v.as_table_mut()) {
         for (_name, bval) in backends.iter_mut() {
             if let Some(btbl) = bval.as_table_mut() {
@@ -446,10 +462,21 @@ impl Config {
     }
 
     pub fn effective_stop_wait_budget(&self) -> Option<Duration> {
+        self.effective_stop_wait_budget_capped(None)
+    }
+
+    /// Cap wait budget against BOTH `self.stop_hook_timeout() - 5s` AND the actually installed
+    /// `hooks.json` `Stop` timeout `- 5s` (if known), preventing hard `SIGKILL` during Stop waits.
+    pub fn effective_stop_wait_budget_capped(
+        &self,
+        installed_stop_timeout_secs: Option<u64>,
+    ) -> Option<Duration> {
         let desired = self.stop_wait.duration()?;
-        let max_safe = self
-            .stop_hook_timeout()
-            .saturating_sub(Duration::from_secs(5));
+        let effective_hook_timeout = match installed_stop_timeout_secs {
+            Some(inst) => self.stop_hook_timeout().min(Duration::from_secs(inst)),
+            None => self.stop_hook_timeout(),
+        };
+        let max_safe = effective_hook_timeout.saturating_sub(Duration::from_secs(5));
         Some(desired.min(max_safe))
     }
 

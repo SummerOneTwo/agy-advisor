@@ -679,3 +679,57 @@ fn stop_incomplete_final_review_only_continues_on_blocker_and_cards_unverified_c
     }
     wait_until_reviewer_idle(&data, conv_id, Duration::from_secs(4));
 }
+
+#[test]
+fn hook_seeds_from_tail_when_ctl_precreated_state_without_transcript_path() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(data.join("advisor.toml"), "backend = \"script\"\n").unwrap();
+    let spec = tmp.path().join("spec.json");
+    fs::write(&spec, r#"{"responses":[]}"#).unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nOld history turn 1\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Old reply 1"}"#,
+        ],
+    );
+    let tr_len = fs::metadata(&tr).unwrap().len();
+
+    let conv_id = "conv-ctl-precreated";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    // Simulate `ctl on` having pre-created state.json BEFORE the first hook runs
+    let mut st = agy_advisor::state::State {
+        conv_id: conv_id.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        enabled_override: Some(true),
+        ..Default::default()
+    };
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    // First PreInvocation MUST tail-seed to `tr_len` (not replay from 0!) while preserving enabled_override
+    let (pre_out, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "New turn"
+        }),
+    );
+    assert_eq!(pre_out, json!({}));
+
+    let reloaded = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert_eq!(reloaded.enabled_override, Some(true));
+    assert_eq!(reloaded.review_cursor.byte_offset, tr_len);
+    assert_eq!(reloaded.branch_max_step, 1);
+}
