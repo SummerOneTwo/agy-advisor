@@ -1,9 +1,14 @@
 pub mod config;
+pub mod context;
+pub mod delivery;
 pub mod guard;
 pub mod obs;
 pub mod outbox;
+pub mod prompt;
+pub mod render;
 pub mod safety;
 pub mod state;
+pub mod transcript;
 
 use std::path::PathBuf;
 

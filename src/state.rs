@@ -110,6 +110,7 @@ pub struct ReviewCursor {
     pub byte_offset: u64,
     pub line_no: u64,
     pub max_reviewed_step: i64,
+    pub in_control_turn: bool,
     pub pairing: BTreeMap<i64, ToolRef>,
 }
 
@@ -119,6 +120,7 @@ impl Default for ReviewCursor {
             byte_offset: 0,
             line_no: 0,
             max_reviewed_step: -1,
+            in_control_turn: false,
             pairing: BTreeMap::new(),
         }
     }
