@@ -66,7 +66,7 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "exit_plan_mode",
 ];
 
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + Deserialize<'de>,
     D: Deserializer<'de>,

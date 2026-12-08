@@ -523,6 +523,7 @@ pub fn sync_transcript(
             state.turn_substantive_tools = 0;
             state.turn_has_mutations = false;
             state.reviews_this_turn = 0;
+            state.final_boundary = None;
             if state.pre_counted_user_hash.as_deref() == Some(req_hash.as_str()) {
                 state.pre_counted_user_hash = None;
             } else {

@@ -36,7 +36,6 @@ pub fn match_or_clamp_effort(requested: &str, supported: &[String]) -> (String, 
         return (req_trim.to_string(), None);
     }
 
-    // 1. Exact case-insensitive match
     if let Some(exact) = supported
         .iter()
         .find(|s| s.eq_ignore_ascii_case(req_trim))
@@ -44,7 +43,6 @@ pub fn match_or_clamp_effort(requested: &str, supported: &[String]) -> (String, 
         return (exact.clone(), None);
     }
 
-    // 2. Equivalence group: off <-> none <-> no_think
     let req_rung = effort_rung(req_trim);
     if req_rung == Some(0)
         && let Some(equiv) = supported.iter().find(|s| effort_rung(s) == Some(0))
@@ -52,9 +50,8 @@ pub fn match_or_clamp_effort(requested: &str, supported: &[String]) -> (String, 
         return (equiv.clone(), None);
     }
 
-    // 3. Ordered ladder clamping (ties choose higher rung)
     if let Some(target_rung) = req_rung {
-        let mut best: Option<(&String, i32, i32)> = None; // (label, dist, rung)
+        let mut best: Option<(&String, i32, i32)> = None;
         for cand in supported {
             let Some(cand_rung) = effort_rung(cand) else {
                 continue;
@@ -75,18 +72,35 @@ pub fn match_or_clamp_effort(requested: &str, supported: &[String]) -> (String, 
         }
     }
 
-    // Unrecognized effort token: pass through verbatim
     (req_trim.to_string(), None)
 }
 
-fn is_explicit_value(opt: Option<&String>) -> Option<&str> {
-    opt.map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("inherit"))
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TierSetting {
+    Unset,
+    ExplicitInherit,
+    Value(String),
+}
+
+fn parse_tier_setting(opt: Option<&String>) -> TierSetting {
+    let Some(raw) = opt else {
+        return TierSetting::Unset;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        TierSetting::Unset
+    } else if trimmed.eq_ignore_ascii_case("inherit") {
+        TierSetting::ExplicitInherit
+    } else {
+        TierSetting::Value(trimmed.to_string())
+    }
 }
 
 /// Resolve effective `(model, effort)` for `backend` across the 4-tier per-backend hierarchy
 /// (`session -> workspace -> global -> inherit`) per DESIGN.md §8.1–§8.2.
+///
+/// Explicitly setting `"inherit"` in a higher tier (e.g. `/advisor model inherit` at session tier)
+/// overrides lower tiers and resolves directly to `backend.current_defaults()`!
 pub fn resolve_for_backend(
     backend: &dyn AdvisorBackend,
     env: &HostEnv,
@@ -111,28 +125,35 @@ pub fn resolve_for_backend(
     let defaults = backend.current_defaults(env).unwrap_or_default();
     let catalog: Vec<ModelInfo> = backend.list_models(env).unwrap_or_default();
 
-    // Determine desired model + source + allow_unlisted
+    // Determine desired model + source + allow_unlisted (respecting explicit "inherit" override!)
     let (desired_model, model_source, allow_unlisted) =
-        if let Some(m) = is_explicit_value(sess_pref.and_then(|p| p.model.as_ref())) {
-            (
-                Some(m.to_string()),
+        match parse_tier_setting(sess_pref.and_then(|p| p.model.as_ref())) {
+            TierSetting::Value(m) => (
+                Some(m),
                 "session".to_string(),
                 sess_pref.is_some_and(|p| p.allow_unlisted),
-            )
-        } else if let Some(m) = is_explicit_value(ws_model.as_ref()) {
-            (
-                Some(m.to_string()),
-                "workspace".to_string(),
-                ws_unlisted.unwrap_or(false),
-            )
-        } else if let Some(m) = is_explicit_value(gl_model.as_ref()) {
-            (
-                Some(m.to_string()),
-                "global".to_string(),
-                gl_unlisted.unwrap_or(false),
-            )
-        } else {
-            (defaults.model.clone(), "inherit".to_string(), true)
+            ),
+            TierSetting::ExplicitInherit => (defaults.model.clone(), "inherit (session)".to_string(), true),
+            TierSetting::Unset => match parse_tier_setting(ws_model.as_ref()) {
+                TierSetting::Value(m) => (
+                    Some(m),
+                    "workspace".to_string(),
+                    ws_unlisted.unwrap_or(false),
+                ),
+                TierSetting::ExplicitInherit => {
+                    (defaults.model.clone(), "inherit (workspace)".to_string(), true)
+                }
+                TierSetting::Unset => match parse_tier_setting(gl_model.as_ref()) {
+                    TierSetting::Value(m) => (
+                        Some(m),
+                        "global".to_string(),
+                        gl_unlisted.unwrap_or(false),
+                    ),
+                    TierSetting::ExplicitInherit | TierSetting::Unset => {
+                        (defaults.model.clone(), "inherit".to_string(), true)
+                    }
+                },
+            },
         };
 
     // Validate model against catalog; gracefully fall back to inherit if an old catalog model disappeared
@@ -147,7 +168,7 @@ pub fn resolve_for_backend(
     if matched_info.is_none()
         && !catalog.is_empty()
         && !allow_unlisted
-        && final_model_source != "inherit"
+        && !final_model_source.starts_with("inherit")
         && let Some(missing_slug) = desired_model
     {
         model_fallback_note = Some(format!(
@@ -160,16 +181,25 @@ pub fn resolve_for_backend(
             .and_then(|slug| catalog.iter().find(|m| m.slug == slug));
     }
 
-    // Determine desired effort + source
+    // Determine desired effort + source (respecting explicit "inherit" override!)
     let (desired_effort, effort_source) =
-        if let Some(e) = is_explicit_value(sess_pref.and_then(|p| p.effort.as_ref())) {
-            (Some(e.to_string()), "session".to_string())
-        } else if let Some(e) = is_explicit_value(ws_effort.as_ref()) {
-            (Some(e.to_string()), "workspace".to_string())
-        } else if let Some(e) = is_explicit_value(gl_effort.as_ref()) {
-            (Some(e.to_string()), "global".to_string())
-        } else {
-            (defaults.effort.clone(), "inherit".to_string())
+        match parse_tier_setting(sess_pref.and_then(|p| p.effort.as_ref())) {
+            TierSetting::Value(e) => (Some(e), "session".to_string()),
+            TierSetting::ExplicitInherit => {
+                (defaults.effort.clone(), "inherit (session)".to_string())
+            }
+            TierSetting::Unset => match parse_tier_setting(ws_effort.as_ref()) {
+                TierSetting::Value(e) => (Some(e), "workspace".to_string()),
+                TierSetting::ExplicitInherit => {
+                    (defaults.effort.clone(), "inherit (workspace)".to_string())
+                }
+                TierSetting::Unset => match parse_tier_setting(gl_effort.as_ref()) {
+                    TierSetting::Value(e) => (Some(e), "global".to_string()),
+                    TierSetting::ExplicitInherit | TierSetting::Unset => {
+                        (defaults.effort.clone(), "inherit".to_string())
+                    }
+                },
+            },
         };
 
     let (final_effort, effort_clamped_from) = match (desired_effort, matched_info) {
@@ -194,12 +224,15 @@ pub fn resolve_for_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::script::ScriptBackend;
+    use crate::state::ModelPref;
+    use std::fs;
+    use tempfile::TempDir;
 
     #[test]
     fn effort_matching_handles_no_think_aliases_and_ladder_clamping() {
         let supported = vec!["no_think".into(), "high".into(), "ultra".into()];
 
-        // Alias equivalence: off -> no_think without clamping
         assert_eq!(
             match_or_clamp_effort("off", &supported),
             ("no_think".into(), None)
@@ -208,29 +241,97 @@ mod tests {
             match_or_clamp_effort("none", &supported),
             ("no_think".into(), None)
         );
-
-        // Exact match
         assert_eq!(
             match_or_clamp_effort("ULTRA", &supported),
             ("ultra".into(), None)
         );
-
-        // Ladder clamping: medium(3) is closer to high(4) than no_think(0)
         assert_eq!(
             match_or_clamp_effort("medium", &supported),
             ("high".into(), Some("medium".into()))
         );
-
-        // Tie break: low(2) is equidistant from no_think(0) and high(4) -> picks higher rung ("high")
         assert_eq!(
             match_or_clamp_effort("low", &supported),
             ("high".into(), Some("low".into()))
         );
-
-        // xhigh(5) is equidistant from high(4) and ultra(6) -> picks higher rung ("ultra")
         assert_eq!(
             match_or_clamp_effort("xhigh", &supported),
             ("ultra".into(), Some("xhigh".into()))
         );
+    }
+
+    #[test]
+    fn four_tier_resolution_explicit_inherit_and_catalog_fallback() {
+        let data = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        fs::write(
+            data.path().join("advisor.toml"),
+            "[backends.script]\nmodel = \"script/mock-v1\"\neffort = \"ultra\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(ws.path().join(".agents")).unwrap();
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "[backends.script]\neffort = \"medium\"\n",
+        )
+        .unwrap();
+
+        let loaded = Config::load(data.path(), Some(ws.path()));
+        let env = HostEnv {
+            data_dir: data.path().to_path_buf(),
+            workspace_root: ws.path().to_path_buf(),
+            cfg: loaded.config.clone(),
+        };
+        let backend = ScriptBackend;
+
+        // Tier 2 (workspace effort="medium") overrides Tier 3 (global "ultra") and clamps to "high"
+        let mut st = State::default();
+        let r1 = resolve_for_backend(&backend, &env, &loaded, &st);
+        assert_eq!(r1.model.as_deref(), Some("script/mock-v1"));
+        assert_eq!(r1.model_source, "global");
+        assert_eq!(r1.effort.as_deref(), Some("high"));
+        assert_eq!(r1.effort_source, "workspace");
+        assert_eq!(r1.effort_clamped_from.as_deref(), Some("medium"));
+
+        // Tier 1 explicit "inherit" MUST override workspace/global!
+        st.model_overrides.insert(
+            "script".into(),
+            ModelPref {
+                model: Some("inherit".into()),
+                allow_unlisted: false,
+                effort: Some("inherit".into()),
+            },
+        );
+        let r2 = resolve_for_backend(&backend, &env, &loaded, &st);
+        assert_eq!(r2.model_source, "inherit (session)");
+        assert_eq!(r2.effort_source, "inherit (session)");
+        assert_eq!(r2.effort.as_deref(), Some("high"));
+        assert_eq!(r2.effort_clamped_from, None);
+
+        // Missing catalog model without allow_unlisted falls back cleanly to inherit
+        st.model_overrides.insert(
+            "script".into(),
+            ModelPref {
+                model: Some("gone/old-model".into()),
+                allow_unlisted: false,
+                effort: None,
+            },
+        );
+        let r3 = resolve_for_backend(&backend, &env, &loaded, &st);
+        assert_eq!(r3.model_source, "inherit (fallback)");
+        assert!(r3.model_fallback_note.is_some());
+
+        // With allow_unlisted = true, custom slug is passed through verbatim
+        st.model_overrides.insert(
+            "script".into(),
+            ModelPref {
+                model: Some("custom/unlisted".into()),
+                allow_unlisted: true,
+                effort: Some("low".into()),
+            },
+        );
+        let r4 = resolve_for_backend(&backend, &env, &loaded, &st);
+        assert_eq!(r4.model.as_deref(), Some("custom/unlisted"));
+        assert_eq!(r4.model_source, "session");
+        assert_eq!(r4.model_fallback_note, None);
     }
 }

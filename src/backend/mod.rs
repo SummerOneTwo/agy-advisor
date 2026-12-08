@@ -56,10 +56,12 @@ pub struct ReviewUsage {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ParsedModelOutput {
     #[serde(default)]
     pub retract_ids: Vec<String>,
-    #[serde(default)]
+    /// Required `"notes"` array so `{}` or arbitrary unrelated JSON objects are NEVER
+    /// silently misclassified as a clean `notes: []` review!
     pub notes: Vec<RawAdvisorNote>,
 }
 
@@ -175,13 +177,17 @@ pub fn parse_model_output_text(raw: &str) -> Result<ParsedModelOutput, String> {
         }
     }
 
-    // Scan from the last '}' backwards for a valid JSON object matching ParsedModelOutput
+    // Scan candidate '}' positions backwards so trailing prose like `fn f() {}` after a valid
+    // JSON block cannot shadow the real `{"retract_ids":...,"notes":[...]}` object.
     let bytes = trimmed.as_bytes();
-    if let Some(last_close) = bytes.iter().rposition(|&b| b == b'}') {
-        for (i, &b) in bytes[..=last_close].iter().enumerate().rev() {
-            if b == b'{'
+    for (close_idx, &cb) in bytes.iter().enumerate().rev() {
+        if cb != b'}' {
+            continue;
+        }
+        for (open_idx, &ob) in bytes[..close_idx].iter().enumerate().rev() {
+            if ob == b'{'
                 && let Ok(parsed) =
-                    serde_json::from_str::<ParsedModelOutput>(&trimmed[i..=last_close])
+                    serde_json::from_str::<ParsedModelOutput>(&trimmed[open_idx..=close_idx])
             {
                 return Ok(parsed);
             }
@@ -208,5 +214,16 @@ mod tests {
         let p2 = parse_model_output_text(fenced).unwrap();
         assert_eq!(p2.notes.len(), 1);
         assert_eq!(p2.notes[0].severity, Severity::Concern);
+
+        // Unrelated `{}` or error objects MUST be rejected, NOT silently treated as clean `notes: []`!
+        assert!(parse_model_output_text("{}").is_err());
+        assert!(parse_model_output_text(r#"{"error":"gateway down"}"#).is_err());
+        assert!(parse_model_output_text("Check fn foo() {}").is_err());
+
+        // Real JSON followed by prose containing `{}` still extracts the real payload
+        let with_trailing_braces =
+            "{\"retract_ids\":[],\"notes\":[{\"severity\":\"blocker\",\"note\":\"Bug\"}]}\nNote: fn f() {}";
+        let p3 = parse_model_output_text(with_trailing_braces).unwrap();
+        assert_eq!(p3.notes.len(), 1);
     }
 }

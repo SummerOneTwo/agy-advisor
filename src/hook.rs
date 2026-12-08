@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -9,11 +10,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::HookStage;
-use crate::config::{Config, ReviewMode, Severity, StopWait, StopWaitOn, resolve_data_dir};
+use crate::config::{Config, ReviewMode, Severity, StopWait, StopWaitOn, WipConcern, resolve_data_dir};
 use crate::delivery;
 use crate::obs::{self, HookEvent};
 use crate::outbox::{Outbox, split_by_budget};
-use crate::render::is_control_command;
+use crate::render::{deserialize_null_default, is_control_command};
 use crate::state::{
     Boundary, State, StateLockGuard, conversation_dir, is_reviewer_running, load_state, now_ms,
     persist_state, sha256_hex, write_generation_file,
@@ -27,20 +28,34 @@ const STOP_LOCK_TIMEOUT: Duration = Duration::from_millis(400);
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HookInput {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub conversation_id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub workspace_paths: Vec<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub transcript_path: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub artifact_directory_path: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub model_name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub last_user_input: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub hook_event_name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub cwd: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub invocation_num: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub initial_num_steps: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub execution_num: u64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub termination_reason: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub error: String,
     pub fully_idle: Option<bool>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub continuation_active: bool,
     pub parent_conversation_id: Option<String>,
 }
@@ -66,39 +81,37 @@ fn resolve_workspace_root(input: &HookInput) -> PathBuf {
     env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn log_hook_event(
-    conv_dir: &Path,
-    hook: &str,
+struct PendingHookLog {
+    inv: u64,
+    turn: u64,
+    generation: u64,
+    action: String,
+    reason: String,
+    detail: Value,
+}
+
+fn push_log(
+    logs: &mut Vec<PendingHookLog>,
     state: &State,
-    t0: Instant,
     action: &str,
     reason: &str,
     detail: Value,
 ) {
-    obs::log_hook(
-        conv_dir,
-        &HookEvent {
-            ts_ms: now_ms(),
-            pid: std::process::id(),
-            hook: hook.to_string(),
-            inv: state.invocation_count,
-            turn: state.human_turn_seq,
-            generation: state.generation,
-            elapsed_ms: t0.elapsed().as_millis() as u64,
-            action: action.to_string(),
-            reason: reason.to_string(),
-            detail,
-        },
-    );
+    logs.push(PendingHookLog {
+        inv: state.invocation_count,
+        turn: state.human_turn_seq,
+        generation: state.generation,
+        action: action.to_string(),
+        reason: reason.to_string(),
+        detail,
+    });
 }
 
-fn log_rewinds(conv_dir: &Path, hook: &str, state: &State, t0: Instant, report: &transcript::SyncReport) {
+fn push_rewind_logs(logs: &mut Vec<PendingHookLog>, state: &State, report: &transcript::SyncReport) {
     for rw in &report.rewinds {
-        log_hook_event(
-            conv_dir,
-            hook,
+        push_log(
+            logs,
             state,
-            t0,
             "rewind",
             "rewind_detected",
             json!({
@@ -108,6 +121,29 @@ fn log_rewinds(conv_dir: &Path, hook: &str, state: &State, t0: Instant, report: 
                 "popped_turns": rw.popped_turns,
                 "session_rotated": rw.session_rotated
             }),
+        );
+    }
+}
+
+/// Flush buffered `hook.jsonl` entries strictly AFTER `state.lock` has been released (DESIGN.md §5.1 #8).
+fn flush_hook_logs(conv_dir: &Path, hook: &str, t0: Instant, logs: Vec<PendingHookLog>) {
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let pid = std::process::id();
+    for item in logs {
+        obs::log_hook(
+            conv_dir,
+            &HookEvent {
+                ts_ms: now_ms(),
+                pid,
+                hook: hook.to_string(),
+                inv: item.inv,
+                turn: item.turn,
+                generation: item.generation,
+                elapsed_ms,
+                action: item.action,
+                reason: item.reason,
+                detail: item.detail,
+            },
         );
     }
 }
@@ -147,7 +183,6 @@ pub fn spawn_detached_reviewer(data_dir: &Path, conv_id: &str) -> Result<u32, St
         if let Ok(child) = cmd.spawn() {
             return Ok(child.id());
         }
-        // Retry without breakaway flag if Job denies breakaway
         let exe2 = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
         let mut fallback = Command::new(exe2);
         fallback
@@ -192,7 +227,10 @@ pub fn run_hook(stage: HookStage) -> Result<(), String> {
                 "hook",
                 "stdin_json_parse",
                 None,
-                &format!("{stage_name} invalid stdin JSON ({} bytes): {e}", raw_stdin.len()),
+                &format!(
+                    "{stage_name} invalid stdin JSON ({} bytes): {e}",
+                    raw_stdin.len()
+                ),
                 Vec::new(),
             );
             println!("{{}}");
@@ -261,22 +299,16 @@ pub fn handle_hook_input(
     if is_control_command(&input.last_user_input) {
         if conv_dir.exists() {
             let st = load_state(&conv_dir).ok().flatten().unwrap_or_default();
-            log_hook_event(
-                &conv_dir,
-                stage_name,
-                &st,
-                t0,
-                "skip",
-                "skip_control_turn",
-                Value::Null,
-            );
+            let mut logs = Vec::new();
+            push_log(&mut logs, &st, "skip", "skip_control_turn", Value::Null);
+            flush_hook_logs(&conv_dir, stage_name, t0, logs);
         }
         return Ok("{}".to_string());
     }
 
     match stage {
         HookStage::PreInvocation => {
-            handle_pre_invocation(input, data_dir, &conv_dir, &ws_root, &transcript_path, cfg, t0)
+            handle_pre_invocation(input, &conv_dir, &ws_root, &transcript_path, cfg, t0)
         }
         HookStage::PostInvocation => {
             handle_post_invocation(input, data_dir, &conv_dir, &ws_root, &transcript_path, cfg, t0)
@@ -287,15 +319,14 @@ pub fn handle_hook_input(
     }
 }
 
-/// Load existing `State` or seed a new conversation from the tail of `transcript.jsonl` (DESIGN.md §5.1 #5–6).
+/// Load existing `State` or seed a new conversation from the tail of `transcript.jsonl`.
 fn load_or_init_state(
     input: &HookInput,
     conv_dir: &Path,
     ws_root: &Path,
     transcript_path: &Path,
-    stage_name: &str,
-    t0: Instant,
-) -> Result<(State, bool), String> {
+    logs: &mut Vec<PendingHookLog>,
+) -> Result<State, String> {
     let mut seeded = false;
     let mut st = match load_state(conv_dir)? {
         Some(existing) => existing,
@@ -320,7 +351,6 @@ fn load_or_init_state(
         st.transcript_path = input.transcript_path.clone();
     }
 
-    // Subagent classification: prefer explicit stdin field if present, else verified step-0 signature
     if st.is_subagent.is_none() {
         if input
             .parent_conversation_id
@@ -334,11 +364,9 @@ fn load_or_init_state(
     }
 
     if seeded {
-        log_hook_event(
-            conv_dir,
-            stage_name,
+        push_log(
+            logs,
             &st,
-            t0,
             "init",
             "seed_tail",
             json!({
@@ -349,12 +377,11 @@ fn load_or_init_state(
         );
     }
 
-    Ok((st, seeded))
+    Ok(st)
 }
 
 fn handle_pre_invocation(
     input: &HookInput,
-    _data_dir: &Path,
     conv_dir: &Path,
     ws_root: &Path,
     transcript_path: &Path,
@@ -362,210 +389,263 @@ fn handle_pre_invocation(
     t0: Instant,
 ) -> Result<String, String> {
     let outbox = Outbox::new(conv_dir);
-    let _slock = StateLockGuard::acquire(conv_dir, PRE_INV_LOCK_TIMEOUT)?;
-    let (mut state, _) =
-        load_or_init_state(input, conv_dir, ws_root, transcript_path, "PreInvocation", t0)?;
+    let mut logs = Vec::new();
 
-    if state.is_subagent == Some(true) && !cfg.subagents {
-        persist_state(conv_dir, &mut state)?;
-        log_hook_event(conv_dir, "PreInvocation", &state, t0, "skip", "skip_subagent", Value::Null);
-        return Ok("{}".to_string());
-    }
+    let output = {
+        let _slock = StateLockGuard::acquire(conv_dir, PRE_INV_LOCK_TIMEOUT)?;
+        let mut state = load_or_init_state(input, conv_dir, ws_root, transcript_path, &mut logs)?;
 
-    let report = transcript::sync_transcript(&mut state, &outbox, transcript_path)?;
-    log_rewinds(conv_dir, "PreInvocation", &state, t0, &report);
+        if state.is_subagent == Some(true) && !cfg.subagents {
+            persist_state(conv_dir, &mut state)?;
+            push_log(&mut logs, &state, "skip", "skip_subagent", Value::Null);
+            "{}".to_string()
+        } else {
+            let report = transcript::sync_transcript(&mut state, &outbox, transcript_path)?;
+            push_rewind_logs(&mut logs, &state, &report);
 
-    let was_continuation = std::mem::replace(&mut state.continuation_pending, false);
-    if was_continuation {
-        state.turn_settled = false;
-    }
+            // CRITICAL: exclude rewind-invalidated IDs before selecting notes!
+            let invalidated_ids: BTreeSet<String> = report
+                .invalidated_pending
+                .iter()
+                .map(|n| n.note.id.clone())
+                .collect();
 
-    let is_fresh_exec_loop = input.invocation_num == 0 && !was_continuation;
-    if is_fresh_exec_loop {
-        state.loop_seq = state.loop_seq.saturating_add(1);
-        // Fallback when USER_INPUT line hasn't hit disk yet at PreInvocation(0)
-        let trimmed_input = input.last_user_input.trim();
-        if !state.pending_card_flush && !trimmed_input.is_empty() {
-            let in_hash = sha256_hex(trimmed_input.as_bytes());
-            if in_hash != state.last_user_input_sha256 {
-                state.human_turn_seq = state.human_turn_seq.saturating_add(1);
-                state.continuations_this_turn = 0;
-                state.auto_resume_suppressed = false;
+            let was_continuation = std::mem::replace(&mut state.continuation_pending, false);
+            if was_continuation {
                 state.turn_settled = false;
-                state.turn_substantive_tools = 0;
-                state.turn_has_mutations = false;
-                state.reviews_this_turn = 0;
-                state.pending_card_flush = true;
-                state.last_user_input_sha256 = in_hash.clone();
-                state.pre_counted_user_hash = Some(in_hash);
             }
-        }
-    }
 
-    let flush_cards_now =
-        is_fresh_exec_loop && std::mem::replace(&mut state.pending_card_flush, false);
-    let enabled = state.effective_enabled(cfg);
-
-    // When disabled: only flush leftover cards once at a fresh human turn, else no-op
-    if !enabled {
-        if flush_cards_now {
-            let cards = outbox.list_cards();
-            if !cards.is_empty() {
-                let (selected, _overflow) = split_by_budget(cards, cfg.max_notes_per_update);
-                let ids: Vec<String> = selected.iter().map(|s| s.note.id.clone()).collect();
-                for s in &selected {
-                    state.record_receipt(s.note.id.clone(), "delivered", state.branch_max_step, None);
+            let is_fresh_exec_loop = input.invocation_num == 0 && !was_continuation;
+            if is_fresh_exec_loop {
+                state.loop_seq = state.loop_seq.saturating_add(1);
+                let trimmed_input = input.last_user_input.trim();
+                if !state.pending_card_flush && !trimmed_input.is_empty() {
+                    let in_hash = sha256_hex(trimmed_input.as_bytes());
+                    if in_hash != state.last_user_input_sha256 {
+                        state.human_turn_seq = state.human_turn_seq.saturating_add(1);
+                        state.continuations_this_turn = 0;
+                        state.auto_resume_suppressed = false;
+                        state.turn_settled = false;
+                        state.turn_substantive_tools = 0;
+                        state.turn_has_mutations = false;
+                        state.reviews_this_turn = 0;
+                        state.final_boundary = None;
+                        state.pending_card_flush = true;
+                        state.last_user_input_sha256 = in_hash.clone();
+                        state.pre_counted_user_hash = Some(in_hash);
+                    }
                 }
+            }
+
+            let flush_cards_now =
+                is_fresh_exec_loop && std::mem::replace(&mut state.pending_card_flush, false);
+            let enabled = state.effective_enabled(cfg);
+
+            if !enabled {
+                if flush_cards_now {
+                    let cards = outbox.list_cards();
+                    if !cards.is_empty() {
+                        let (selected, _overflow) =
+                            split_by_budget(cards, cfg.max_notes_per_update);
+                        let ids: Vec<String> = selected.iter().map(|s| s.note.id.clone()).collect();
+                        for s in &selected {
+                            state.record_receipt(
+                                s.note.id.clone(),
+                                "delivered",
+                                state.branch_max_step,
+                                None,
+                            );
+                        }
+                        persist_state(conv_dir, &mut state)?;
+                        outbox.drop_files(&report.invalidated_pending);
+                        outbox.commit_delivered(&selected);
+                        let model_msg =
+                            delivery::render_for_model(&selected, true, state.branch_max_step);
+                        let user_md = delivery::render_for_user(&selected, state.branch_max_step);
+                        push_log(
+                            &mut logs,
+                            &state,
+                            "deliver",
+                            "delivered",
+                            json!({ "ids": ids, "channel": "dual", "disabled_flush": true }),
+                        );
+                        json!({
+                            "injectSteps": [{
+                                "systemMessage": {
+                                    "systemMessage": model_msg,
+                                    "metadata": { "user_markdown": user_md }
+                                }
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        persist_state(conv_dir, &mut state)?;
+                        outbox.drop_files(&report.invalidated_pending);
+                        push_log(&mut logs, &state, "skip", "skip_disabled", Value::Null);
+                        "{}".to_string()
+                    }
+                } else {
+                    persist_state(conv_dir, &mut state)?;
+                    outbox.drop_files(&report.invalidated_pending);
+                    push_log(&mut logs, &state, "skip", "skip_disabled", Value::Null);
+                    "{}".to_string()
+                }
+            } else {
+                state.invocation_count = state.invocation_count.saturating_add(1);
+                let ui_only = state.pending_continue_user_card.take();
+
+                let live_pending: Vec<_> = outbox
+                    .list_pending(state.generation)
+                    .into_iter()
+                    .filter(|s| !invalidated_ids.contains(&s.note.id))
+                    .collect();
+
+                let (selected, no_delivery_reason) = if flush_cards_now {
+                    let mut combined = outbox.list_cards();
+                    for p in live_pending {
+                        if p.note.severity == Severity::Blocker {
+                            combined.push(p);
+                        }
+                    }
+                    let (sel, _overflow) = split_by_budget(combined, cfg.max_notes_per_update);
+                    let reason = if sel.is_empty() {
+                        "outbox_empty"
+                    } else {
+                        "delivered"
+                    };
+                    (sel, reason)
+                } else if state.in_plan_mode {
+                    (Vec::new(), "in_plan_mode")
+                } else {
+                    let immune = state.is_immune(cfg.immune_turns);
+                    let has_live_concern = live_pending
+                        .iter()
+                        .any(|s| s.note.severity == Severity::Concern);
+                    let has_any_live = !live_pending.is_empty();
+                    let eligible: Vec<_> = live_pending
+                        .into_iter()
+                        .filter(|s| {
+                            s.note.severity == Severity::Blocker
+                                || (s.note.severity == Severity::Concern
+                                    && cfg.wip_concern == WipConcern::Steer
+                                    && !immune)
+                        })
+                        .collect();
+                    let (sel, _ovf) = split_by_budget(eligible, cfg.max_notes_per_update);
+                    let reason = if !sel.is_empty() {
+                        "delivered"
+                    } else if !has_any_live {
+                        "outbox_empty"
+                    } else if cfg.wip_concern == WipConcern::Steer && immune && has_live_concern {
+                        "immune_active"
+                    } else {
+                        "mid_turn_deferred"
+                    };
+                    (sel, reason)
+                };
+
+                let immune_started = selected
+                    .iter()
+                    .any(|s| !s.note.is_card && s.note.severity >= Severity::Concern);
+                if immune_started {
+                    state.immune_start_inv = Some(state.invocation_count);
+                }
+
+                let long_guidance = !selected.is_empty()
+                    && (state.last_boundary_guidance_loop == 0
+                        || state
+                            .loop_seq
+                            .saturating_sub(state.last_boundary_guidance_loop)
+                            >= 50);
+                if long_guidance {
+                    state.last_boundary_guidance_loop = state.loop_seq;
+                }
+
+                let selected_ids: Vec<String> = selected.iter().map(|s| s.note.id.clone()).collect();
+                for s in &selected {
+                    state.record_receipt(
+                        s.note.id.clone(),
+                        "delivered",
+                        state.branch_max_step,
+                        None,
+                    );
+                }
+
+                // Invariant 5: persist_state MUST succeed before mutating outbox files!
                 persist_state(conv_dir, &mut state)?;
                 outbox.drop_files(&report.invalidated_pending);
                 outbox.commit_delivered(&selected);
-                let model_msg = delivery::render_for_model(&selected, true, state.branch_max_step);
-                let user_md = delivery::render_for_user(&selected, state.branch_max_step);
-                log_hook_event(
-                    conv_dir,
-                    "PreInvocation",
-                    &state,
-                    t0,
-                    "deliver",
-                    "delivered",
-                    json!({ "ids": ids, "channel": "dual", "disabled_flush": true }),
+
+                let merged_user_md = delivery::join_non_empty_markdown(
+                    ui_only,
+                    delivery::render_for_user(&selected, state.branch_max_step),
                 );
-                return Ok(json!({
-                    "injectSteps": [{
-                        "systemMessage": {
-                            "systemMessage": model_msg,
-                            "metadata": { "user_markdown": user_md }
-                        }
-                    }]
-                })
-                .to_string());
+
+                if !selected.is_empty() {
+                    let model_msg =
+                        delivery::render_for_model(&selected, long_guidance, state.branch_max_step);
+                    push_log(
+                        &mut logs,
+                        &state,
+                        "deliver",
+                        "delivered",
+                        json!({
+                            "ids": selected_ids,
+                            "channel": "dual",
+                            "flush_cards_now": flush_cards_now,
+                            "immune_started": immune_started
+                        }),
+                    );
+                    json!({
+                        "injectSteps": [{
+                            "systemMessage": {
+                                "systemMessage": model_msg,
+                                "metadata": { "user_markdown": merged_user_md }
+                            }
+                        }]
+                    })
+                    .to_string()
+                } else if !merged_user_md.is_empty() {
+                    push_log(
+                        &mut logs,
+                        &state,
+                        "deliver",
+                        "delivered",
+                        json!({
+                            "ids": [],
+                            "channel": "ui_only",
+                            "flush_cards_now": flush_cards_now
+                        }),
+                    );
+                    json!({
+                        "injectSteps": [{
+                            "systemMessage": {
+                                "systemMessage": "",
+                                "metadata": { "user_markdown": merged_user_md }
+                            }
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    push_log(
+                        &mut logs,
+                        &state,
+                        "no_delivery",
+                        no_delivery_reason,
+                        json!({
+                            "flush_cards_now": flush_cards_now,
+                            "immune_left": state.immune_invocations_left(cfg.immune_turns)
+                        }),
+                    );
+                    "{}".to_string()
+                }
             }
         }
-        persist_state(conv_dir, &mut state)?;
-        outbox.drop_files(&report.invalidated_pending);
-        log_hook_event(conv_dir, "PreInvocation", &state, t0, "skip", "skip_disabled", Value::Null);
-        return Ok("{}".to_string());
-    }
-
-    state.invocation_count = state.invocation_count.saturating_add(1);
-    let ui_only = state.pending_continue_user_card.take();
-
-    let (selected, no_delivery_reason) = if flush_cards_now {
-        let (sel, _overflow) =
-            outbox.select_cards_and_blockers(state.generation, cfg.max_notes_per_update);
-        let reason = if sel.is_empty() { "outbox_empty" } else { "delivered" };
-        (sel, reason)
-    } else if state.in_plan_mode {
-        (Vec::new(), "in_plan_mode")
-    } else {
-        let sel = outbox.select_mid_turn(state.generation, &state, cfg);
-        let reason = if !sel.is_empty() {
-            "delivered"
-        } else if outbox.list_pending(state.generation).is_empty() {
-            "outbox_empty"
-        } else if state.is_immune(cfg.immune_turns) {
-            "immune_active"
-        } else {
-            "mid_turn_deferred"
-        };
-        (sel, reason)
     };
 
-    let immune_started = selected
-        .iter()
-        .any(|s| !s.note.is_card && s.note.severity >= Severity::Concern);
-    if immune_started {
-        state.immune_start_inv = Some(state.invocation_count);
-    }
-
-    let long_guidance = !selected.is_empty()
-        && (state.last_boundary_guidance_loop == 0
-            || state
-                .loop_seq
-                .saturating_sub(state.last_boundary_guidance_loop)
-                >= 50);
-    if long_guidance {
-        state.last_boundary_guidance_loop = state.loop_seq;
-    }
-
-    let selected_ids: Vec<String> = selected.iter().map(|s| s.note.id.clone()).collect();
-    for s in &selected {
-        state.record_receipt(s.note.id.clone(), "delivered", state.branch_max_step, None);
-    }
-
-    // Invariant 5: persist_state MUST succeed before mutating outbox files!
-    persist_state(conv_dir, &mut state)?;
-    outbox.drop_files(&report.invalidated_pending);
-    outbox.commit_delivered(&selected);
-
-    let merged_user_md = delivery::join_non_empty_markdown(
-        ui_only,
-        delivery::render_for_user(&selected, state.branch_max_step),
-    );
-
-    if !selected.is_empty() {
-        let model_msg = delivery::render_for_model(&selected, long_guidance, state.branch_max_step);
-        log_hook_event(
-            conv_dir,
-            "PreInvocation",
-            &state,
-            t0,
-            "deliver",
-            "delivered",
-            json!({
-                "ids": selected_ids,
-                "channel": "dual",
-                "flush_cards_now": flush_cards_now,
-                "immune_started": immune_started
-            }),
-        );
-        Ok(json!({
-            "injectSteps": [{
-                "systemMessage": {
-                    "systemMessage": model_msg,
-                    "metadata": { "user_markdown": merged_user_md }
-                }
-            }]
-        })
-        .to_string())
-    } else if !merged_user_md.is_empty() {
-        log_hook_event(
-            conv_dir,
-            "PreInvocation",
-            &state,
-            t0,
-            "deliver",
-            "delivered",
-            json!({
-                "ids": [],
-                "channel": "ui_only",
-                "flush_cards_now": flush_cards_now
-            }),
-        );
-        Ok(json!({
-            "injectSteps": [{
-                "systemMessage": {
-                    "systemMessage": "",
-                    "metadata": { "user_markdown": merged_user_md }
-                }
-            }]
-        })
-        .to_string())
-    } else {
-        log_hook_event(
-            conv_dir,
-            "PreInvocation",
-            &state,
-            t0,
-            "no_delivery",
-            no_delivery_reason,
-            json!({
-                "flush_cards_now": flush_cards_now,
-                "immune_left": state.immune_invocations_left(cfg.immune_turns)
-            }),
-        );
-        Ok("{}".to_string())
-    }
+    // Write hook.jsonl strictly AFTER releasing state.lock
+    flush_hook_logs(conv_dir, "PreInvocation", t0, logs);
+    Ok(output)
 }
 
 fn handle_post_invocation(
@@ -578,96 +658,92 @@ fn handle_post_invocation(
     t0: Instant,
 ) -> Result<String, String> {
     let outbox = Outbox::new(conv_dir);
+    let mut logs = Vec::new();
+
     let (state_snap, want_spawn, skip_reason, unreviewed_bytes) = {
         let _slock = StateLockGuard::acquire(conv_dir, POST_INV_LOCK_TIMEOUT)?;
-        let (mut state, _) =
-            load_or_init_state(input, conv_dir, ws_root, transcript_path, "PostInvocation", t0)?;
+        let mut state = load_or_init_state(input, conv_dir, ws_root, transcript_path, &mut logs)?;
 
         if state.is_subagent == Some(true) && !cfg.subagents {
             persist_state(conv_dir, &mut state)?;
-            log_hook_event(conv_dir, "PostInvocation", &state, t0, "skip", "skip_subagent", Value::Null);
-            return Ok("{}".to_string());
-        }
-
-        let report = transcript::sync_transcript(&mut state, &outbox, transcript_path)?;
-        log_rewinds(conv_dir, "PostInvocation", &state, t0, &report);
-        persist_state(conv_dir, &mut state)?;
-        outbox.drop_files(&report.invalidated_pending);
-
-        let unreviewed = state
-            .meta
-            .byte_offset
-            .saturating_sub(state.review_cursor.byte_offset);
-        let cadence_ok = state
-            .invocation_count
-            .saturating_sub(state.last_review_trigger_inv)
-            >= cfg.review_interval;
-
-        let (want, reason) = if !state.effective_enabled(cfg) {
-            (false, "skip_disabled")
-        } else if cfg.review_mode != ReviewMode::Turn {
-            (false, "review_mode_agent_end")
-        } else if unreviewed == 0 {
-            (false, "no_unreviewed_bytes")
-        } else if !cadence_ok {
-            (false, "cadence_throttled")
-        } else if state.reviews_this_turn >= cfg.max_reviews_per_turn {
-            (false, "max_reviews_per_turn_reached")
-        } else if !state.health.can_run(now_ms()) {
-            (false, "health_paused_or_halted")
+            push_log(&mut logs, &state, "skip", "skip_subagent", Value::Null);
+            (state, false, "skip_subagent", 0)
         } else {
-            (true, "want_spawn")
-        };
+            let report = transcript::sync_transcript(&mut state, &outbox, transcript_path)?;
+            push_rewind_logs(&mut logs, &state, &report);
+            persist_state(conv_dir, &mut state)?;
+            outbox.drop_files(&report.invalidated_pending);
 
-        (state, want, reason, unreviewed)
+            let unreviewed = state
+                .meta
+                .byte_offset
+                .saturating_sub(state.review_cursor.byte_offset);
+            let cadence_ok = state
+                .invocation_count
+                .saturating_sub(state.last_review_trigger_inv)
+                >= cfg.review_interval;
+
+            let (want, reason) = if !state.effective_enabled(cfg) {
+                (false, "skip_disabled")
+            } else if cfg.review_mode != ReviewMode::Turn {
+                (false, "review_mode_agent_end")
+            } else if !cfg.review_pure_chat && state.turn_substantive_tools == 0 {
+                (false, "pure_chat_skipped")
+            } else if unreviewed == 0 {
+                (false, "no_unreviewed_bytes")
+            } else if !cadence_ok {
+                (false, "cadence_throttled")
+            } else if state.reviews_this_turn >= cfg.max_reviews_per_turn {
+                (false, "max_reviews_per_turn_reached")
+            } else if !state.health.can_run(now_ms()) {
+                (false, "health_paused_or_halted")
+            } else {
+                (true, "want_spawn")
+            };
+
+            (state, want, reason, unreviewed)
+        }
     };
 
     // Strict lock ordering: probe `reviewer.lock` and spawn OUTSIDE `state.lock`!
     if want_spawn {
         if is_reviewer_running(conv_dir) {
-            log_hook_event(
-                conv_dir,
-                "PostInvocation",
+            push_log(
+                &mut logs,
                 &state_snap,
-                t0,
                 "no_spawn",
                 "reviewer_already_running",
                 json!({ "unreviewed_bytes": unreviewed_bytes }),
             );
         } else {
             match spawn_detached_reviewer(data_dir, &input.conversation_id) {
-                Ok(child_pid) => log_hook_event(
-                    conv_dir,
-                    "PostInvocation",
+                Ok(child_pid) => push_log(
+                    &mut logs,
                     &state_snap,
-                    t0,
                     "spawn",
                     "spawned_reviewer",
                     json!({ "child_pid": child_pid, "unreviewed_bytes": unreviewed_bytes }),
                 ),
-                Err(e) => log_hook_event(
-                    conv_dir,
-                    "PostInvocation",
+                Err(e) => push_log(
+                    &mut logs,
                     &state_snap,
-                    t0,
                     "error",
                     "spawn_failed",
                     json!({ "error": e }),
                 ),
             }
         }
-    } else {
-        log_hook_event(
-            conv_dir,
-            "PostInvocation",
+    } else if skip_reason != "skip_subagent" {
+        push_log(
+            &mut logs,
             &state_snap,
-            t0,
             "no_spawn",
             skip_reason,
             json!({ "unreviewed_bytes": unreviewed_bytes }),
         );
     }
 
+    flush_hook_logs(conv_dir, "PostInvocation", t0, logs);
     Ok("{}".to_string())
 }
 
@@ -683,7 +759,9 @@ fn handle_stop(
     if input.fully_idle == Some(false) {
         if conv_dir.exists() {
             let st = load_state(conv_dir).ok().flatten().unwrap_or_default();
-            log_hook_event(conv_dir, "Stop", &st, t0, "allow", "not_fully_idle", Value::Null);
+            let mut logs = Vec::new();
+            push_log(&mut logs, &st, "allow", "not_fully_idle", Value::Null);
+            flush_hook_logs(conv_dir, "Stop", t0, logs);
         }
         return Ok("{}".to_string());
     }
@@ -691,111 +769,159 @@ fn handle_stop(
     let outbox = Outbox::new(conv_dir);
     let wait_budget = cfg.effective_stop_wait_budget();
     let deadline = wait_budget.map(|d| Instant::now() + d);
+    let mut enter_logs = Vec::new();
 
-    let (fb, should_spawn_bg, need_wait, early_zero_wait_reason, already_done) = {
+    enum StopPhase1 {
+        EarlyReturn,
+        Proceed {
+            fb: Boundary,
+            should_spawn_bg: bool,
+            need_wait: bool,
+            early_zero_wait_reason: Option<&'static str>,
+            already_done: bool,
+        },
+    }
+
+    let phase1 = {
         let _slock = StateLockGuard::acquire(conv_dir, STOP_LOCK_TIMEOUT)?;
-        let (mut state, _) =
-            load_or_init_state(input, conv_dir, ws_root, transcript_path, "Stop", t0)?;
+        let mut state =
+            load_or_init_state(input, conv_dir, ws_root, transcript_path, &mut enter_logs)?;
 
         if state.is_subagent == Some(true) && !cfg.subagents {
             persist_state(conv_dir, &mut state)?;
-            log_hook_event(conv_dir, "Stop", &state, t0, "allow", "skip_subagent", Value::Null);
-            return Ok("{}".to_string());
-        }
-
-        if !state.effective_enabled(cfg) {
+            push_log(&mut enter_logs, &state, "allow", "skip_subagent", Value::Null);
+            StopPhase1::EarlyReturn
+        } else if !state.effective_enabled(cfg) {
             persist_state(conv_dir, &mut state)?;
-            log_hook_event(conv_dir, "Stop", &state, t0, "allow", "skip_disabled", Value::Null);
-            return Ok("{}".to_string());
-        }
-
-        let report = transcript::sync_transcript(&mut state, &outbox, transcript_path)?;
-        log_rewinds(conv_dir, "Stop", &state, t0, &report);
-
-        let fb = Boundary {
-            generation: state.generation,
-            transcript_size: state.transcript_size,
-        };
-        state.final_boundary = Some(fb);
-
-        if input.termination_reason != "NO_TOOL_CALL" {
-            if input.termination_reason == "USER_CANCELED" {
-                state.auto_resume_suppressed = true;
-            }
-            state.turn_settled = true;
-            let pending = outbox.list_pending(fb.generation);
-            for p in &pending {
-                state.record_receipt(p.note.id.clone(), "carded", state.branch_max_step, None);
-            }
-            persist_state(conv_dir, &mut state)?;
-            outbox.drop_files(&report.invalidated_pending);
-            outbox.move_to_cards(&pending);
-            log_hook_event(
-                conv_dir,
-                "Stop",
-                &state,
-                t0,
-                "allow",
-                "non_normal_termination",
-                json!({ "termination_reason": input.termination_reason, "carded": pending.len() }),
-            );
-            return Ok("{}".to_string());
-        }
-
-        let qualifies_for_wait = match cfg.stop_wait_on {
-            StopWaitOn::Tools => state.turn_substantive_tools > 0,
-            StopWaitOn::Mutations => state.turn_has_mutations,
-            StopWaitOn::All => true,
-        };
-        let early_reason = if !qualifies_for_wait {
-            match cfg.stop_wait_on {
-                StopWaitOn::Tools => Some("pure_chat_zero_wait"),
-                StopWaitOn::Mutations => Some("mutations_only_zero_wait"),
-                StopWaitOn::All => None,
-            }
-        } else if cfg.stop_wait == StopWait::Off {
-            Some("stop_wait_off")
-        } else if !state.health.can_run(now_ms()) {
-            Some("health_unavailable")
+            push_log(&mut enter_logs, &state, "allow", "skip_disabled", Value::Null);
+            StopPhase1::EarlyReturn
         } else {
-            None
-        };
+            let report = transcript::sync_transcript(&mut state, &outbox, transcript_path)?;
+            push_rewind_logs(&mut enter_logs, &state, &report);
 
-        let already_done = state.is_final_review_done(fb);
-        let should_spawn = (qualifies_for_wait || cfg.review_pure_chat)
-            && state.health.can_run(now_ms())
-            && !already_done;
-        let need_wait =
-            wait_budget.is_some() && qualifies_for_wait && state.health.can_run(now_ms()) && !already_done;
+            let invalidated_ids: BTreeSet<String> = report
+                .invalidated_pending
+                .iter()
+                .map(|n| n.note.id.clone())
+                .collect();
 
-        persist_state(conv_dir, &mut state)?;
-        outbox.drop_files(&report.invalidated_pending);
+            let fb = Boundary {
+                generation: state.generation,
+                transcript_size: state.transcript_size,
+            };
 
-        log_hook_event(
-            conv_dir,
-            "Stop",
-            &state,
-            t0,
-            "enter",
-            "stop_enter",
-            json!({
-                "substantive_tools": state.turn_substantive_tools,
-                "has_mutations": state.turn_has_mutations,
-                "need_wait": need_wait,
-                "should_spawn_bg": should_spawn,
-                "wait_budget_ms": wait_budget.map(|d| d.as_millis() as u64).unwrap_or(0)
-            }),
-        );
+            if input.termination_reason != "NO_TOOL_CALL" {
+                if input.termination_reason == "USER_CANCELED" {
+                    state.auto_resume_suppressed = true;
+                }
+                state.final_boundary = None;
+                state.turn_settled = true;
+                // Exclude rewind-invalidated pending notes so they are NEVER resurrected into cards/!
+                let live_pending: Vec<_> = outbox
+                    .list_pending(fb.generation)
+                    .into_iter()
+                    .filter(|p| !invalidated_ids.contains(&p.note.id))
+                    .collect();
+                for p in &live_pending {
+                    state.record_receipt(p.note.id.clone(), "carded", state.branch_max_step, None);
+                }
+                persist_state(conv_dir, &mut state)?;
+                outbox.drop_files(&report.invalidated_pending);
+                outbox.move_to_cards(&live_pending);
+                push_log(
+                    &mut enter_logs,
+                    &state,
+                    "allow",
+                    "non_normal_termination",
+                    json!({
+                        "termination_reason": input.termination_reason,
+                        "carded": live_pending.len()
+                    }),
+                );
+                StopPhase1::EarlyReturn
+            } else {
+                let qualifies_for_wait = match cfg.stop_wait_on {
+                    StopWaitOn::Tools => state.turn_substantive_tools > 0,
+                    StopWaitOn::Mutations => state.turn_has_mutations,
+                    StopWaitOn::All => true,
+                };
+                let early_reason = if !qualifies_for_wait {
+                    match cfg.stop_wait_on {
+                        StopWaitOn::Tools => Some("pure_chat_zero_wait"),
+                        StopWaitOn::Mutations => Some("mutations_only_zero_wait"),
+                        StopWaitOn::All => None,
+                    }
+                } else if cfg.stop_wait == StopWait::Off {
+                    Some("stop_wait_off")
+                } else if !state.health.can_run(now_ms()) {
+                    Some("health_unavailable")
+                } else {
+                    None
+                };
 
-        (fb, should_spawn, need_wait, early_reason, already_done)
+                let already_done = state.is_final_review_done(fb);
+                let should_spawn = (qualifies_for_wait || cfg.review_pure_chat)
+                    && state.health.can_run(now_ms())
+                    && !already_done;
+                let need_wait = wait_budget.is_some()
+                    && qualifies_for_wait
+                    && state.health.can_run(now_ms())
+                    && !already_done;
+
+                // Only arm final_boundary when a final review is actually desired; otherwise clear it
+                // so a pure-chat/zero-wait turn never leaks a stale final_boundary into the next turn!
+                if should_spawn || already_done {
+                    state.final_boundary = Some(fb);
+                } else {
+                    state.final_boundary = None;
+                }
+
+                persist_state(conv_dir, &mut state)?;
+                outbox.drop_files(&report.invalidated_pending);
+
+                push_log(
+                    &mut enter_logs,
+                    &state,
+                    "enter",
+                    "stop_enter",
+                    json!({
+                        "substantive_tools": state.turn_substantive_tools,
+                        "has_mutations": state.turn_has_mutations,
+                        "need_wait": need_wait,
+                        "should_spawn_bg": should_spawn,
+                        "wait_budget_ms": wait_budget.map(|d| d.as_millis() as u64).unwrap_or(0)
+                    }),
+                );
+
+                StopPhase1::Proceed {
+                    fb,
+                    should_spawn_bg: should_spawn,
+                    need_wait,
+                    early_zero_wait_reason: early_reason,
+                    already_done,
+                }
+            }
+        }
     };
 
-    // Spawn background reviewer outside state.lock if needed
+    // Flush Phase 1 logs outside state.lock
+    flush_hook_logs(conv_dir, "Stop", t0, enter_logs);
+
+    let StopPhase1::Proceed {
+        fb,
+        should_spawn_bg,
+        need_wait,
+        early_zero_wait_reason,
+        already_done,
+    } = phase1
+    else {
+        return Ok("{}".to_string());
+    };
+
     if should_spawn_bg && !already_done && !is_reviewer_running(conv_dir) {
         let _ = spawn_detached_reviewer(data_dir, &input.conversation_id);
     }
 
-    // Wait up to bounded budget for final review completion
     let wait_start = Instant::now();
     if need_wait
         && let Some(dl) = deadline
@@ -803,7 +929,10 @@ fn handle_stop(
         while Instant::now() < dl {
             thread::sleep(Duration::from_millis(80));
             if let Ok(Some(snap)) = load_state(conv_dir)
-                && (snap.is_final_review_done(fb) || !snap.health.can_run(now_ms()))
+                && (snap.is_final_review_done(fb)
+                    || !snap.health.can_run(now_ms())
+                    || !snap.effective_enabled(cfg)
+                    || snap.generation != fb.generation)
             {
                 break;
             }
@@ -815,120 +944,176 @@ fn handle_stop(
         0
     };
 
-    // Final Stop decision under state.lock
-    let _slock = StateLockGuard::acquire(conv_dir, STOP_LOCK_TIMEOUT)?;
-    let mut state = load_state(conv_dir)?
-        .ok_or_else(|| "state.json disappeared during Stop wait".to_string())?;
-    let done = state.is_final_review_done(fb);
-    let pend = outbox.list_pending(fb.generation);
+    let mut exit_logs = Vec::new();
+    let output = {
+        let _slock = StateLockGuard::acquire(conv_dir, STOP_LOCK_TIMEOUT)?;
+        let mut state = load_state(conv_dir)?
+            .ok_or_else(|| "state.json disappeared during Stop wait".to_string())?;
 
-    // Strict partition (DESIGN.md §5.5 & §9): when final review did NOT finish (!done),
-    // unverified concerns/nits are NEVER allowed to ride along with a blocker or trigger continue!
-    let immune = state.is_immune(cfg.immune_turns);
-    let (sendable, hold_for_cards): (Vec<_>, Vec<_>) = pend
-        .into_iter()
-        .partition(|n| n.note.severity == Severity::Blocker || (done && !immune));
-
-    let has_trigger = sendable
-        .iter()
-        .any(|n| n.note.severity >= cfg.continue_severity);
-
-    let can_continue = has_trigger
-        && !state.in_plan_mode
-        && !state.auto_resume_suppressed
-        && state.continuations_this_turn < cfg.max_continuations;
-
-    if can_continue {
-        let (sel, overflow) = split_by_budget(sendable, cfg.max_notes_per_update);
-        state.continuations_this_turn = state.continuations_this_turn.saturating_add(1);
-        state.continuation_pending = true;
-        state.turn_settled = false;
-        state.generation = state.generation.saturating_add(1);
-        let new_gen = state.generation;
-        if sel.iter().any(|n| n.note.severity >= Severity::Concern) {
-            state.immune_start_inv = Some(state.invocation_count);
-        }
-        state.pending_continue_user_card = Some(delivery::render_for_user(&sel, state.branch_max_step));
-
-        let sent_ids: Vec<String> = sel.iter().map(|s| s.note.id.clone()).collect();
-        let carded_count = hold_for_cards.len() + overflow.len();
-        for s in &sel {
-            state.record_receipt(s.note.id.clone(), "delivered_continue", state.branch_max_step, None);
-        }
-        for c in hold_for_cards.iter().chain(overflow.iter()) {
-            state.record_receipt(c.note.id.clone(), "carded", state.branch_max_step, None);
-        }
-
-        // Invariant 5: persist_state first, then write generation barrier & move outbox files!
-        if persist_state(conv_dir, &mut state).is_err() {
-            return Ok("{}".to_string());
-        }
-        let _ = write_generation_file(conv_dir, new_gen);
-        outbox.commit_delivered(&sel);
-        outbox.move_to_cards(&hold_for_cards);
-        outbox.move_to_cards(&overflow);
-
-        let reason = delivery::render_for_model(&sel, true, state.branch_max_step);
-        log_hook_event(
-            conv_dir,
-            "Stop",
-            &state,
-            t0,
-            "continue",
-            "continued_on_notes",
-            json!({
-                "waited_ms": waited_ms,
-                "final_done": done,
-                "continuations_this_turn": state.continuations_this_turn,
-                "sent_ids": sent_ids,
-                "carded_count": carded_count
-            }),
-        );
-        Ok(json!({ "decision": "continue", "reason": reason }).to_string())
-    } else {
-        let downgraded_concerns = hold_for_cards
-            .iter()
-            .filter(|n| n.note.severity == Severity::Concern)
-            .count();
-        let mut all_to_card = sendable;
-        all_to_card.extend(hold_for_cards);
-        state.turn_settled = true;
-        for c in &all_to_card {
-            state.record_receipt(c.note.id.clone(), "carded", state.branch_max_step, None);
-        }
-        let _ = persist_state(conv_dir, &mut state);
-        outbox.move_to_cards(&all_to_card);
-
-        let exit_reason = if let Some(r) = early_zero_wait_reason {
-            r
-        } else if !done && need_wait {
-            "wait_timeout_allow"
-        } else if has_trigger && state.in_plan_mode {
-            "suppressed_plan_mode"
-        } else if has_trigger && state.auto_resume_suppressed {
-            "suppressed_user_canceled"
-        } else if has_trigger && state.continuations_this_turn >= cfg.max_continuations {
-            "max_continuations_reached"
-        } else if !has_trigger && immune && downgraded_concerns > 0 {
-            "immune_suppressed_concerns"
+        // Respect concurrent `ctl off` or generation change that occurred during the Stop wait!
+        if !state.effective_enabled(cfg) {
+            push_log(
+                &mut exit_logs,
+                &state,
+                "allow",
+                "skip_disabled",
+                json!({ "waited_ms": waited_ms }),
+            );
+            "{}".to_string()
+        } else if state.generation != fb.generation {
+            push_log(
+                &mut exit_logs,
+                &state,
+                "allow",
+                "generation_changed_during_wait",
+                json!({
+                    "waited_ms": waited_ms,
+                    "expected_gen": fb.generation,
+                    "current_gen": state.generation
+                }),
+            );
+            "{}".to_string()
         } else {
-            "final_review_clean"
-        };
+            let done = state.is_final_review_done(fb);
+            let pend = outbox.list_pending(fb.generation);
 
-        log_hook_event(
-            conv_dir,
-            "Stop",
-            &state,
-            t0,
-            "allow",
-            exit_reason,
-            json!({
-                "waited_ms": waited_ms,
-                "final_done": done,
-                "downgraded_concerns": downgraded_concerns,
-                "carded_total": all_to_card.len()
-            }),
-        );
-        Ok("{}".to_string())
-    }
+            let immune = state.is_immune(cfg.immune_turns);
+            let (sendable, hold_for_cards): (Vec<_>, Vec<_>) = pend
+                .into_iter()
+                .partition(|n| n.note.severity == Severity::Blocker || (done && !immune));
+
+            let has_trigger = sendable
+                .iter()
+                .any(|n| n.note.severity >= cfg.continue_severity);
+
+            let can_continue = has_trigger
+                && !state.in_plan_mode
+                && !state.auto_resume_suppressed
+                && state.continuations_this_turn < cfg.max_continuations;
+
+            if can_continue {
+                let (sel, overflow) = split_by_budget(sendable, cfg.max_notes_per_update);
+                state.continuations_this_turn = state.continuations_this_turn.saturating_add(1);
+                state.continuation_pending = true;
+                state.turn_settled = false;
+                state.generation = state.generation.saturating_add(1);
+                let new_gen = state.generation;
+                if sel.iter().any(|n| n.note.severity >= Severity::Concern) {
+                    state.immune_start_inv = Some(state.invocation_count);
+                }
+                state.pending_continue_user_card =
+                    Some(delivery::render_for_user(&sel, state.branch_max_step));
+
+                let sent_ids: Vec<String> = sel.iter().map(|s| s.note.id.clone()).collect();
+                let carded_count = hold_for_cards.len() + overflow.len();
+                for s in &sel {
+                    state.record_receipt(
+                        s.note.id.clone(),
+                        "delivered_continue",
+                        state.branch_max_step,
+                        None,
+                    );
+                }
+                for c in hold_for_cards.iter().chain(overflow.iter()) {
+                    state.record_receipt(
+                        c.note.id.clone(),
+                        "carded",
+                        state.branch_max_step,
+                        None,
+                    );
+                }
+
+                // Invariant 5: persist_state first, then write generation barrier & move outbox files!
+                if let Err(e) = persist_state(conv_dir, &mut state) {
+                    push_log(
+                        &mut exit_logs,
+                        &state,
+                        "allow",
+                        "persist_state_failed",
+                        json!({ "error": e }),
+                    );
+                    "{}".to_string()
+                } else {
+                    let _ = write_generation_file(conv_dir, new_gen);
+                    outbox.commit_delivered(&sel);
+                    outbox.move_to_cards(&hold_for_cards);
+                    outbox.move_to_cards(&overflow);
+
+                    let reason = delivery::render_for_model(&sel, true, state.branch_max_step);
+                    push_log(
+                        &mut exit_logs,
+                        &state,
+                        "continue",
+                        "continued_on_notes",
+                        json!({
+                            "waited_ms": waited_ms,
+                            "final_done": done,
+                            "continuations_this_turn": state.continuations_this_turn,
+                            "sent_ids": sent_ids,
+                            "carded_count": carded_count
+                        }),
+                    );
+                    json!({ "decision": "continue", "reason": reason }).to_string()
+                }
+            } else {
+                let downgraded_concerns = hold_for_cards
+                    .iter()
+                    .filter(|n| n.note.severity == Severity::Concern)
+                    .count();
+                let mut all_to_card = sendable;
+                all_to_card.extend(hold_for_cards);
+                state.turn_settled = true;
+                for c in &all_to_card {
+                    state.record_receipt(
+                        c.note.id.clone(),
+                        "carded",
+                        state.branch_max_step,
+                        None,
+                    );
+                }
+                // Invariant 5: only mutate outbox if persist_state succeeded!
+                let persisted = persist_state(conv_dir, &mut state).is_ok();
+                if persisted {
+                    outbox.move_to_cards(&all_to_card);
+                }
+
+                let exit_reason = if !persisted {
+                    "persist_state_failed"
+                } else if let Some(r) = early_zero_wait_reason {
+                    r
+                } else if has_trigger && state.in_plan_mode {
+                    "suppressed_plan_mode"
+                } else if has_trigger && state.auto_resume_suppressed {
+                    "suppressed_user_canceled"
+                } else if has_trigger && state.continuations_this_turn >= cfg.max_continuations {
+                    "max_continuations_reached"
+                } else if !state.health.can_run(now_ms()) {
+                    "health_unavailable"
+                } else if !done && need_wait {
+                    "wait_timeout_allow"
+                } else if !has_trigger && immune && downgraded_concerns > 0 {
+                    "immune_suppressed_concerns"
+                } else {
+                    "final_review_clean"
+                };
+
+                push_log(
+                    &mut exit_logs,
+                    &state,
+                    "allow",
+                    exit_reason,
+                    json!({
+                        "waited_ms": waited_ms,
+                        "final_done": done,
+                        "downgraded_concerns": downgraded_concerns,
+                        "carded_total": all_to_card.len()
+                    }),
+                );
+                "{}".to_string()
+            }
+        }
+    };
+
+    flush_hook_logs(conv_dir, "Stop", t0, exit_logs);
+    Ok(output)
 }

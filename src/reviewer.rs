@@ -12,7 +12,7 @@ use crate::context;
 use crate::guard::{AdvisorEmissionGuard, GuardDecision};
 use crate::model::{self, ResolvedModelSelection};
 use crate::obs::{self, AdvisorAudit, AuditedNote, NoteDisposition};
-use crate::outbox::Outbox;
+use crate::outbox::{Outbox, OutboxNote};
 use crate::prompt::{self, UpdateRenderInput};
 use crate::safety;
 use crate::state::{
@@ -33,7 +33,6 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
     let _ = outbox.ensure_dirs();
 
     loop {
-        // Level-1 lock: 3 × 2ms micro-retry avoids transient Hook `try_lock_shared` probe window
         let Some(_rev_lock) =
             ReviewerLockGuard::try_acquire(&conv_dir, 3, Duration::from_millis(2))?
         else {
@@ -49,7 +48,6 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
             json!({ "pid": my_proc.pid }),
         );
 
-        // Reap any orphaned backend process group recorded by a previously crashed reviewer
         let stale_proc = {
             let _slock = StateLockGuard::acquire(&conv_dir, STATE_LOCK_TIMEOUT)?;
             if let Some(mut st) = load_state(&conv_dir)? {
@@ -73,6 +71,7 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
 
         let mut idle_ticks = 0u32;
         let mut transient_failures = 0u32;
+        let mut last_scanned_end_offset = 0u64;
         let exit_reason: &'static str;
 
         loop {
@@ -97,20 +96,6 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                 (!snap.workspace_root.is_empty()).then_some(ws_root.as_path()),
             );
             let cfg = &loaded_cfg.config;
-            let active_backend_id = snap.active_backend_id(cfg);
-            let backend = match create_backend(active_backend_id) {
-                Ok(b) => b,
-                Err(e) => {
-                    obs::log_reviewer(
-                        &conv_dir,
-                        "backend_init_error",
-                        "unsupported_backend",
-                        json!({ "backend": active_backend_id, "error": e }),
-                    );
-                    exit_reason = "disabled_or_unhealthy";
-                    break;
-                }
-            };
             let host_env = HostEnv {
                 data_dir: data_dir.to_path_buf(),
                 workspace_root: ws_root.clone(),
@@ -128,6 +113,28 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                 break;
             }
 
+            let active_backend_id = snap.active_backend_id(cfg);
+            let backend = match create_backend(active_backend_id) {
+                Ok(b) => b,
+                Err(e) => {
+                    // Record health failure so post-unlock double-check never spins at 100% CPU
+                    if let Ok(_slock) = StateLockGuard::acquire(&conv_dir, STATE_LOCK_TIMEOUT)
+                        && let Ok(Some(mut st)) = load_state(&conv_dir)
+                    {
+                        st.health.record_failure(now_ms(), e.clone(), false);
+                        let _ = persist_state(&conv_dir, &mut st);
+                    }
+                    obs::log_reviewer(
+                        &conv_dir,
+                        "backend_init_error",
+                        "unsupported_backend",
+                        json!({ "backend": active_backend_id, "error": e }),
+                    );
+                    exit_reason = "disabled_or_unhealthy";
+                    break;
+                }
+            };
+
             let transcript_path = PathBuf::from(&snap.transcript_path);
             let batch = transcript::read_batch(
                 &snap.review_cursor,
@@ -135,6 +142,7 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                 &transcript_path,
                 cfg,
             )?;
+            last_scanned_end_offset = batch.end_offset;
 
             let final_needed = snap.final_boundary.is_some_and(|fb| {
                 fb.generation == snap.generation && !snap.is_final_review_done(fb)
@@ -177,9 +185,38 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                         .is_some_and(|fb| batch.end_offset >= fb.transcript_size))
                     || batch.ends_with_yield_response);
 
-            // CRITICAL safeguard (§6.1): when `final_needed == true`, NEVER break early on
-            // min_batch_steps / review_mode / max_reviews_per_turn, preventing infinite re-enter loops!
+            // Prevent infinite empty-batch backend loop if final_boundary points beyond missing/truncated file
+            if final_needed
+                && !is_final
+                && batch.meaningful_steps == 0
+                && batch.end_offset == snap.review_cursor.byte_offset
+            {
+                let file_len = std::fs::metadata(&transcript_path)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let unfulfillable = !transcript_path.exists()
+                    || snap
+                        .final_boundary
+                        .is_some_and(|fb| file_len < fb.transcript_size);
+                if unfulfillable {
+                    if let Ok(_slock) = StateLockGuard::acquire(&conv_dir, STATE_LOCK_TIMEOUT)
+                        && let Ok(Some(mut st)) = load_state(&conv_dir)
+                    {
+                        st.final_boundary = None;
+                        let _ = persist_state(&conv_dir, &mut st);
+                    }
+                    exit_reason = "unfulfillable_final_boundary";
+                    break;
+                }
+                thread::sleep(IDLE_POLL_INTERVAL);
+                continue;
+            }
+
             if !is_final && !final_needed {
+                if !cfg.review_pure_chat && snap.turn_substantive_tools == 0 {
+                    exit_reason = "pure_chat_skipped";
+                    break;
+                }
                 if cfg.review_mode == ReviewMode::AgentEnd {
                     exit_reason = "review_mode_agent_end";
                     break;
@@ -192,6 +229,12 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                     exit_reason = "max_reviews_per_turn";
                     break;
                 }
+            }
+
+            // Skip pure-chat yield turns when `review_pure_chat == false` and Stop didn't request a final review
+            if !final_needed && !cfg.review_pure_chat && snap.turn_substantive_tools == 0 {
+                exit_reason = "pure_chat_skipped";
+                break;
             }
 
             obs::log_reviewer(
@@ -216,9 +259,11 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                 &host_env,
                 &loaded_cfg,
                 backend.as_ref(),
+                &snap,
                 &transcript_path,
                 &batch,
                 is_final,
+                false,
                 None,
             )?;
 
@@ -238,7 +283,13 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
         remove_heartbeat(&conv_dir);
         drop(_rev_lock);
 
-        let has_more_work = {
+        let never_reenter = matches!(
+            exit_reason,
+            "disabled_or_unhealthy" | "missing_state" | "unfulfillable_final_boundary"
+        );
+        let has_more_work = if never_reenter {
+            false
+        } else {
             let _slock = StateLockGuard::acquire(&conv_dir, STATE_LOCK_TIMEOUT)?;
             if let Some(st) = load_state(&conv_dir)? {
                 let ws_root = PathBuf::from(&st.workspace_root);
@@ -250,10 +301,17 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                 let final_pending = st.final_boundary.is_some_and(|fb| {
                     fb.generation == st.generation && !st.is_final_review_done(fb)
                 });
+                let new_bytes_arrived = st.meta.byte_offset > last_scanned_end_offset;
+                let allow_turn_reenter = exit_reason == "idle_timeout"
+                    || (matches!(
+                        exit_reason,
+                        "min_batch_steps_not_met" | "pure_chat_skipped"
+                    ) && new_bytes_arrived);
                 let new_turn_work = cfg.review_mode == ReviewMode::Turn
+                    && allow_turn_reenter
                     && st.meta.byte_offset > st.review_cursor.byte_offset
                     && st.reviews_this_turn < cfg.max_reviews_per_turn
-                    && exit_reason == "idle_timeout";
+                    && (cfg.review_pure_chat || st.turn_substantive_tools > 0);
                 st.effective_enabled(cfg)
                     && st.health.can_run(now_ms())
                     && (final_pending || new_turn_work)
@@ -276,6 +334,7 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
 }
 
 /// On-demand synchronous review triggered by `/advisor ask [focus]`.
+/// Always delivers notes into `outbox/cards/` per DESIGN.md §13.
 pub fn run_on_demand_review(
     data_dir: &Path,
     conv_id: &str,
@@ -288,15 +347,16 @@ pub fn run_on_demand_review(
     let _rev_lock = ReviewerLockGuard::acquire_blocking(&conv_dir, Duration::from_secs(60))?;
     touch_heartbeat(&conv_dir);
 
-    let snap = {
+    let (snap, stale_sess) = {
         let _slock = StateLockGuard::acquire(&conv_dir, STATE_LOCK_TIMEOUT)?;
         let mut st = load_state(&conv_dir)?
             .ok_or_else(|| "no advisor state found for this conversation yet".to_string())?;
         let transcript_path = PathBuf::from(&st.transcript_path);
         let report = transcript::sync_transcript(&mut st, &outbox, &transcript_path)?;
+        let to_clean = st.session_to_cleanup.take();
         persist_state(&conv_dir, &mut st)?;
         outbox.drop_files(&report.invalidated_pending);
-        st
+        (st, to_clean)
     };
 
     let ws_root = PathBuf::from(&snap.workspace_root);
@@ -305,12 +365,18 @@ pub fn run_on_demand_review(
         (!snap.workspace_root.is_empty()).then_some(ws_root.as_path()),
     );
     let cfg = &loaded_cfg.config;
-    let backend = create_backend(snap.active_backend_id(cfg))?;
     let host_env = HostEnv {
         data_dir: data_dir.to_path_buf(),
         workspace_root: ws_root,
         cfg: cfg.clone(),
     };
+    if let Some(old) = stale_sess
+        && let Ok(old_be) = create_backend(&old.backend)
+    {
+        old_be.end_session(&host_env, &old);
+    }
+
+    let backend = create_backend(snap.active_backend_id(cfg))?;
     let transcript_path = PathBuf::from(&snap.transcript_path);
     let batch = transcript::read_batch(
         &snap.review_cursor,
@@ -325,8 +391,10 @@ pub fn run_on_demand_review(
         &host_env,
         &loaded_cfg,
         backend.as_ref(),
+        &snap,
         &transcript_path,
         &batch,
+        true,
         true,
         focus,
     )?;
@@ -341,9 +409,11 @@ fn execute_single_review(
     host_env: &HostEnv,
     loaded_cfg: &crate::config::LoadedConfig,
     backend: &dyn AdvisorBackend,
+    state_snap: &State,
     transcript_path: &Path,
     batch: &TranscriptBatch,
     is_final: bool,
+    force_cards: bool,
     focus: Option<&str>,
 ) -> Result<bool, String> {
     let audit = execute_single_review_returning_audit(
@@ -352,9 +422,11 @@ fn execute_single_review(
         host_env,
         loaded_cfg,
         backend,
+        state_snap,
         transcript_path,
         batch,
         is_final,
+        force_cards,
         focus,
     )?;
     Ok(audit.outcome == "failed")
@@ -381,42 +453,60 @@ fn execute_single_review_returning_audit(
     host_env: &HostEnv,
     loaded_cfg: &crate::config::LoadedConfig,
     backend: &dyn AdvisorBackend,
+    state_snap: &State,
     transcript_path: &Path,
     batch: &TranscriptBatch,
     is_final: bool,
+    force_cards: bool,
     focus: Option<&str>,
 ) -> Result<AdvisorAudit, String> {
     let cfg = &host_env.cfg;
+    let caps = backend.caps();
+
+    // Resolve model & effort OUTSIDE `state.lock` (Invariant 6: never spawn `codex debug models` under state.lock!)
+    let resolved_model = model::resolve_for_backend(backend, host_env, loaded_cfg, state_snap);
 
     // Step 1: Take snapshot & pop causal signals under state.lock
-    let prep = {
+    let (prep, pre_cleanup_session) = {
         let _slock = StateLockGuard::acquire(conv_dir, STATE_LOCK_TIMEOUT)?;
         let mut st = load_state(conv_dir)?
             .ok_or_else(|| "state.json disappeared during review".to_string())?;
 
-        // Apply deferred guard reset if Hook triggered a large rewind rotation
         if std::mem::replace(&mut st.needs_guard_reset, false) {
             let mut g = AdvisorEmissionGuard::load(conv_dir);
             g.reset();
             let _ = g.save(conv_dir);
         }
 
-        // Rotate session if active backend changed since last session
-        if let Some(ref sess) = st.backend_session
-            && sess.backend != backend.id()
-        {
-            let old = st.backend_session.take();
-            st.session_to_cleanup = old;
+        // Rotate session on backend switch OR on model/effort switch when backend cannot hot-switch
+        let should_rotate = st.backend_session.as_ref().and_then(|sess| {
+            if sess.backend != backend.id() {
+                Some("backend_switch")
+            } else if !caps.model_switch_on_resume && sess.model != resolved_model.model {
+                Some("model_switch_no_hot_resume")
+            } else if !caps.effort_switch_on_resume && sess.effort != resolved_model.effort {
+                Some("effort_switch_no_hot_resume")
+            } else {
+                None
+            }
+        });
+        let mut pre_cleanup = st.session_to_cleanup.take();
+        if let Some(reason) = should_rotate {
+            if let Some(old) = st.backend_session.take() {
+                pre_cleanup = Some(old);
+            }
+            let mut g = AdvisorEmissionGuard::load(conv_dir);
+            g.reset();
+            let _ = g.save(conv_dir);
             st.needs_context_digest = true;
             obs::log_reviewer(
                 conv_dir,
                 "session_rotate",
-                "model_or_backend_switch",
-                json!({ "new_backend": backend.id() }),
+                reason,
+                json!({ "backend": backend.id() }),
             );
         }
 
-        let resolved_model = model::resolve_for_backend(backend, host_env, loaded_cfg, &st);
         let expected_gen = st.generation;
         let expected_b_epoch = st.branch_epoch;
         st.last_review_trigger_inv = st.invocation_count;
@@ -434,20 +524,30 @@ fn execute_single_review_returning_audit(
         let session_before = st.backend_session.clone();
 
         persist_state(conv_dir, &mut st)?;
-        PreparedTurn {
-            expected_gen,
-            expected_b_epoch,
-            run_seq,
-            pending_notes,
-            receipts,
-            reconcile,
-            rewind,
-            want_digest,
-            session_before,
-            resolved_model,
-            state_snapshot: st,
-        }
+        (
+            PreparedTurn {
+                expected_gen,
+                expected_b_epoch,
+                run_seq,
+                pending_notes,
+                receipts,
+                reconcile,
+                rewind,
+                want_digest,
+                session_before,
+                resolved_model,
+                state_snapshot: st,
+            },
+            pre_cleanup,
+        )
     };
+
+    // Clean up any rotated session OUTSIDE state.lock BEFORE invoking the backend
+    if let Some(old_sess) = pre_cleanup_session
+        && let Ok(old_be) = create_backend(&old_sess.backend)
+    {
+        old_be.end_session(host_env, &old_sess);
+    }
 
     // Step 2: Compose prompt outside state.lock
     let is_ephemeral =
@@ -502,7 +602,7 @@ fn execute_single_review_returning_audit(
 
     let full_prompt = prompt::compose_full_prompt(
         is_fresh_session,
-        backend.caps().verification_tools_prompt,
+        caps.verification_tools_prompt,
         &loaded_ctx,
         &update_in,
     );
@@ -558,15 +658,16 @@ fn execute_single_review_returning_audit(
         on_spawn: &on_spawn,
     });
 
-    // Step 4: Commit outcome atomically under state.lock
-    let (audit, session_to_clean_now) = {
+    // Step 4: Commit state atomically under state.lock, strictly obeying Invariant 5
+    // (persist guard.json + state.json FIRST, then apply all outbox enqueues/retracts!).
+    let (audit, sessions_to_clean_now) = {
         let _slock = StateLockGuard::acquire(conv_dir, STATE_LOCK_TIMEOUT)?;
         let mut st = load_state(conv_dir)?
             .ok_or_else(|| "state.json disappeared after backend review".to_string())?;
         st.backend_proc = None;
         let mut guard = AdvisorEmissionGuard::load(conv_dir);
 
-        let (audit, retract_ids_to_unlink) = apply_outcome(
+        let plan = apply_outcome(
             conv_dir,
             &mut st,
             &mut guard,
@@ -575,32 +676,42 @@ fn execute_single_review_returning_audit(
             &prep,
             batch,
             is_final,
+            force_cards,
             &full_prompt,
             backend.id(),
             &model_label,
             &effort_label,
             cfg,
-        )?;
+        );
 
+        let mut cleanup_list = plan.extra_sessions_to_cleanup;
+        if let Some(s) = st.session_to_cleanup.take() {
+            cleanup_list.push(s);
+        }
+
+        // Phase 1: persist guard.json & state.json atomically BEFORE mutating outbox!
         guard.save(conv_dir)?;
         persist_state(conv_dir, &mut st)?;
 
-        // Phase 2 outbox unlink of retracted notes strictly AFTER persist_state succeeds
-        if !retract_ids_to_unlink.is_empty() {
-            let _ = outbox.retract_by_ids(prep.expected_gen, &retract_ids_to_unlink);
+        // Phase 2: apply all outbox writes/retracts while still holding state.lock so any
+        // waking Stop hook acquires state.lock AFTER all outbox files are visible on disk!
+        for n in &plan.pending_to_enqueue {
+            let _ = outbox.enqueue_pending(n);
+        }
+        for n in &plan.cards_to_enqueue {
+            let _ = outbox.enqueue_card(n);
+        }
+        if !plan.retract_ids_to_unlink.is_empty() {
+            let _ = outbox.retract_by_ids(prep.expected_gen, &plan.retract_ids_to_unlink);
         }
 
-        let to_clean = st.session_to_cleanup.take();
-        if to_clean.is_some() {
-            let _ = persist_state(conv_dir, &mut st);
-        }
-        (audit, to_clean)
+        (plan.audit, cleanup_list)
     };
 
-    if let Some(old_sess) = session_to_clean_now
-        && let Ok(old_be) = create_backend(&old_sess.backend)
-    {
-        old_be.end_session(host_env, &old_sess);
+    for old_sess in sessions_to_clean_now {
+        if let Ok(old_be) = create_backend(&old_sess.backend) {
+            old_be.end_session(host_env, &old_sess);
+        }
     }
 
     obs::log_reviewer(
@@ -623,7 +734,7 @@ fn execute_single_review_returning_audit(
     Ok(audit)
 }
 
-fn restore_unconsumed_signals(state: &mut State, prep: &PreparedTurn) {
+fn restore_unconsumed_signals(state: &mut State, prep: &PreparedTurn, restore_reconcile: bool) {
     if !prep.receipts.is_empty() {
         let mut combined = prep.receipts.clone();
         combined.extend(std::mem::take(&mut state.receipts));
@@ -640,9 +751,48 @@ fn restore_unconsumed_signals(state: &mut State, prep: &PreparedTurn) {
             .unwrap_or(rw.to_step);
         state.rewind = Some(Rewind { to_step: merged });
     }
+    if restore_reconcile
+        && state.reconcile_note.is_none()
+        && let Some(ref rec) = prep.reconcile
+    {
+        state.reconcile_note = Some(rec.clone());
+    }
     if prep.want_digest {
         state.needs_context_digest = true;
     }
+}
+
+/// Safely adopt `res_session` ONLY if a concurrent large rewind did not already invalidate/schedule
+/// cleanup for the session while this batch was in flight (prevents resurrecting a deleted thread!).
+fn adopt_session_unless_invalidated(
+    state: &mut State,
+    res_session: Option<crate::state::SessionHandle>,
+    extra_cleanup: &mut Vec<crate::state::SessionHandle>,
+) {
+    let invalidated_mid_flight = state.needs_guard_reset
+        || state.session_to_cleanup.is_some()
+            && state.backend_session.is_none();
+    if invalidated_mid_flight {
+        if let Some(s) = res_session {
+            let already_queued = state
+                .session_to_cleanup
+                .as_ref()
+                .is_some_and(|c| c.session_id == s.session_id);
+            if !already_queued {
+                extra_cleanup.push(s);
+            }
+        }
+    } else {
+        state.backend_session = res_session;
+    }
+}
+
+struct OutcomePlan {
+    audit: AdvisorAudit,
+    pending_to_enqueue: Vec<OutboxNote>,
+    cards_to_enqueue: Vec<OutboxNote>,
+    retract_ids_to_unlink: Vec<String>,
+    extra_sessions_to_cleanup: Vec<crate::state::SessionHandle>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -655,34 +805,41 @@ fn apply_outcome(
     prep: &PreparedTurn,
     batch: &TranscriptBatch,
     is_final: bool,
+    force_cards: bool,
     prompt_text: &str,
     backend_id: &str,
     model_label: &str,
     effort_label: &str,
     cfg: &Config,
-) -> Result<(AdvisorAudit, Vec<String>), String> {
-    let mut audit = AdvisorAudit {
-        ts_ms: now_ms(),
-        pid: std::process::id(),
-        run_id: String::new(),
-        backend: backend_id.to_string(),
-        model: model_label.to_string(),
-        effort: effort_label.to_string(),
-        effort_clamped_from: prep.resolved_model.effort_clamped_from.clone(),
-        turn: state.human_turn_seq,
-        generation: prep.expected_gen,
-        step_first: batch.first_step,
-        step_last: batch.last_step,
-        is_final,
-        outcome: String::new(),
-        elapsed_ms: 0,
-        readonly_tools: 0,
-        input_tokens: 0,
-        cached_tokens: 0,
-        output_tokens: 0,
-        retracted_ids: Vec::new(),
-        raw_notes: Vec::new(),
-        error: None,
+) -> OutcomePlan {
+    let mut plan = OutcomePlan {
+        audit: AdvisorAudit {
+            ts_ms: now_ms(),
+            pid: std::process::id(),
+            run_id: String::new(),
+            backend: backend_id.to_string(),
+            model: model_label.to_string(),
+            effort: effort_label.to_string(),
+            effort_clamped_from: prep.resolved_model.effort_clamped_from.clone(),
+            turn: state.human_turn_seq,
+            generation: prep.expected_gen,
+            step_first: batch.first_step,
+            step_last: batch.last_step,
+            is_final,
+            outcome: String::new(),
+            elapsed_ms: 0,
+            readonly_tools: 0,
+            input_tokens: 0,
+            cached_tokens: 0,
+            output_tokens: 0,
+            retracted_ids: Vec::new(),
+            raw_notes: Vec::new(),
+            error: None,
+        },
+        pending_to_enqueue: Vec::new(),
+        cards_to_enqueue: Vec::new(),
+        retract_ids_to_unlink: Vec::new(),
+        extra_sessions_to_cleanup: Vec::new(),
     };
 
     match outcome {
@@ -691,13 +848,13 @@ fn apply_outcome(
             killed_mid_flight,
             elapsed_ms,
         } => {
-            audit.run_id = run_id;
-            audit.outcome = "preempted".into();
-            audit.elapsed_ms = elapsed_ms;
-            restore_unconsumed_signals(state, prep);
+            plan.audit.run_id = run_id;
+            plan.audit.outcome = "preempted".into();
+            plan.audit.elapsed_ms = elapsed_ms;
+            restore_unconsumed_signals(state, prep, !killed_mid_flight);
             if killed_mid_flight {
                 if let Some(old) = state.backend_session.take() {
-                    state.session_to_cleanup = Some(old);
+                    plan.extra_sessions_to_cleanup.push(old);
                 }
                 guard.reset();
                 state.needs_context_digest = true;
@@ -708,37 +865,39 @@ fn apply_outcome(
                     batch.first_step, batch.last_step
                 ));
             }
-            Ok((audit, Vec::new()))
+            plan
         }
         ReviewOutcome::Failed(err) => {
-            audit.run_id = err.run_id;
-            audit.outcome = "failed".into();
-            audit.elapsed_ms = err.elapsed_ms;
-            audit.error = Some(err.message.clone());
-            restore_unconsumed_signals(state, prep);
+            plan.audit.run_id = err.run_id;
+            plan.audit.outcome = "failed".into();
+            plan.audit.elapsed_ms = err.elapsed_ms;
+            plan.audit.error = Some(err.message.clone());
+
+            let rotate = err.kind == ReviewErrorKind::SessionInvalidOrOverflow;
+            restore_unconsumed_signals(state, prep, !rotate);
 
             let is_rate_limit = err.kind == ReviewErrorKind::RateLimit;
             state
                 .health
                 .record_failure(now_ms(), err.message.clone(), is_rate_limit);
 
-            if err.kind == ReviewErrorKind::SessionInvalidOrOverflow {
+            if rotate {
                 if let Some(old) = state.backend_session.take() {
-                    state.session_to_cleanup = Some(old);
+                    plan.extra_sessions_to_cleanup.push(old);
                 }
                 guard.reset();
                 state.needs_context_digest = true;
                 obs::log_reviewer(conv_dir, "session_rotate", "context_overflow", json!({}));
             }
-            Ok((audit, Vec::new()))
+            plan
         }
         ReviewOutcome::Succeeded(res) => {
-            audit.run_id = res.run_id.clone();
-            audit.elapsed_ms = res.elapsed_ms;
-            audit.readonly_tools = res.usage.readonly_tools;
-            audit.input_tokens = res.usage.input_tokens;
-            audit.cached_tokens = res.usage.cached_tokens;
-            audit.output_tokens = res.usage.output_tokens;
+            plan.audit.run_id = res.run_id.clone();
+            plan.audit.elapsed_ms = res.elapsed_ms;
+            plan.audit.readonly_tools = res.usage.readonly_tools;
+            plan.audit.input_tokens = res.usage.input_tokens;
+            plan.audit.cached_tokens = res.usage.cached_tokens;
+            plan.audit.output_tokens = res.usage.output_tokens;
 
             state.usage.total_reviews = state.usage.total_reviews.saturating_add(1);
             state.usage.input_tokens = state
@@ -756,14 +915,18 @@ fn apply_outcome(
 
             // Case 1: Generation changed concurrently (Stop -> continue or ctl off)
             if state.generation != prep.expected_gen {
-                audit.outcome = "discarded_stale_generation".into();
-                state.backend_session = res.session;
+                plan.audit.outcome = "discarded_stale_generation".into();
+                adopt_session_unless_invalidated(
+                    state,
+                    res.session,
+                    &mut plan.extra_sessions_to_cleanup,
+                );
                 state.reconcile_note = Some(format!(
                     "Your prior reply for steps {}–{} was discarded due to a concurrent continuation (gen {} -> {}); re-raise any issue that still holds.",
                     batch.first_step, batch.last_step, prep.expected_gen, state.generation
                 ));
                 for n in res.output.notes {
-                    audit.raw_notes.push(AuditedNote {
+                    plan.audit.raw_notes.push(AuditedNote {
                         severity: n.severity,
                         note_preview: safety::truncate_utf8(&n.note, 140).to_string(),
                         disposition: NoteDisposition::DiscardedStaleGeneration {
@@ -772,27 +935,31 @@ fn apply_outcome(
                         },
                     });
                 }
-                return Ok((audit, Vec::new()));
+                return plan;
             }
 
-            // Case 2: Rewind occurred while batch was in-flight and overlaps dead_ranges:
-            // keep warm session alive, discard potentially polluted notes, leave cursor to re-read clean prefix!
-            if state.branch_epoch != prep.expected_b_epoch
-                && let Some(dr) =
-                    state.first_intersecting_dead_range(batch.start_offset, batch.end_offset)
-            {
-                audit.outcome = "discarded_dead_branch_overlap".into();
-                state.backend_session = res.session;
-                if dr.start <= batch.start_offset && state.review_cursor.byte_offset < dr.end {
-                    // Pure dead-branch batch: skip directly past dead range end
-                    state.review_cursor.byte_offset = dr.end;
-                }
+            // Case 2: Rewind occurred while batch was in-flight and overlaps dead_ranges OR
+            // crossed tail-seed boundary (advancing review_cursor ahead of batch.start_offset):
+            // keep warm session (unless large-rewind invalidated it), discard notes, and leave
+            // review_cursor untouched so the next read_batch skips dead_ranges with exact line_no!
+            let overlapped_rewind = state.branch_epoch != prep.expected_b_epoch
+                && (state
+                    .first_intersecting_dead_range(batch.start_offset, batch.end_offset)
+                    .is_some()
+                    || state.review_cursor.byte_offset > batch.start_offset);
+            if overlapped_rewind {
+                plan.audit.outcome = "discarded_dead_branch_overlap".into();
+                adopt_session_unless_invalidated(
+                    state,
+                    res.session,
+                    &mut plan.extra_sessions_to_cleanup,
+                );
                 state.reconcile_note = Some(
                     "Your prior batch overlapped steps discarded by a user rewind; its notes were dropped. Only review the live steps that follow."
                         .to_string(),
                 );
                 for n in res.output.notes {
-                    audit.raw_notes.push(AuditedNote {
+                    plan.audit.raw_notes.push(AuditedNote {
                         severity: n.severity,
                         note_preview: safety::truncate_utf8(&n.note, 140).to_string(),
                         disposition: NoteDisposition::DiscardedDeadBranchOverlap {
@@ -801,18 +968,18 @@ fn apply_outcome(
                         },
                     });
                 }
-                return Ok((audit, Vec::new()));
+                return plan;
             }
 
             // Case 3: Output-only quarantine check across all returned notes (DESIGN.md §10.3)
             if let Some((_bad_note, rule)) = res.output.notes.iter().find_map(|n| {
                 safety::check_output_only_quarantine(&n.note, prompt_text).map(|r| (n, r))
             }) {
-                audit.outcome = "quarantined".into();
-                audit.error = Some(format!("output-only quarantine matched rule: {rule}"));
+                plan.audit.outcome = "quarantined".into();
+                plan.audit.error = Some(format!("output-only quarantine matched rule: {rule}"));
                 obs::mark_run_as_fault(&conv_dir.join("run"), &res.run_id);
                 for n in res.output.notes {
-                    audit.raw_notes.push(AuditedNote {
+                    plan.audit.raw_notes.push(AuditedNote {
                         severity: n.severity,
                         note_preview: safety::truncate_utf8(&n.note, 140).to_string(),
                         disposition: NoteDisposition::QuarantinedOutputOnly {
@@ -822,7 +989,7 @@ fn apply_outcome(
                 }
 
                 if let Some(old) = state.backend_session.take().or(res.session) {
-                    state.session_to_cleanup = Some(old);
+                    plan.extra_sessions_to_cleanup.push(old);
                 }
                 guard.reset();
                 state.needs_context_digest = true;
@@ -834,7 +1001,6 @@ fn apply_outcome(
                     json!({ "rule": rule, "consecutive": state.consecutive_quarantines }),
                 );
 
-                // After 2 consecutive quarantines on the same batch, advance cursor to avoid infinite loop
                 if state.consecutive_quarantines >= 2 {
                     state.consecutive_quarantines = 0;
                     state.review_cursor = batch.next_cursor.clone();
@@ -846,24 +1012,27 @@ fn apply_outcome(
                         });
                     }
                 }
-                return Ok((audit, Vec::new()));
+                return plan;
             }
 
-            // Case 4: Valid review batch -> commit retract_ids, guard, outbox, cursor, and rotation checks
+            // Case 4: Valid review batch -> stage outbox mutations (executed AFTER persist_state!)
             state.consecutive_quarantines = 0;
             state.health.record_success();
-            state.backend_session = res.session;
-            audit.outcome = "succeeded".into();
+            adopt_session_unless_invalidated(
+                state,
+                res.session,
+                &mut plan.extra_sessions_to_cleanup,
+            );
+            plan.audit.outcome = "succeeded".into();
 
             let pending_now = outbox.list_pending(prep.expected_gen);
-            let mut valid_retracts = Vec::new();
             for rid in &res.output.retract_ids {
                 if pending_now.iter().any(|p| &p.note.id == rid) {
-                    valid_retracts.push(rid.clone());
+                    plan.retract_ids_to_unlink.push(rid.clone());
                     state.record_receipt(rid.clone(), "retracted", batch.last_step, None);
                 }
             }
-            audit.retracted_ids = valid_retracts.clone();
+            plan.audit.retracted_ids = plan.retract_ids_to_unlink.clone();
 
             let guarded = guard.admit(res.output.notes, cfg.max_notes_per_update);
             let source_step = if batch.last_step >= 0 {
@@ -871,6 +1040,7 @@ fn apply_outcome(
             } else {
                 state.branch_max_step.max(0)
             };
+            let send_to_cards = force_cards || state.turn_settled;
 
             for item in guarded {
                 let preview = safety::truncate_utf8(&item.note.note, 140).to_string();
@@ -905,20 +1075,20 @@ fn apply_outcome(
                             source_step,
                             item.note.severity,
                             item.note.note,
-                            state.turn_settled,
+                            send_to_cards,
                         );
                         let nid = outbox_note.id.clone();
-                        if state.turn_settled {
-                            outbox.enqueue_card(&outbox_note)?;
+                        if send_to_cards {
+                            plan.cards_to_enqueue.push(outbox_note);
                             state.record_receipt(nid.clone(), "carded_late", source_step, None);
                             NoteDisposition::QueuedCardsLate { note_id: nid }
                         } else {
-                            outbox.enqueue_pending(&outbox_note)?;
+                            plan.pending_to_enqueue.push(outbox_note);
                             NoteDisposition::QueuedPending { note_id: nid }
                         }
                     }
                 };
-                audit.raw_notes.push(AuditedNote {
+                plan.audit.raw_notes.push(AuditedNote {
                     severity: item.note.severity,
                     note_preview: preview,
                     disposition,
@@ -953,7 +1123,9 @@ fn apply_outcome(
                 reason.map(|r| (r, sess.reviews, sess.last_input_tokens))
             });
             if let Some((reason, reviews, last_input_tokens)) = rotate_info {
-                state.session_to_cleanup = state.backend_session.take();
+                if let Some(old) = state.backend_session.take() {
+                    plan.extra_sessions_to_cleanup.push(old);
+                }
                 guard.reset();
                 state.needs_context_digest = true;
                 obs::log_reviewer(
@@ -964,7 +1136,7 @@ fn apply_outcome(
                 );
             }
 
-            Ok((audit, valid_retracts))
+            plan
         }
     }
 }

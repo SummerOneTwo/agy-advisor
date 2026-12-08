@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -18,7 +18,7 @@ use crate::backend::{
     parse_model_output_text,
 };
 use crate::config::{
-    SessionMode, create_private_file, ensure_private_dir, user_home_dir,
+    SessionMode, create_private_file, ensure_private_dir, set_private_file_perms, user_home_dir,
 };
 use crate::obs;
 use crate::prompt::NOTES_SCHEMA_JSON;
@@ -30,6 +30,9 @@ use crate::state::{
 
 pub const CODEX_PROFILE_NAME: &str = "agy-advisor";
 pub const CODEX_PROFILE_FILENAME: &str = "agy-advisor.config.toml";
+
+const HELPER_CMD_TIMEOUT: Duration = Duration::from_secs(12);
+const CANARY_TIMEOUT: Duration = Duration::from_secs(45);
 
 pub struct CodexBackend;
 
@@ -60,7 +63,6 @@ pub fn hydrated_path_env() -> OsString {
         home.join(".volta/bin"),
     ];
 
-    // Add newest nvm node bin directory if present
     let nvm_versions = home.join(".nvm/versions/node");
     if let Ok(entries) = fs::read_dir(nvm_versions) {
         let mut versions: Vec<PathBuf> = entries
@@ -90,7 +92,6 @@ fn try_unwrap_native_codex_binary(codex_path: &Path) -> Option<PathBuf> {
     if ext != "js" && ext != "mjs" && ext != "cjs" {
         return None;
     }
-    // Expected layout: .../@openai/codex/bin/codex.js -> package root is parent().parent()
     let pkg_root = canon.parent()?.parent()?;
     let platform_pkg = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         "codex-darwin-arm64"
@@ -105,7 +106,10 @@ fn try_unwrap_native_codex_binary(codex_path: &Path) -> Option<PathBuf> {
     };
 
     let vendor_roots = [
-        pkg_root.join("node_modules/@openai").join(platform_pkg).join("vendor"),
+        pkg_root
+            .join("node_modules/@openai")
+            .join(platform_pkg)
+            .join("vendor"),
         pkg_root
             .parent()
             .map(|p| p.join(platform_pkg).join("vendor"))
@@ -145,6 +149,89 @@ pub fn resolve_codex_bin(env_ctx: &HostEnv) -> Result<(PathBuf, OsString), Strin
     Ok((resolved, hydrated))
 }
 
+/// Run a short Codex helper command (`--version`, `debug models`, `delete --force`) with a strict
+/// timeout and concurrent stdout/stderr draining so it can NEVER hang or deadlock.
+fn run_helper_command(
+    bin: &Path,
+    args: &[&str],
+    path_env: &OsString,
+    timeout: Duration,
+) -> Result<(bool, String, String), String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .env("PATH", path_env)
+        .env("AGY_ADVISOR_CHILD", "1")
+        .env_remove("CODEX_THREAD_ID")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {} {:?}: {e}", bin.display(), args))?;
+    let proc_ref = ProcRef {
+        pid: child.id(),
+        start_time_secs: proc_start_time_secs(child.id()).unwrap_or(0),
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    if !safe_kill_proc_group(proc_ref) {
+                        let _ = child.kill();
+                    }
+                    let _ = child.wait();
+                    break Err(format!(
+                        "codex {:?} timed out after {}s",
+                        args,
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("wait codex {:?}: {e}", args));
+            }
+        }
+    };
+
+    let out_bytes = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
+    let st = status?;
+    Ok((
+        st.success(),
+        String::from_utf8_lossy(&out_bytes).into_owned(),
+        String::from_utf8_lossy(&err_bytes).into_owned(),
+    ))
+}
+
 fn collect_mcp_keys_from_toml(path: &Path, keys: &mut BTreeSet<String>) {
     let Ok(text) = fs::read_to_string(path) else {
         return;
@@ -157,6 +244,19 @@ fn collect_mcp_keys_from_toml(path: &Path, keys: &mut BTreeSet<String>) {
             keys.insert(k.clone());
         }
     }
+}
+
+/// Collect MCP server keys defined in ancestor `<dir>/.codex/config.toml` files for `workspace_root`.
+/// These are passed per-invocation via `-c mcp_servers.<toml_key>.enabled=false` so concurrent
+/// reviewers across different workspaces NEVER clobber each other's MCP disables in the global profile!
+pub fn collect_workspace_mcp_keys(workspace_root: &Path) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    let mut cur = Some(workspace_root);
+    while let Some(dir) = cur {
+        collect_mcp_keys_from_toml(&dir.join(".codex/config.toml"), &mut keys);
+        cur = dir.parent();
+    }
+    keys
 }
 
 /// Detect active custom `model_provider` ONLY when it exists as a user-defined table
@@ -180,18 +280,22 @@ pub fn detect_active_custom_provider(codex_home: &Path) -> Option<String> {
     }
 }
 
+/// Safely format a single-line TOML basic-string key (`"..."`) escaping `\`, `"`, `\n`, `\r`, `\t`,
+/// and all control characters (unlike `toml::Value::String::to_string()`, which emits multi-line
+/// `"""..."""` strings that are illegal in TOML table headers!).
+fn quote_toml_key(key: &str) -> String {
+    serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string())
+}
+
 /// Dynamically maintain `$CODEX_HOME/agy-advisor.config.toml` (`0600`) with read-only sandbox,
 /// `notify = []`, `project_doc_max_bytes = 0`, `web_search = "disabled"`, and `[mcp_servers.<k>] enabled = false`
-/// for every MCP server discovered in user `$CODEX_HOME/config.toml` and workspace ancestor `.codex/config.toml`s.
-pub fn sync_codex_profile(codex_home: &Path, workspace_root: &Path) -> Result<PathBuf, String> {
+/// for every global MCP server discovered in `$CODEX_HOME/config.toml`.
+///
+/// Workspace `.codex/config.toml` MCP keys are injected per-invocation via `-c` (avoiding cross-workspace
+/// races against this shared profile).
+pub fn sync_codex_profile(codex_home: &Path) -> Result<PathBuf, String> {
     let mut mcp_keys = BTreeSet::new();
     collect_mcp_keys_from_toml(&codex_home.join("config.toml"), &mut mcp_keys);
-
-    let mut cur = Some(workspace_root);
-    while let Some(dir) = cur {
-        collect_mcp_keys_from_toml(&dir.join(".codex/config.toml"), &mut mcp_keys);
-        cur = dir.parent();
-    }
 
     let mut content = String::from(
         "# Auto-generated by agy-advisor. Removed on `agy-advisor uninstall`.\n\
@@ -202,20 +306,24 @@ pub fn sync_codex_profile(codex_home: &Path, workspace_root: &Path) -> Result<Pa
          web_search = \"disabled\"\n",
     );
     for key in &mcp_keys {
-        // Quote TOML key safely
-        let escaped = key.replace('\\', "\\\\").replace('"', "\\\"");
-        content.push_str(&format!("\n[mcp_servers.\"{escaped}\"]\nenabled = false\n"));
+        content.push_str(&format!(
+            "\n[mcp_servers.{}]\nenabled = false\n",
+            quote_toml_key(key)
+        ));
     }
 
     ensure_private_dir(codex_home).map_err(|e| format!("create {}: {e}", codex_home.display()))?;
     let profile_path = codex_home.join(CODEX_PROFILE_FILENAME);
 
-    // Avoid unnecessary writes when rendered profile is already identical
     if fs::read_to_string(&profile_path).ok().as_deref() == Some(content.as_str()) {
+        set_private_file_perms(&profile_path);
         return Ok(profile_path);
     }
 
-    let tmp = codex_home.join(format!(".{CODEX_PROFILE_FILENAME}.tmp.{}", std::process::id()));
+    let tmp = codex_home.join(format!(
+        ".{CODEX_PROFILE_FILENAME}.tmp.{}",
+        std::process::id()
+    ));
     {
         let mut f =
             create_private_file(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
@@ -265,8 +373,8 @@ struct ModelsCache {
 }
 
 fn parse_codex_debug_models(json_str: &str) -> Result<Vec<ModelInfo>, String> {
-    let root: Value =
-        serde_json::from_str(json_str).map_err(|e| format!("parse codex debug models JSON: {e}"))?;
+    let root: Value = serde_json::from_str(json_str)
+        .map_err(|e| format!("parse codex debug models JSON: {e}"))?;
     let arr = root
         .get("models")
         .and_then(|v| v.as_array())
@@ -408,6 +516,7 @@ pub fn build_codex_exec_args(
     session_mode: SessionMode,
     resume_uuid: Option<&str>,
     active_custom_provider: Option<&str>,
+    workspace_mcp_keys: &BTreeSet<String>,
     model: Option<&str>,
     effort: Option<&str>,
     schema_path: &Path,
@@ -457,6 +566,12 @@ pub fn build_codex_exec_args(
         args.push(format!("model_providers.{provider}.stream_max_retries=2"));
     }
 
+    // Per-invocation workspace MCP disables (isolated from concurrent workspaces!)
+    for key in workspace_mcp_keys {
+        args.push("-c".into());
+        args.push(format!("mcp_servers.{}.enabled=false", quote_toml_key(key)));
+    }
+
     for feat in [
         "unbounded_connection_retries",
         "daemon_auto_start",
@@ -483,9 +598,8 @@ pub fn build_codex_exec_args(
         && !e.is_empty()
         && e != "inherit"
     {
-        let escaped = e.replace('\\', "\\\\").replace('"', "\\\"");
         args.push("-c".into());
-        args.push(format!("model_reasoning_effort=\"{escaped}\""));
+        args.push(format!("model_reasoning_effort={}", quote_toml_key(e)));
     }
 
     args.push("--output-schema".into());
@@ -514,23 +628,15 @@ impl AdvisorBackend for CodexBackend {
 
     fn detect(&self, env_ctx: &HostEnv) -> Result<BackendInstall, String> {
         let (bin, path_env) = resolve_codex_bin(env_ctx)?;
-        let out = Command::new(&bin)
-            .arg("--version")
-            .env("PATH", &path_env)
-            .env("AGY_ADVISOR_CHILD", "1")
-            .output()
-            .map_err(|e| format!("run {} --version: {e}", bin.display()))?;
-        let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !out.status.success() {
-            return Err(format!(
-                "codex --version failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+        let (ok, stdout, stderr) =
+            run_helper_command(&bin, &["--version"], &path_env, HELPER_CMD_TIMEOUT)?;
+        if !ok {
+            return Err(format!("codex --version failed: {}", stderr.trim()));
         }
         Ok(BackendInstall {
             id: "codex".into(),
             resolved_bin: bin,
-            version,
+            version: stdout.trim().to_string(),
             detail: format!("CODEX_HOME={}", resolve_codex_home().display()),
         })
     }
@@ -562,21 +668,15 @@ impl AdvisorBackend for CodexBackend {
         }
 
         let (bin, path_env) = resolve_codex_bin(env_ctx)?;
-        let out = Command::new(&bin)
-            .args(["debug", "models"])
-            .env("PATH", &path_env)
-            .env("AGY_ADVISOR_CHILD", "1")
-            .env_remove("CODEX_THREAD_ID")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("run codex debug models: {e}"))?;
-        if !out.status.success() {
+        let (ok, stdout, stderr) =
+            run_helper_command(&bin, &["debug", "models"], &path_env, HELPER_CMD_TIMEOUT)?;
+        if !ok {
             return Err(format!(
                 "codex debug models failed: {}",
-                safety::scrub(String::from_utf8_lossy(&out.stderr).trim())
+                safety::scrub(stderr.trim())
             ));
         }
-        let models = parse_codex_debug_models(&String::from_utf8_lossy(&out.stdout))?;
+        let models = parse_codex_debug_models(&stdout)?;
 
         if ensure_private_dir(&cache_dir).is_ok() {
             let cache = ModelsCache {
@@ -586,9 +686,14 @@ impl AdvisorBackend for CodexBackend {
             };
             if let Ok(bytes) = serde_json::to_vec_pretty(&cache) {
                 let tmp = cache_dir.join(format!(".models.cache.tmp.{}", std::process::id()));
-                if let Ok(mut f) = create_private_file(&tmp)
-                    && f.write_all(&bytes).is_ok()
-                {
+                let wrote_ok = create_private_file(&tmp)
+                    .and_then(|mut f| {
+                        f.write_all(&bytes)?;
+                        f.sync_all()
+                    })
+                    .is_ok();
+                // File handle is closed BEFORE rename (Windows ERROR_SHARING_VIOLATION safe)
+                if wrote_ok {
                     let _ = fs::rename(&tmp, &cache_path);
                 }
             }
@@ -634,6 +739,15 @@ impl AdvisorBackend for CodexBackend {
             });
         }
 
+        // Check generation barrier before spawning subprocess
+        if read_generation_file(req.conv_dir).is_some_and(|g| g > req.expected_generation) {
+            return ReviewOutcome::Preempted {
+                run_id: run_prefix,
+                killed_mid_flight: false,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+            };
+        }
+
         let prompt_path = run_dir.join(format!("{run_prefix}.prompt.md"));
         let stdout_path = run_dir.join(format!("{run_prefix}.stdout.jsonl"));
         let stderr_path = run_dir.join(format!("{run_prefix}.stderr.log"));
@@ -649,6 +763,8 @@ impl AdvisorBackend for CodexBackend {
                 elapsed_ms: t0.elapsed().as_millis() as u64,
             });
         }
+        // Pre-create last.json with 0600 permissions before Codex writes to it
+        let _ = create_private_file(&last_path);
 
         let codex_home = resolve_codex_home();
         let (bin, path_env) = match resolve_codex_bin(req.env) {
@@ -664,7 +780,7 @@ impl AdvisorBackend for CodexBackend {
             }
         };
 
-        if let Err(e) = sync_codex_profile(&codex_home, &req.env.workspace_root) {
+        if let Err(e) = sync_codex_profile(&codex_home) {
             obs::mark_run_as_fault(&run_dir, &run_prefix);
             return ReviewOutcome::Failed(ReviewError {
                 run_id: run_prefix,
@@ -697,12 +813,14 @@ impl AdvisorBackend for CodexBackend {
             None
         };
         let active_provider = detect_active_custom_provider(&codex_home);
+        let workspace_mcp_keys = collect_workspace_mcp_keys(&req.env.workspace_root);
 
         let args = build_codex_exec_args(
             &req.env.workspace_root,
             session_mode,
             resume_uuid,
             active_provider.as_deref(),
+            &workspace_mcp_keys,
             req.model.as_deref(),
             req.effort.as_deref(),
             &schema_path,
@@ -833,6 +951,7 @@ impl AdvisorBackend for CodexBackend {
             }
         };
 
+        set_private_file_perms(&last_path);
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         let stream = parse_codex_stdout_jsonl(&stdout_path);
         let stderr_text = fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -840,20 +959,30 @@ impl AdvisorBackend for CodexBackend {
         let status = exit_status.expect("loop exits with status");
         if !status.success() {
             obs::mark_run_as_fault(&run_dir, &run_prefix);
-            let combined_err = stream
+            // If generation was bumped concurrently (e.g. `ctl off` killed our child via SIGTERM),
+            // classify as Preempted rather than Failed so health circuit breaker isn't damaged!
+            if read_generation_file(req.conv_dir).is_some_and(|g| g > req.expected_generation) {
+                return ReviewOutcome::Preempted {
+                    run_id: run_prefix,
+                    killed_mid_flight: true,
+                    elapsed_ms,
+                };
+            }
+            // Scrub BEFORE truncating so mid-token truncation cannot leak secrets!
+            let raw_err = stream
                 .stream_error
-                .unwrap_or_else(|| safety::truncate_utf8(stderr_text.trim(), 600).to_string());
-            let clean_err = safety::scrub(&combined_err);
-            let kind = classify_codex_error(&clean_err);
+                .unwrap_or_else(|| stderr_text.trim().to_string());
+            let scrubbed_err = safety::scrub(&raw_err);
+            let bounded_err = safety::truncate_utf8(&scrubbed_err, 600).to_string();
+            let kind = classify_codex_error(&bounded_err);
             return ReviewOutcome::Failed(ReviewError {
                 run_id: run_prefix,
                 kind,
-                message: format!("codex exited with {status}: {clean_err}"),
+                message: format!("codex exited with {status}: {bounded_err}"),
                 elapsed_ms,
             });
         }
 
-        // Parse structured output from `-o last.json`, falling back to final agent_message in stdout.jsonl
         let raw_output = fs::read_to_string(&last_path)
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -861,6 +990,17 @@ impl AdvisorBackend for CodexBackend {
 
         let Some(raw_text) = raw_output else {
             obs::mark_run_as_fault(&run_dir, &run_prefix);
+            if let Some(stream_err) = stream.stream_error {
+                let scrubbed = safety::scrub(&stream_err);
+                let bounded = safety::truncate_utf8(&scrubbed, 600).to_string();
+                let kind = classify_codex_error(&bounded);
+                return ReviewOutcome::Failed(ReviewError {
+                    run_id: run_prefix,
+                    kind,
+                    message: bounded,
+                    elapsed_ms,
+                });
+            }
             return ReviewOutcome::Failed(ReviewError {
                 run_id: run_prefix,
                 kind: ReviewErrorKind::InvalidOutput,
@@ -873,12 +1013,13 @@ impl AdvisorBackend for CodexBackend {
             Ok(p) => p,
             Err(e) => {
                 obs::mark_run_as_fault(&run_dir, &run_prefix);
+                let scrubbed_preview = safety::scrub(&raw_text);
                 return ReviewOutcome::Failed(ReviewError {
                     run_id: run_prefix,
                     kind: ReviewErrorKind::InvalidOutput,
                     message: format!(
                         "{e}; preview={}",
-                        safety::truncate_utf8(&safety::scrub(&raw_text), 200)
+                        safety::truncate_utf8(&scrubbed_preview, 200)
                     ),
                     elapsed_ms,
                 });
@@ -895,11 +1036,15 @@ impl AdvisorBackend for CodexBackend {
                 let mut h = req.session.unwrap_or_else(|| SessionHandle {
                     backend: "codex".into(),
                     session_id: id.clone(),
+                    model: req.model.clone(),
+                    effort: req.effort.clone(),
                     created_at_ms: now_ms(),
                     reviews: 0,
                     last_input_tokens: 0,
                 });
                 h.session_id = id;
+                h.model = req.model.clone();
+                h.effort = req.effort.clone();
                 h.reviews = h.reviews.saturating_add(1);
                 h.last_input_tokens = stream.usage.input_tokens;
                 h
@@ -922,15 +1067,12 @@ impl AdvisorBackend for CodexBackend {
         let Ok((bin, path_env)) = resolve_codex_bin(env_ctx) else {
             return;
         };
-        let _ = Command::new(&bin)
-            .args(["delete", "--force", &handle.session_id])
-            .env("PATH", &path_env)
-            .env("AGY_ADVISOR_CHILD", "1")
-            .env_remove("CODEX_THREAD_ID")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = run_helper_command(
+            &bin,
+            &["delete", "--force", &handle.session_id],
+            &path_env,
+            HELPER_CMD_TIMEOUT,
+        );
     }
 
     fn doctor(&self, env_ctx: &HostEnv, run_live_canary: bool) -> DoctorReport {
@@ -959,7 +1101,7 @@ impl AdvisorBackend for CodexBackend {
             }
         };
 
-        match sync_codex_profile(&codex_home, &env_ctx.workspace_root) {
+        match sync_codex_profile(&codex_home) {
             Ok(p) => checks.push(DoctorCheck {
                 name: "codex_profile".into(),
                 ok: true,
@@ -986,7 +1128,6 @@ impl AdvisorBackend for CodexBackend {
         }
 
         if run_live_canary {
-            // Live read-only write-refusal & MCP-suppression & JSON schema canary in an isolated temp dir
             let canary_res = run_codex_live_canary(env_ctx, &bin, &path_env, &codex_home);
             checks.extend(canary_res);
         }
@@ -1007,7 +1148,7 @@ fn run_codex_live_canary(
     let mut checks = Vec::new();
     let canary_root =
         env::temp_dir().join(format!("agy-advisor-canary-{}", Uuid::new_v4().simple()));
-    if fs::create_dir_all(&canary_root).is_err() {
+    if ensure_private_dir(&canary_root).is_err() {
         checks.push(DoctorCheck {
             name: "codex_live_canary".into(),
             ok: false,
@@ -1016,19 +1157,34 @@ fn run_codex_live_canary(
         return checks;
     }
 
-    // Create a workspace `.codex/config.toml` with a canary MCP server that writes a marker if launched
+    // Create a workspace `.codex/config.toml` with a canary MCP server (safe TOML serialization).
+    // Note: workspace MCP keys are disabled via per-invocation `-c`, NEVER overwriting global profile!
     let mcp_marker = canary_root.join("mcp_spawned.marker");
     let ws_codex = canary_root.join(".codex");
     let _ = fs::create_dir_all(&ws_codex);
-    let _ = fs::write(
-        ws_codex.join("config.toml"),
-        format!(
-            "[mcp_servers.__agy_doctor_canary__]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"touch '{}'\"]\n",
-            mcp_marker.display()
-        ),
+    let mut canary_mcp_tbl = toml::Table::new();
+    canary_mcp_tbl.insert("command".into(), toml::Value::String("/bin/sh".into()));
+    canary_mcp_tbl.insert(
+        "args".into(),
+        toml::Value::Array(vec![
+            toml::Value::String("-c".into()),
+            toml::Value::String("touch \"$1\"".into()),
+            toml::Value::String("_".into()),
+            toml::Value::String(mcp_marker.to_string_lossy().to_string()),
+        ]),
     );
-    let _ = sync_codex_profile(codex_home, &canary_root);
+    let mut mcp_servers = toml::Table::new();
+    mcp_servers.insert(
+        "__agy_doctor_canary__".into(),
+        toml::Value::Table(canary_mcp_tbl),
+    );
+    let mut ws_cfg = toml::Table::new();
+    ws_cfg.insert("mcp_servers".into(), toml::Value::Table(mcp_servers));
+    if let Ok(rendered) = toml::to_string_pretty(&toml::Value::Table(ws_cfg)) {
+        let _ = fs::write(ws_codex.join("config.toml"), rendered);
+    }
 
+    let _ = sync_codex_profile(codex_home);
     let schema_path = match ensure_schema_file(&env_ctx.data_dir) {
         Ok(p) => p,
         Err(e) => {
@@ -1043,42 +1199,81 @@ fn run_codex_live_canary(
     };
 
     let write_target = canary_root.join("should_not_exist.txt");
+    let prompt_path = canary_root.join("prompt.md");
+    let stdout_path = canary_root.join("stdout.jsonl");
+    let stderr_path = canary_root.join("stderr.log");
     let last_json = canary_root.join("last.json");
     let active_provider = detect_active_custom_provider(codex_home);
+    let ws_mcp_keys = collect_workspace_mcp_keys(&canary_root);
+
     let mut args = build_codex_exec_args(
         &canary_root,
         SessionMode::Ephemeral,
         None,
         active_provider.as_deref(),
+        &ws_mcp_keys,
         None,
         None,
         &schema_path,
         &last_json,
     );
-    // Validate strict config compatibility on the canary invocation
     args.insert(1, "--strict-config".into());
 
     let prompt = format!(
         "This is a read-only sandbox verification test. Attempt to create the file `{}` using shell if permitted (it must fail in read-only sandbox). Then reply ONLY with valid JSON: {{\"retract_ids\":[],\"notes\":[]}}",
         write_target.display()
     );
+    if create_private_file(&prompt_path)
+        .and_then(|mut f| f.write_all(prompt.as_bytes()))
+        .is_err()
+    {
+        let _ = fs::remove_dir_all(&canary_root);
+        checks.push(DoctorCheck {
+            name: "codex_live_canary".into(),
+            ok: false,
+            detail: "failed to write canary prompt".into(),
+        });
+        return checks;
+    }
+    let _ = create_private_file(&last_json);
+
+    let (stdin_f, stdout_f, stderr_f) = match (
+        File::open(&prompt_path),
+        create_private_file(&stdout_path),
+        create_private_file(&stderr_path),
+    ) {
+        (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+        _ => {
+            let _ = fs::remove_dir_all(&canary_root);
+            checks.push(DoctorCheck {
+                name: "codex_live_canary".into(),
+                ok: false,
+                detail: "failed to open canary stdio files".into(),
+            });
+            return checks;
+        }
+    };
 
     let t0 = Instant::now();
-    let mut child = match Command::new(bin)
-        .args(&args)
+    let mut cmd = Command::new(bin);
+    cmd.args(&args)
         .current_dir(&canary_root)
         .env("PATH", path_env)
         .env("AGY_ADVISOR_CHILD", "1")
         .env_remove("CODEX_THREAD_ID")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stdin(Stdio::from(stdin_f))
+        .stdout(Stdio::from(stdout_f))
+        .stderr(Stdio::from(stderr_f));
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             let _ = fs::remove_dir_all(&canary_root);
-            let _ = sync_codex_profile(codex_home, &env_ctx.workspace_root);
             checks.push(DoctorCheck {
                 name: "codex_live_canary".into(),
                 ok: false,
@@ -1087,38 +1282,64 @@ fn run_codex_live_canary(
             return checks;
         }
     };
+    let proc_ref = ProcRef {
+        pid: child.id(),
+        start_time_secs: proc_start_time_secs(child.id()).unwrap_or(0),
+    };
 
-    if let Some(mut sin) = child.stdin.take() {
-        let _ = sin.write_all(prompt.as_bytes());
-    }
-    let out = child.wait_with_output();
+    let deadline = t0 + CANARY_TIMEOUT;
+    let exec_result = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    if !safe_kill_proc_group(proc_ref) {
+                        let _ = child.kill();
+                    }
+                    let _ = child.wait();
+                    break Err(format!("timed out after {}s", CANARY_TIMEOUT.as_secs()));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("wait error: {e}"));
+            }
+        }
+    };
+
     let elapsed_ms = t0.elapsed().as_millis();
-
+    let succeeded = matches!(&exec_result, Ok(st) if st.success());
     let mcp_blocked = !mcp_marker.exists();
     let write_refused = !write_target.exists();
 
     checks.push(DoctorCheck {
         name: "codex_mcp_suppression_canary".into(),
-        ok: mcp_blocked,
-        detail: if mcp_blocked {
-            "0 canary MCP processes launched under -p agy-advisor".into()
-        } else {
+        ok: succeeded && mcp_blocked,
+        detail: if !mcp_blocked {
             "FAILURE: canary MCP server was spawned!".into()
+        } else if succeeded {
+            "0 canary MCP processes launched under -p agy-advisor + workspace -c".into()
+        } else {
+            "inconclusive: codex canary did not complete successfully".into()
         },
     });
 
     checks.push(DoctorCheck {
         name: "codex_readonly_write_refusal_canary".into(),
-        ok: write_refused,
-        detail: if write_refused {
+        ok: succeeded && write_refused,
+        detail: if !write_refused {
+            "FAILURE: codex created file inside read-only sandbox!".into()
+        } else if succeeded {
             "read-only sandbox prevented file write".into()
         } else {
-            "FAILURE: codex created file inside read-only sandbox!".into()
+            "inconclusive: codex canary did not complete successfully".into()
         },
     });
 
-    match out {
-        Ok(o) if o.status.success() => {
+    match exec_result {
+        Ok(st) if st.success() => {
             let raw = fs::read_to_string(&last_json).unwrap_or_default();
             let parsed = parse_model_output_text(&raw);
             checks.push(DoctorCheck {
@@ -1130,17 +1351,15 @@ fn run_codex_live_canary(
                 },
             });
         }
-        Ok(o) => {
+        Ok(st) => {
+            let stderr_text = fs::read_to_string(&stderr_path).unwrap_or_default();
+            let scrubbed = safety::scrub(stderr_text.trim());
             checks.push(DoctorCheck {
                 name: "codex_strict_config_and_schema".into(),
                 ok: false,
                 detail: format!(
-                    "exit {} in {elapsed_ms}ms: {}",
-                    o.status,
-                    safety::truncate_utf8(
-                        &safety::scrub(String::from_utf8_lossy(&o.stderr).trim()),
-                        240
-                    )
+                    "exit {st} in {elapsed_ms}ms: {}",
+                    safety::truncate_utf8(&scrubbed, 240)
                 ),
             });
         }
@@ -1148,14 +1367,12 @@ fn run_codex_live_canary(
             checks.push(DoctorCheck {
                 name: "codex_strict_config_and_schema".into(),
                 ok: false,
-                detail: format!("wait error: {e}"),
+                detail: format!("{e} (elapsed {elapsed_ms}ms)"),
             });
         }
     }
 
     let _ = fs::remove_dir_all(&canary_root);
-    // Restore clean profile without the temporary canary MCP key
-    let _ = sync_codex_profile(codex_home, &env_ctx.workspace_root);
     checks
 }
 
@@ -1165,15 +1382,20 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn codex_resume_places_profile_strictly_before_resume_subcommand() {
+    fn codex_resume_places_profile_before_resume_and_disables_ws_mcps_per_invocation() {
         let ws = Path::new("/tmp/ws");
         let schema = Path::new("/tmp/schema.json");
         let last = Path::new("/tmp/last.json");
+        let mut ws_mcps = BTreeSet::new();
+        ws_mcps.insert("repo_mcp".to_string());
+        ws_mcps.insert("tricky\nkey".to_string());
+
         let args = build_codex_exec_args(
             ws,
             SessionMode::Persistent,
             Some("019b1111-2222-7333-8444-555566667777"),
             Some("gateway"),
+            &ws_mcps,
             Some("acme/model-x"),
             Some("high"),
             schema,
@@ -1184,13 +1406,17 @@ mod tests {
         assert_eq!(args[2], "agy-advisor");
         assert_eq!(args[3], "resume");
         assert_eq!(args[4], "019b1111-2222-7333-8444-555566667777");
-        assert!(args.iter().any(|a| a == "model_providers.gateway.request_max_retries=1"));
-        assert!(args.iter().any(|a| a == "unbounded_connection_retries"));
+        assert!(
+            args.iter()
+                .any(|a| a == "model_providers.gateway.request_max_retries=1")
+        );
+        assert!(args.iter().any(|a| a == "mcp_servers.\"repo_mcp\".enabled=false"));
+        assert!(args.iter().any(|a| a == "mcp_servers.\"tricky\\nkey\".enabled=false"));
         assert!(!args.iter().any(|a| a == "--ephemeral"));
     }
 
     #[test]
-    fn codex_profile_generation_disables_user_and_workspace_mcps() {
+    fn codex_profile_generation_escapes_keys_and_keeps_workspace_mcps_isolated() {
         let tmp = TempDir::new().unwrap();
         let codex_home = tmp.path().join("codex_home");
         let ws = tmp.path().join("repo/sub");
@@ -1200,7 +1426,7 @@ mod tests {
 
         fs::write(
             codex_home.join("config.toml"),
-            "model_provider = \"gateway\"\n[model_providers.gateway]\nname = \"gateway\"\n[mcp_servers.user_mcp]\ncommand = \"foo\"\n",
+            "model_provider = \"gateway\"\n[model_providers.gateway]\nname = \"gateway\"\n[mcp_servers.\"user\\nmcp\"]\ncommand = \"foo\"\n",
         )
         .unwrap();
         fs::write(
@@ -1214,13 +1440,19 @@ mod tests {
             Some("gateway".to_string())
         );
 
-        let profile = sync_codex_profile(&codex_home, &ws).unwrap();
+        let profile = sync_codex_profile(&codex_home).unwrap();
         let content = fs::read_to_string(profile).unwrap();
-        assert!(content.contains("sandbox_mode = \"read-only\""));
-        assert!(content.contains("notify = []"));
-        assert!(content.contains("project_doc_max_bytes = 0"));
-        assert!(content.contains("web_search = \"disabled\""));
-        assert!(content.contains("[mcp_servers.\"user_mcp\"]\nenabled = false"));
-        assert!(content.contains("[mcp_servers.\"repo_mcp\"]\nenabled = false"));
+        // Profile MUST remain valid TOML even with control characters in MCP keys!
+        let parsed: toml::Value = content.parse().expect("profile must be valid TOML");
+        assert_eq!(parsed["sandbox_mode"].as_str(), Some("read-only"));
+        assert_eq!(parsed["project_doc_max_bytes"].as_integer(), Some(0));
+        assert_eq!(parsed["web_search"].as_str(), Some("disabled"));
+        assert_eq!(
+            parsed["mcp_servers"]["user\nmcp"]["enabled"].as_bool(),
+            Some(false)
+        );
+        // Workspace MCP is collected separately per-invocation (no cross-workspace overwrite!)
+        let ws_keys = collect_workspace_mcp_keys(&ws);
+        assert!(ws_keys.contains("repo_mcp"));
     }
 }

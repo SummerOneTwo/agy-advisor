@@ -108,13 +108,31 @@ fn pure_chat_zero_tool_turn_stop_returns_immediately_with_zero_wait() {
         ],
     );
 
+    // PostInvocation MUST skip spawning reviewer when review_pure_chat = false & 0 tools!
+    let (post_out, _) = run_hook_bin(
+        &data,
+        &spec,
+        "post-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 1,
+            "lastUserInput": "What is Rust's ownership model?",
+            "error": null
+        }),
+    );
+    assert_eq!(post_out, json!({}));
+
     let stop = json!({
         "conversationId": conv_id,
         "workspacePaths": [ws],
         "transcriptPath": tr,
         "cwd": ws,
         "terminationReason": "NO_TOOL_CALL",
-        "fullyIdle": true
+        "fullyIdle": true,
+        "error": null
     });
     let (stop_out, elapsed) = run_hook_bin(&data, &spec, "stop", &stop);
     assert_eq!(stop_out, json!({}));
@@ -125,7 +143,9 @@ fn pure_chat_zero_tool_turn_stop_returns_immediately_with_zero_wait() {
 
     let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
     let hook_log = fs::read_to_string(conv_dir.join("hook.jsonl")).unwrap();
+    assert!(hook_log.contains("pure_chat_skipped"));
     assert!(hook_log.contains("pure_chat_zero_wait"));
+    assert!(!conv_dir.join("advisor.jsonl").exists());
 }
 
 #[test]
@@ -444,12 +464,218 @@ fn generation_bump_preempts_in_flight_review_and_marks_fault_run() {
     }
     assert!(saw_preempted, "in-flight review should have been preempted by generation bump");
 
+    // Verify fault `.err.` files were marked in run/
+    let run_files: Vec<String> = fs::read_dir(conv_dir.join("run"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    assert!(
+        run_files.iter().any(|n| n.contains(".err.")),
+        "preempted run should be marked .err. in run/: {run_files:?}"
+    );
+
     // Disable so reviewer exits promptly
     if let Ok(_sl) = agy_advisor::state::StateLockGuard::acquire(&conv_dir, Duration::from_secs(1))
         && let Ok(Some(mut st)) = agy_advisor::state::load_state(&conv_dir)
     {
         st.enabled_override = Some(false);
         let _ = agy_advisor::state::persist_state(&conv_dir, &mut st);
+    }
+    wait_until_reviewer_idle(&data, conv_id, Duration::from_secs(4));
+}
+
+#[test]
+fn rewind_invalidated_pending_blocker_is_never_delivered_or_carded() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(data.join("advisor.toml"), "backend = \"script\"\n").unwrap();
+    let spec = tmp.path().join("spec.json");
+    fs::write(&spec, r#"{"responses":[]}"#).unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    let conv_id = "conv-rewind-invalidated";
+
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Step 0"
+        }),
+    );
+
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nStep 0\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"a.rs\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#,
+        ],
+    );
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 1,
+            "lastUserInput": "Step 0"
+        }),
+    );
+
+    // Enqueue a pending Blocker for step 2, then rewind transcript back to step 1!
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    ob.ensure_dirs().unwrap();
+    let mut st = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    let gen_cur = st.generation;
+    let dead_blocker = agy_advisor::outbox::Outbox::make_note(
+        &mut st,
+        gen_cur,
+        2,
+        agy_advisor::config::Severity::Blocker,
+        "DEAD BRANCH BLOCKER".into(),
+        false,
+    );
+    ob.enqueue_pending(&dead_blocker).unwrap();
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Rewound fresh branch"}"#,
+        ],
+    );
+
+    // Next PreInvocation syncs the rewind and MUST NOT deliver DEAD BRANCH BLOCKER!
+    let (pre_out, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 2,
+            "lastUserInput": "Step 0"
+        }),
+    );
+    assert_eq!(pre_out, json!({}));
+    assert!(ob.list_all_pending().is_empty());
+    assert!(ob.list_delivered().is_empty());
+}
+
+#[test]
+fn stop_incomplete_final_review_only_continues_on_blocker_and_cards_unverified_concern() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    // stop_wait = "off" guarantees final review is NOT done (!done) at Stop decision
+    fs::write(
+        data.join("advisor.toml"),
+        "backend = \"script\"\nstop_wait = \"off\"\nreview_pure_chat = false\n",
+    )
+    .unwrap();
+    let spec = tmp.path().join("spec.json");
+    fs::write(&spec, r#"{"responses":[{"delay_ms":3000,"notes":[]}]}"#).unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    let conv_id = "conv-incomplete-partition";
+
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Edit file"
+        }),
+    );
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nEdit file\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"x.rs\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}"#,
+        ],
+    );
+
+    // Pre-populate pending/ with 1 Blocker + 1 unverified Concern at gen 0
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    ob.ensure_dirs().unwrap();
+    let mut st = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    let b = agy_advisor::outbox::Outbox::make_note(
+        &mut st,
+        0,
+        2,
+        agy_advisor::config::Severity::Blocker,
+        "CRITICAL BLOCKER".into(),
+        false,
+    );
+    let c = agy_advisor::outbox::Outbox::make_note(
+        &mut st,
+        0,
+        2,
+        agy_advisor::config::Severity::Concern,
+        "UNVERIFIED CONCERN".into(),
+        false,
+    );
+    ob.enqueue_pending(&b).unwrap();
+    ob.enqueue_pending(&c).unwrap();
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    let (stop_out, _) = run_hook_bin(
+        &data,
+        &spec,
+        "stop",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }),
+    );
+    assert_eq!(stop_out["decision"], "continue");
+    let reason = stop_out["reason"].as_str().unwrap();
+    assert!(reason.contains("CRITICAL BLOCKER"));
+    assert!(
+        !reason.contains("UNVERIFIED CONCERN"),
+        "unverified concern MUST NOT piggyback with blocker when final review is incomplete!"
+    );
+    // Unverified concern was safely moved into cards/
+    let cards = ob.list_cards();
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0].note.note.contains("UNVERIFIED CONCERN"));
+
+    // Clean up any spawned reviewer
+    if let Ok(_sl) = agy_advisor::state::StateLockGuard::acquire(&conv_dir, Duration::from_secs(1))
+        && let Ok(Some(mut st2)) = agy_advisor::state::load_state(&conv_dir)
+    {
+        st2.enabled_override = Some(false);
+        let _ = agy_advisor::state::persist_state(&conv_dir, &mut st2);
     }
     wait_until_reviewer_idle(&data, conv_id, Duration::from_secs(4));
 }

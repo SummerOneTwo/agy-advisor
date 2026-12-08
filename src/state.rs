@@ -145,6 +145,8 @@ pub struct Rewind {
 pub struct SessionHandle {
     pub backend: String,
     pub session_id: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub created_at_ms: u64,
     pub reviews: u32,
     pub last_input_tokens: u64,

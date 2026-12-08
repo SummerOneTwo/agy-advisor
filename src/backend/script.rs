@@ -180,10 +180,14 @@ impl AdvisorBackend for ScriptBackend {
         let mut sess = req.session.unwrap_or_else(|| SessionHandle {
             backend: "script".into(),
             session_id: Uuid::new_v4().to_string(),
+            model: req.model.clone(),
+            effort: req.effort.clone(),
             created_at_ms: now_ms(),
             reviews: 0,
             last_input_tokens: 0,
         });
+        sess.model = req.model.clone();
+        sess.effort = req.effort.clone();
         sess.reviews = sess.reviews.saturating_add(1);
         sess.last_input_tokens = step.input_tokens;
 
