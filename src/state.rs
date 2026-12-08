@@ -150,6 +150,9 @@ pub struct SessionHandle {
     pub created_at_ms: u64,
     pub reviews: u32,
     pub last_input_tokens: u64,
+    pub raw_cum_input_tokens: u64,
+    pub raw_cum_cached_tokens: u64,
+    pub raw_cum_output_tokens: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +267,7 @@ pub struct State {
     pub pre_counted_user_hash: Option<String>,
     pub in_control_turn: bool,
     pub in_plan_mode: bool,
+    pub two_phase_plan_mode: bool,
     pub turn_substantive_tools: u32,
     pub turn_has_mutations: bool,
     pub transcript_size: u64,
@@ -326,6 +330,7 @@ impl Default for State {
             pre_counted_user_hash: None,
             in_control_turn: false,
             in_plan_mode: false,
+            two_phase_plan_mode: false,
             turn_substantive_tools: 0,
             turn_has_mutations: false,
             transcript_size: 0,

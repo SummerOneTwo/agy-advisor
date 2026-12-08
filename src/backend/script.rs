@@ -183,8 +183,7 @@ impl AdvisorBackend for ScriptBackend {
             model: req.model.clone(),
             effort: req.effort.clone(),
             created_at_ms: now_ms(),
-            reviews: 0,
-            last_input_tokens: 0,
+            ..SessionHandle::default()
         });
         sess.model = req.model.clone();
         sess.effort = req.effort.clone();

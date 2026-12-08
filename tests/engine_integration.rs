@@ -396,7 +396,7 @@ fn generation_bump_preempts_in_flight_review_and_marks_fault_run() {
     fs::create_dir_all(&ws).unwrap();
     fs::write(
         data.join("advisor.toml"),
-        "backend = \"script\"\nmin_batch_steps = 1\n",
+        "backend = \"script\"\nreview_interval = 1\nmin_batch_steps = 1\n",
     )
     .unwrap();
     let spec = tmp.path().join("spec.json");
@@ -732,4 +732,97 @@ fn hook_seeds_from_tail_when_ctl_precreated_state_without_transcript_path() {
     assert_eq!(reloaded.enabled_override, Some(true));
     assert_eq!(reloaded.review_cursor.byte_offset, tr_len);
     assert_eq!(reloaded.branch_max_step, 1);
+}
+
+#[test]
+fn two_phase_plan_mode_skips_wip_spawn_and_returns_zero_wait_on_stop() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        "backend = \"script\"\nreview_interval = 1\nmin_batch_steps = 1\nstop_wait = \"10s\"\n",
+    )
+    .unwrap();
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        r#"{"responses":[{"delay_ms":3000,"notes":[{"severity":"concern","note":"should not wait in plan mode"}]}]}"#,
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    let conv_id = "conv-two-phase-plan";
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Prior turn"
+        }),
+    );
+
+    // Establish two_phase_plan_mode via exit_plan_mode + new USER_INPUT starting a planning turn
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nPrior turn\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"exit_plan_mode","args":{}}]}"#,
+            r#"{"step_index":2,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"Plan mode is off: executing"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done"}"#,
+            r#"{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nExplain logs?\n</USER_REQUEST>"}"#,
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"ls\""}}]}"#,
+            r#"{"step_index":6,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#,
+            r#"{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Here is the explanation."}"#,
+        ],
+    );
+
+    // PostInvocation MUST skip spawning WIP review during Plan Mode
+    let (post_out, _) = run_hook_bin(
+        &data,
+        &spec,
+        "post-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 1,
+            "lastUserInput": "Explain logs?"
+        }),
+    );
+    assert_eq!(post_out, json!({}));
+
+    // Stop MUST return {} with zero wait (<500ms, NOT 3s/10s!) in Plan Mode
+    let (stop_out, elapsed) = run_hook_bin(
+        &data,
+        &spec,
+        "stop",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }),
+    );
+    assert_eq!(stop_out, json!({}));
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "plan-mode Stop should not block UI, took {elapsed:?}"
+    );
+
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let hook_log = fs::read_to_string(conv_dir.join("hook.jsonl")).unwrap();
+    assert!(hook_log.contains("in_plan_mode"));
+    assert!(hook_log.contains("plan_mode_zero_wait"));
+    assert!(!conv_dir.join("advisor.jsonl").exists());
 }

@@ -279,7 +279,15 @@ impl Outbox {
     }
 
     pub fn prune_delivered(&self, keep_max: usize) {
-        let Ok(entries) = fs::read_dir(&self.delivered_dir) else {
+        Self::prune_json_dir_by_mtime(&self.delivered_dir, keep_max);
+    }
+
+    pub fn prune_cards(&self, keep_max: usize) {
+        Self::prune_json_dir_by_mtime(&self.cards_dir, keep_max);
+    }
+
+    fn prune_json_dir_by_mtime(dir: &Path, keep_max: usize) {
+        let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         let mut files: Vec<(u64, PathBuf)> = entries

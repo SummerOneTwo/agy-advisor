@@ -593,6 +593,85 @@ fn classify_codex_error(msg: &str) -> ReviewErrorKind {
     }
 }
 
+/// Codex `exec resume --json` reports thread-cumulative `total_token_usage` in `turn.completed.usage`.
+/// Convert raw thread-cumulative usage into exact per-invocation delta usage and estimate single-call
+/// context window occupancy for rotation checks so resumed threads never double-count tokens or
+/// rotate prematurely after 3 reviews.
+fn compute_codex_turn_usage_and_session(
+    session_mode: SessionMode,
+    prev_session: Option<SessionHandle>,
+    resumed_tid: Option<&str>,
+    observed_tid: Option<String>,
+    raw_usage: ReviewUsage,
+    model: Option<String>,
+    effort: Option<String>,
+) -> (ReviewUsage, Option<SessionHandle>) {
+    let matched_prev = resumed_tid.and_then(|rtid| {
+        prev_session
+            .as_ref()
+            .filter(|s| s.session_id == rtid && raw_usage.input_tokens >= s.raw_cum_input_tokens)
+    });
+
+    let (delta_in, delta_cached, delta_out) = if let Some(prev) = matched_prev {
+        (
+            raw_usage.input_tokens.saturating_sub(prev.raw_cum_input_tokens),
+            raw_usage
+                .cached_tokens
+                .saturating_sub(prev.raw_cum_cached_tokens),
+            raw_usage
+                .output_tokens
+                .saturating_sub(prev.raw_cum_output_tokens),
+        )
+    } else {
+        (
+            raw_usage.input_tokens,
+            raw_usage.cached_tokens,
+            raw_usage.output_tokens,
+        )
+    };
+
+    let api_calls = (raw_usage.readonly_tools as u64).saturating_add(1);
+    let est_context_tokens = delta_in / api_calls;
+
+    let turn_usage = ReviewUsage {
+        input_tokens: delta_in,
+        cached_tokens: delta_cached,
+        output_tokens: delta_out,
+        readonly_tools: raw_usage.readonly_tools,
+    };
+
+    let next_session = if session_mode == SessionMode::Ephemeral {
+        None
+    } else {
+        let tid = observed_tid.or_else(|| prev_session.as_ref().map(|s| s.session_id.clone()));
+        tid.filter(|id| Uuid::parse_str(id).is_ok()).map(|id| {
+            let mut h = prev_session.unwrap_or_else(|| SessionHandle {
+                backend: "codex".into(),
+                session_id: id.clone(),
+                model: model.clone(),
+                effort: effort.clone(),
+                created_at_ms: now_ms(),
+                reviews: 0,
+                last_input_tokens: 0,
+                raw_cum_input_tokens: 0,
+                raw_cum_cached_tokens: 0,
+                raw_cum_output_tokens: 0,
+            });
+            h.session_id = id;
+            h.model = model;
+            h.effort = effort;
+            h.reviews = h.reviews.saturating_add(1);
+            h.last_input_tokens = est_context_tokens;
+            h.raw_cum_input_tokens = raw_usage.input_tokens;
+            h.raw_cum_cached_tokens = raw_usage.cached_tokens;
+            h.raw_cum_output_tokens = raw_usage.output_tokens;
+            h
+        })
+    };
+
+    (turn_usage, next_session)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_codex_exec_args(
     workspace_root: &Path,
@@ -1132,36 +1211,22 @@ impl AdvisorBackend for CodexBackend {
             }
         };
 
-        let next_session = if session_mode == SessionMode::Ephemeral {
-            None
-        } else {
-            let tid = stream
-                .thread_id
-                .or_else(|| req.session.as_ref().map(|s| s.session_id.clone()));
-            tid.filter(|id| Uuid::parse_str(id).is_ok()).map(|id| {
-                let mut h = req.session.unwrap_or_else(|| SessionHandle {
-                    backend: "codex".into(),
-                    session_id: id.clone(),
-                    model: req.model.clone(),
-                    effort: req.effort.clone(),
-                    created_at_ms: now_ms(),
-                    reviews: 0,
-                    last_input_tokens: 0,
-                });
-                h.session_id = id;
-                h.model = req.model.clone();
-                h.effort = req.effort.clone();
-                h.reviews = h.reviews.saturating_add(1);
-                h.last_input_tokens = stream.usage.input_tokens;
-                h
-            })
-        };
+        let resumed_tid_owned = resume_uuid.map(str::to_string);
+        let (turn_usage, next_session) = compute_codex_turn_usage_and_session(
+            session_mode,
+            req.session,
+            resumed_tid_owned.as_deref(),
+            stream.thread_id,
+            stream.usage,
+            req.model,
+            req.effort,
+        );
 
         ReviewOutcome::Succeeded(ReviewResponse {
             run_id: run_prefix,
             session: next_session,
             output: parsed,
-            usage: stream.usage,
+            usage: turn_usage,
             elapsed_ms,
         })
     }
@@ -1746,5 +1811,74 @@ mod tests {
         fs::create_dir_all(&broken_home).unwrap();
         fs::write(broken_home.join("config.toml"), "[[[invalid toml").unwrap();
         assert!(collect_all_mcp_keys_to_disable(&broken_home, &ws).is_err());
+    }
+
+    #[test]
+    fn codex_cumulative_usage_computes_exact_per_turn_deltas_and_context_occupancy() {
+        let tid = "019b0000-0000-7000-8000-000000000001";
+        // Turn 1 (fresh thread): 18711 in, 768 cached, 1127 out
+        let (u1, s1) = compute_codex_turn_usage_and_session(
+            SessionMode::Persistent,
+            None,
+            None,
+            Some(tid.into()),
+            ReviewUsage {
+                input_tokens: 18_711,
+                cached_tokens: 768,
+                output_tokens: 1_127,
+                readonly_tools: 0,
+            },
+            Some("acme/model-x".into()),
+            Some("high".into()),
+        );
+        let s1 = s1.unwrap();
+        assert_eq!(u1.input_tokens, 18_711);
+        assert_eq!(u1.cached_tokens, 768);
+        assert_eq!(u1.output_tokens, 1_127);
+        assert_eq!(s1.last_input_tokens, 18_711);
+        assert_eq!(s1.raw_cum_input_tokens, 18_711);
+
+        // Turn 2 (resumed): Codex reports cumulative 40035 in, 19456 cached, 1838 out
+        let (u2, s2) = compute_codex_turn_usage_and_session(
+            SessionMode::Persistent,
+            Some(s1),
+            Some(tid),
+            Some(tid.into()),
+            ReviewUsage {
+                input_tokens: 40_035,
+                cached_tokens: 19_456,
+                output_tokens: 1_838,
+                readonly_tools: 0,
+            },
+            Some("acme/model-x".into()),
+            Some("high".into()),
+        );
+        let s2 = s2.unwrap();
+        assert_eq!(u2.input_tokens, 21_324);
+        assert_eq!(u2.cached_tokens, 18_688);
+        assert_eq!(u2.output_tokens, 711);
+        assert_eq!(s2.last_input_tokens, 21_324);
+        assert_eq!(s2.raw_cum_input_tokens, 40_035);
+
+        // Turn 3 (resumed with 1 read-only tool call => 2 internal API requests):
+        // cumulative 86671 in (+46636 delta across 2 API calls => ~23318 est context occupancy!)
+        let (u3, s3) = compute_codex_turn_usage_and_session(
+            SessionMode::Persistent,
+            Some(s2),
+            Some(tid),
+            Some(tid.into()),
+            ReviewUsage {
+                input_tokens: 86_671,
+                cached_tokens: 60_000,
+                output_tokens: 3_000,
+                readonly_tools: 1,
+            },
+            Some("acme/model-x".into()),
+            Some("high".into()),
+        );
+        let s3 = s3.unwrap();
+        assert_eq!(u3.input_tokens, 46_636);
+        assert_eq!(s3.last_input_tokens, 23_318);
+        assert_eq!(s3.reviews, 3);
     }
 }

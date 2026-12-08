@@ -110,11 +110,28 @@ fn scan_last_complete_line(path: &Path) -> Result<(u64, u64), String> {
     Ok((last_nl_offset, line_count))
 }
 
+/// Detect Antigravity two-phase `<plan_execute_protocol>` system-message transitions.
+fn detect_plan_mode_system_msg(step: &RawStep) -> Option<bool> {
+    if step.step_type != "SYSTEM_MESSAGE" {
+        return None;
+    }
+    if step.content.contains("Plan mode is off:") {
+        Some(false)
+    } else if step.content.contains("Plan mode is on:") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// First attach or `/advisor on` tail seeding (DESIGN.md §5.1 #5):
-/// Positions `meta` and `review_cursor` at the last complete `\n` in `transcript.jsonl`,
-/// replays trailing lines (expanding window up to 1 MiB if the final line exceeds 64 KiB)
-/// to accurately restore `branch_max_step`, `in_plan_mode`, `in_control_turn`, `turn_substantive_tools`,
-/// `turn_has_mutations`, and `step_offsets`, handling any rewinds inside the tail window.
+/// Positions `meta` at the last complete `\n` in `transcript.jsonl`, replays trailing lines
+/// (expanding window up to 1 MiB if the final line exceeds 64 KiB) to accurately restore
+/// `branch_max_step`, `in_plan_mode`, `two_phase_plan_mode`, `in_control_turn`,
+/// `turn_substantive_tools`, `turn_has_mutations`, and `step_offsets`.
+/// When the file ends right after an active turn's newly written `USER_INPUT` (with no model
+/// response after it yet), `review_cursor` is aligned at that `USER_INPUT` offset so the current
+/// turn's full `<USER_REQUEST>` enters `<new_trajectory_steps>` instead of only the 16 KiB digest.
 pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result<(), String> {
     if !transcript_path.exists() {
         return Ok(());
@@ -163,15 +180,21 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
 
     let mut branch_max = -1i64;
     let mut in_plan = false;
+    let mut two_phase = state.two_phase_plan_mode;
     let mut in_ctrl = false;
     let mut last_user_hash = state.last_user_input_sha256.clone();
+    let mut trailing_open_user_turn: Option<(i64, u64, u64)> = None;
 
     if found_complete_line {
+        let slice_lines = chosen_slice.iter().filter(|&&b| b == b'\n').count() as u64;
         let mut cur_offset = chosen_start;
-        for line_bytes in chosen_slice.split(|&b| b == b'\n') {
-            let line_len = line_bytes.len() as u64 + 1;
-            if line_bytes.is_empty() {
-                cur_offset += line_len;
+
+        for (line_start_no, line_bytes) in (line_count.saturating_sub(slice_lines)..)
+            .zip(chosen_slice.split_inclusive(|&b| b == b'\n'))
+        {
+            let line_start_offset = cur_offset;
+            cur_offset += line_bytes.len() as u64;
+            if line_bytes.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
             }
             if let Ok(line_str) = std::str::from_utf8(line_bytes)
@@ -187,45 +210,59 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
                     state.step_offsets.split_off(&idx);
                     state.user_turn_steps.retain(|&s| s < idx);
                     branch_max = idx.saturating_sub(1);
-                    in_plan = false;
+                    in_plan = two_phase;
                     in_ctrl = false;
+                    trailing_open_user_turn = None;
                     state.turn_substantive_tools = 0;
                     state.turn_has_mutations = false;
                 }
 
-                state.record_step_offset(idx, cur_offset);
+                state.record_step_offset(idx, line_start_offset);
                 branch_max = branch_max.max(idx);
+
+                if let Some(plan_on) = detect_plan_mode_system_msg(&step) {
+                    two_phase = true;
+                    in_plan = plan_on;
+                }
 
                 if step.step_type == "USER_INPUT" {
                     let req = extract_user_request(&step.content);
                     if is_control_command(&req) {
                         in_ctrl = true;
+                        trailing_open_user_turn = None;
                     } else {
                         in_ctrl = false;
+                        if two_phase {
+                            in_plan = true;
+                        }
                         last_user_hash = sha256_hex(req.as_bytes());
                         state.user_turn_steps.push(idx);
                         state.turn_substantive_tools = 0;
                         state.turn_has_mutations = false;
+                        trailing_open_user_turn = Some((idx, line_start_offset, line_start_no));
                     }
-                } else if !in_ctrl && step.step_type == "PLANNER_RESPONSE" && step.status == "DONE"
-                {
-                    for tc in &step.tool_calls {
-                        if tc.name == "enter_plan_mode" {
-                            in_plan = true;
-                        } else if tc.name == "exit_plan_mode" {
-                            in_plan = false;
-                        }
-                        if !is_non_substantive_tool(&tc.name) {
-                            state.turn_substantive_tools =
-                                state.turn_substantive_tools.saturating_add(1);
-                        }
-                        if !is_read_only_tool(&tc.name) {
-                            state.turn_has_mutations = true;
+                } else if !in_ctrl && step.step_type == "PLANNER_RESPONSE" {
+                    trailing_open_user_turn = None;
+                    if step.status == "DONE" {
+                        for tc in &step.tool_calls {
+                            if tc.name == "enter_plan_mode" {
+                                two_phase = true;
+                                in_plan = true;
+                            } else if tc.name == "exit_plan_mode" {
+                                two_phase = true;
+                                in_plan = false;
+                            }
+                            if !is_non_substantive_tool(&tc.name) {
+                                state.turn_substantive_tools =
+                                    state.turn_substantive_tools.saturating_add(1);
+                            }
+                            if !is_read_only_tool(&tc.name) {
+                                state.turn_has_mutations = true;
+                            }
                         }
                     }
                 }
             }
-            cur_offset += line_len;
         }
     }
 
@@ -236,15 +273,27 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
     state.transcript_size = end_offset;
     state.branch_max_step = branch_max;
     state.in_plan_mode = in_plan;
+    state.two_phase_plan_mode = two_phase;
     state.in_control_turn = in_ctrl;
     state.last_user_input_sha256 = last_user_hash;
-    state.review_cursor = ReviewCursor {
-        byte_offset: end_offset,
-        line_no: line_count,
-        max_reviewed_step: branch_max,
-        in_control_turn: in_ctrl,
-        pairing: Default::default(),
-    };
+    if let Some((u_idx, u_off, u_line)) = trailing_open_user_turn {
+        state.human_turn_seq = state.human_turn_seq.max(1);
+        state.review_cursor = ReviewCursor {
+            byte_offset: u_off,
+            line_no: u_line,
+            max_reviewed_step: u_idx.saturating_sub(1),
+            in_control_turn: false,
+            pairing: Default::default(),
+        };
+    } else {
+        state.review_cursor = ReviewCursor {
+            byte_offset: end_offset,
+            line_no: line_count,
+            max_reviewed_step: branch_max,
+            in_control_turn: in_ctrl,
+            pairing: Default::default(),
+        };
+    }
     state.needs_context_digest = true;
     Ok(())
 }
@@ -415,7 +464,7 @@ pub fn sync_transcript(
             state.branch_epoch = state.branch_epoch.saturating_add(1);
             state.in_control_turn = false;
             state.review_cursor.in_control_turn = false;
-            state.in_plan_mode = false;
+            state.in_plan_mode = state.two_phase_plan_mode;
 
             let invalidated = outbox.find_pending_from_step(idx);
             for inv_note in &invalidated {
@@ -501,6 +550,11 @@ pub fn sync_transcript(
         state.record_step_offset(idx, line_byte_offset);
         state.branch_max_step = state.branch_max_step.max(idx);
 
+        if let Some(plan_on) = detect_plan_mode_system_msg(&step) {
+            state.two_phase_plan_mode = true;
+            state.in_plan_mode = plan_on;
+        }
+
         // 2. Identify and skip /advisor control turn ranges
         if step.step_type == "USER_INPUT" {
             let req = extract_user_request(&step.content);
@@ -509,6 +563,9 @@ pub fn sync_transcript(
                 continue;
             } else {
                 state.in_control_turn = false;
+                if state.two_phase_plan_mode {
+                    state.in_plan_mode = true;
+                }
             }
         }
         if state.in_control_turn {
@@ -541,8 +598,10 @@ pub fn sync_transcript(
         if step.step_type == "PLANNER_RESPONSE" && step.status == "DONE" {
             for tc in &step.tool_calls {
                 if tc.name == "enter_plan_mode" {
+                    state.two_phase_plan_mode = true;
                     state.in_plan_mode = true;
                 } else if tc.name == "exit_plan_mode" {
+                    state.two_phase_plan_mode = true;
                     state.in_plan_mode = false;
                 }
                 if !is_non_substantive_tool(&tc.name) {
@@ -824,5 +883,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(detect_subagent(&sub_tr), Some(true));
+    }
+
+    #[test]
+    fn seed_from_tail_preserves_trailing_open_user_input_and_tracks_two_phase_plan_mode() {
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript.jsonl");
+        let cfg = Config::default();
+
+        let l0 = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nOld task\n</USER_REQUEST>"}"#;
+        let l1 = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"exit_plan_mode","args":{}}]}"#;
+        let l2 = r#"{"step_index":2,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"Plan mode is off: execution model running"}"#;
+        let l3 = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"All done."}"#;
+        let l4 = r#"{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nBrand new planning question\n</USER_REQUEST>"}"#;
+        let prefix = format!("{l0}\n{l1}\n{l2}\n{l3}\n");
+        let full = format!("{prefix}{l4}\n");
+        fs::write(&tr, &full).unwrap();
+
+        let mut st = State::default();
+        seed_state_from_tail(&mut st, &tr).unwrap();
+
+        // Trailing open USER_INPUT (step 4) stays ahead of review_cursor so it enters <new_trajectory_steps>!
+        assert_eq!(st.meta.byte_offset, full.len() as u64);
+        assert_eq!(st.review_cursor.byte_offset, prefix.len() as u64);
+        assert_eq!(st.review_cursor.max_reviewed_step, 3);
+        assert_eq!(st.human_turn_seq, 1);
+        // Two-phase plan mode detected from step 1/2 -> step 4 USER_INPUT automatically starts in plan mode!
+        assert!(st.two_phase_plan_mode);
+        assert!(st.in_plan_mode);
+
+        let batch = read_batch(&st.review_cursor, &st.dead_ranges, &tr, &cfg).unwrap();
+        assert!(batch.rendered_text.contains("Brand new planning question"));
+        assert!(!batch.rendered_text.contains("Old task"));
     }
 }

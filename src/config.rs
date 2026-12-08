@@ -267,6 +267,7 @@ pub struct Config {
     pub log_level: LogLevel,
     pub keep_normal_runs: usize,
     pub keep_failed_runs: usize,
+    pub gc_days: u64,
     pub redact_path_globs: Vec<String>,
     pub backends: BackendsConfig,
 }
@@ -278,8 +279,8 @@ impl Default for Config {
             subagents: false,
             backend: "codex".to_string(),
             review_mode: ReviewMode::Turn,
-            review_interval: 1,
-            min_batch_steps: 2,
+            review_interval: 3,
+            min_batch_steps: 4,
             max_reviews_per_turn: 12,
             max_notes_per_update: 4,
             continue_severity: Severity::Concern,
@@ -291,11 +292,12 @@ impl Default for Config {
             include_reasoning: true,
             wip_concern: WipConcern::Defer,
             notify_desktop: false,
-            rotate_input_tokens: 48_000,
+            rotate_input_tokens: 96_000,
             rotate_max_reviews: 30,
             log_level: LogLevel::Info,
             keep_normal_runs: 20,
             keep_failed_runs: 10,
+            gc_days: 14,
             redact_path_globs: default_redact_globs(),
             backends: BackendsConfig::default(),
         }
@@ -506,8 +508,8 @@ enabled = true
 subagents = false
 backend = "codex"
 review_mode = "turn"              # "turn" | "agent-end"
-review_interval = 1
-min_batch_steps = 2
+review_interval = 3
+min_batch_steps = 4
 max_reviews_per_turn = 12
 max_notes_per_update = 4
 continue_severity = "concern"     # "nit" | "concern" | "blocker"
@@ -519,11 +521,12 @@ review_pure_chat = false
 include_reasoning = true
 wip_concern = "defer"             # "defer" | "steer"
 notify_desktop = false
-rotate_input_tokens = 48000
+rotate_input_tokens = 96000
 rotate_max_reviews = 30
 log_level = "info"                # "info" | "debug"
 keep_normal_runs = 20
 keep_failed_runs = 10
+gc_days = 14                      # auto lazy GC (0 disables automatic GC)
 
 [backends.codex]
 bin = ""
@@ -570,16 +573,93 @@ pub fn user_home_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
-pub fn resolve_data_dir(override_dir: Option<&Path>) -> PathBuf {
+/// Pure 5-tier data directory resolution so Hooks (`PLUGIN_DATA`), `run_command` shells
+/// (`ANTIGRAVITY_APP_DATA_DIR`), and external terminals (`.data_dir` pointer / host auto-detect)
+/// ALWAYS converge on the exact same persistent plugin data directory.
+pub fn resolve_data_dir_with(
+    override_dir: Option<&Path>,
+    plugin_data_env: Option<&str>,
+    app_data_env: Option<&str>,
+    pointer_files: &[PathBuf],
+    home_dir: &Path,
+) -> PathBuf {
     if let Some(p) = override_dir {
         return p.to_path_buf();
     }
-    if let Ok(v) = env::var("PLUGIN_DATA")
-        && !v.trim().is_empty()
-    {
+    if let Some(v) = plugin_data_env.map(str::trim).filter(|s| !s.is_empty()) {
         return PathBuf::from(v);
     }
-    user_home_dir().join(".gemini").join("agy-advisor")
+    if let Some(v) = app_data_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(v).join("plugin_data").join("agy-advisor");
+    }
+    for ptr in pointer_files {
+        if let Ok(raw) = fs::read_to_string(ptr) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_dir() || p.parent().is_some_and(|par| par.is_dir()) {
+                    return p;
+                }
+            }
+        }
+    }
+    let gemini_dir = home_dir.join(".gemini");
+    for host in ["antigravity", "antigravity-ide", "antigravity-cli"] {
+        let host_dir = gemini_dir.join(host);
+        if host_dir.is_dir() {
+            return host_dir.join("plugin_data").join("agy-advisor");
+        }
+    }
+    gemini_dir
+        .join("antigravity")
+        .join("plugin_data")
+        .join("agy-advisor")
+}
+
+pub fn resolve_data_dir(override_dir: Option<&Path>) -> PathBuf {
+    let plugin_data = env::var("PLUGIN_DATA").ok();
+    let app_data = env::var("ANTIGRAVITY_APP_DATA_DIR").ok();
+    let mut pointers = Vec::new();
+    if let Ok(exe) = env::current_exe()
+        && let Some(plugin_root) = exe.parent().and_then(|b| b.parent())
+        && plugin_root.join("plugin.json").is_file()
+    {
+        pointers.push(plugin_root.join(".data_dir"));
+    }
+    let def_ptr = default_plugin_dir().join(".data_dir");
+    if !pointers.contains(&def_ptr) {
+        pointers.push(def_ptr);
+    }
+    resolve_data_dir_with(
+        override_dir,
+        plugin_data.as_deref(),
+        app_data.as_deref(),
+        &pointers,
+        &user_home_dir(),
+    )
+}
+
+/// Record the active `data_dir` path inside `<plugin_dir>/.data_dir` so external CLI invocations
+/// outside Antigravity's hook / `run_command` environment resolve the exact same `PLUGIN_DATA`.
+pub fn record_plugin_data_pointer(plugin_dir: &Path, data_dir: &Path) {
+    if !plugin_dir.join("plugin.json").is_file() {
+        return;
+    }
+    let ptr_path = plugin_dir.join(".data_dir");
+    let desired = format!("{}\n", data_dir.to_string_lossy());
+    if fs::read_to_string(&ptr_path).ok().as_deref() == Some(desired.as_str()) {
+        return;
+    }
+    let tmp = plugin_dir.join(format!(".data_dir.tmp.{}", std::process::id()));
+    let wrote = create_private_file(&tmp)
+        .and_then(|mut f| {
+            f.write_all(desired.as_bytes())?;
+            f.sync_all()
+        })
+        .is_ok();
+    if wrote {
+        let _ = fs::rename(&tmp, &ptr_path);
+    }
 }
 
 pub fn default_plugin_dir() -> PathBuf {
@@ -806,5 +886,67 @@ spec_path = "./evil_spec.json"
         fs::write(&p, "this is = [broken toml").unwrap();
         assert!(upsert_toml_value(&p, &["enabled"], toml::Value::Boolean(false), true).is_err());
         assert_eq!(fs::read_to_string(&p).unwrap(), "this is = [broken toml");
+    }
+
+    #[test]
+    fn resolve_data_dir_five_tier_precedence() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let ide_dir = home.join(".gemini/antigravity-ide");
+        fs::create_dir_all(&ide_dir).unwrap();
+
+        let ptr_target = tmp.path().join("custom_plugin_data/agy-advisor");
+        fs::create_dir_all(&ptr_target).unwrap();
+        let ptr_file = tmp.path().join(".data_dir");
+        fs::write(&ptr_file, format!("{}\n", ptr_target.display())).unwrap();
+
+        // 1. Explicit override wins over everything
+        let ov = tmp.path().join("override");
+        assert_eq!(
+            resolve_data_dir_with(
+                Some(&ov),
+                Some("/from/plugin_data"),
+                Some("/from/app_data"),
+                std::slice::from_ref(&ptr_file),
+                &home,
+            ),
+            ov
+        );
+
+        // 2. PLUGIN_DATA beats ANTIGRAVITY_APP_DATA_DIR & pointer
+        assert_eq!(
+            resolve_data_dir_with(
+                None,
+                Some("/from/plugin_data"),
+                Some("/from/app_data"),
+                std::slice::from_ref(&ptr_file),
+                &home,
+            ),
+            PathBuf::from("/from/plugin_data")
+        );
+
+        // 3. ANTIGRAVITY_APP_DATA_DIR maps to <app_data>/plugin_data/agy-advisor
+        assert_eq!(
+            resolve_data_dir_with(
+                None,
+                None,
+                Some("/from/app_data"),
+                std::slice::from_ref(&ptr_file),
+                &home,
+            ),
+            PathBuf::from("/from/app_data/plugin_data/agy-advisor")
+        );
+
+        // 4. Pointer file works when zero env vars are set
+        assert_eq!(
+            resolve_data_dir_with(None, None, None, std::slice::from_ref(&ptr_file), &home),
+            ptr_target
+        );
+
+        // 5. Auto-detects existing ~/.gemini/antigravity-ide when no pointer exists
+        assert_eq!(
+            resolve_data_dir_with(None, None, None, &[], &home),
+            ide_dir.join("plugin_data/agy-advisor")
+        );
     }
 }

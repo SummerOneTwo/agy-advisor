@@ -329,6 +329,9 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
 
         if !has_more_work {
             obs::log_reviewer(&conv_dir, "reviewer_exit", exit_reason, json!({}));
+            // Opportunistic throttled background GC (at most once every 12h, after releasing reviewer.lock)
+            let gc_days = Config::load(data_dir, None).config.gc_days;
+            let _ = crate::ctl::maybe_run_auto_gc(data_dir, gc_days, conv_id);
             return Ok(());
         }
         obs::log_reviewer(

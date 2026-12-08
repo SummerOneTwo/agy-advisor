@@ -403,6 +403,11 @@ fn ctl_gc_respects_active_env_conv_skips_symlinks_and_removes_expired_dirs() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&victim_dir, data.join("conversations/symlinked_victim")).unwrap();
 
+    // Plant an expired diag bundle too
+    let old_diag = data.join("diag/diag-old-1");
+    fs::create_dir_all(&old_diag).unwrap();
+    fs::write(old_diag.join("doctor.txt"), "old diag").unwrap();
+
     // Sleep briefly so both dirs have mtime strictly < now_ms() when `--days 0` runs
     std::thread::sleep(std::time::Duration::from_millis(25));
 
@@ -411,8 +416,52 @@ fn ctl_gc_respects_active_env_conv_skips_symlinks_and_removes_expired_dirs() {
         &[("ANTIGRAVITY_CONVERSATION_ID", active_id)],
     );
     assert!(ok, "ctl gc failed: {err}");
-    assert!(out.contains("removed 1 conversation(s)"), "unexpected gc out: {out}");
+    assert!(
+        out.contains("removed 1 conversation(s) and 1 diag bundle(s)"),
+        "unexpected gc out: {out}"
+    );
     assert!(active_dir.exists(), "active env conversation must be spared");
     assert!(!expired_dir.exists(), "expired inactive conversation should be removed");
+    assert!(!old_diag.exists(), "expired diag bundle should be removed");
     assert!(victim_dir.exists(), "symlink target must NEVER be touched or deleted");
+
+    // Verify throttled auto-GC runs once, writes .last_gc_ms, and skips immediate second invocation
+    let first = agy_advisor::ctl::maybe_run_auto_gc(&data, 14, active_id);
+    assert!(first.is_some());
+    assert!(data.join(".last_gc_ms").is_file());
+    let second = agy_advisor::ctl::maybe_run_auto_gc(&data, 14, active_id);
+    assert!(second.is_none(), "auto-GC must throttle within 12h interval");
+}
+
+#[test]
+fn ctl_converges_on_antigravity_app_data_dir_without_explicit_data_dir() {
+    let tmp = TempDir::new().unwrap();
+    let app_data = tmp.path().join("antigravity_app_data");
+    let plugin_data = app_data.join("plugin_data/agy-advisor");
+    let conv_id = "conv-unified-data-dir";
+    let conv_dir = agy_advisor::state::conversation_dir(&plugin_data, conv_id);
+    let mut st = agy_advisor::state::State {
+        conv_id: conv_id.into(),
+        ..Default::default()
+    };
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    // Invoking `ctl list` WITHOUT `--data-dir` and WITHOUT `PLUGIN_DATA` (only `ANTIGRAVITY_APP_DATA_DIR`,
+    // exactly like Antigravity's `run_command` shell!) MUST discover `plugin_data/agy-advisor`!
+    let mut cmd = Command::new(bin_path());
+    cmd.args(["ctl", "list"])
+        .env_remove("PLUGIN_DATA")
+        .env_remove("AGY_ADVISOR_CHILD")
+        .env("ANTIGRAVITY_APP_DATA_DIR", &app_data);
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "ctl list failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(conv_id),
+        "expected ctl list to discover {conv_id} via ANTIGRAVITY_APP_DATA_DIR, got: {stdout}"
+    );
 }

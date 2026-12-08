@@ -236,6 +236,7 @@ pub fn run_install(
         false,
         false,
     )?;
+    crate::config::record_plugin_data_pointer(&plugin_dir, &data_dir);
 
     let hooks_json = serde_json::to_string_pretty(&render_hooks_json(cfg))
         .map_err(|e| format!("serialize hooks.json: {e}"))?;

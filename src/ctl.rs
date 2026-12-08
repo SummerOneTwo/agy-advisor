@@ -8,7 +8,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use crate::backend::{HostEnv, create_backend};
 use crate::config::{
-    Config, create_private_file, ensure_private_dir, resolve_data_dir, upsert_toml_value,
+    Config, create_private_file, ensure_private_dir, open_private_rw, resolve_data_dir,
+    upsert_toml_value,
 };
 use crate::doctor::{collect_doctor_report, format_doctor_report};
 use crate::guard::AdvisorEmissionGuard;
@@ -985,14 +986,31 @@ fn cmd_reset(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_gc(data_dir: &Path, days: u64) -> Result<(), String> {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GcStats {
+    pub removed_convs: usize,
+    pub removed_diags: usize,
+}
+
+const AUTO_GC_INTERVAL_MS: u64 = 12 * 3_600_000;
+
+/// Perform safe garbage collection of:
+/// 1. Expired conversation directories under `<data_dir>/conversations/` (with strict
+///    `reviewer.lock -> state.lock` ordering, symlink rejection, active-conv protection, and
+///    backend session deletion via `end_session`).
+/// 2. Expired diagnostic bundle directories under `<data_dir>/diag/`.
+pub fn perform_gc(
+    data_dir: &Path,
+    days: u64,
+    active_conv_override: Option<&str>,
+) -> Result<GcStats, String> {
     let cutoff_ms = now_ms().saturating_sub(days.saturating_mul(86_400_000));
     let active_env_conv = env::var("ANTIGRAVITY_CONVERSATION_ID")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let all = list_all_conversations(data_dir);
-    let mut removed = 0usize;
+    let mut stats = GcStats::default();
 
     for entry in all {
         if entry.mtime_ms >= cutoff_ms {
@@ -1003,10 +1021,11 @@ fn cmd_gc(data_dir: &Path, days: u64) -> Result<(), String> {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("");
-        if active_env_conv
-            .as_deref()
-            .is_some_and(|ac| ac == entry.conv_id || sanitize_conv_id(ac) == dir_name)
-        {
+        let is_active = [active_env_conv.as_deref(), active_conv_override]
+            .into_iter()
+            .flatten()
+            .any(|ac| ac == entry.conv_id || sanitize_conv_id(ac) == dir_name);
+        if is_active {
             continue;
         }
 
@@ -1056,10 +1075,82 @@ fn cmd_gc(data_dir: &Path, days: u64) -> Result<(), String> {
         }
         drop(rev_lock);
         if fs::remove_dir_all(&entry.dir).is_ok() {
-            removed += 1;
+            stats.removed_convs += 1;
         }
     }
 
-    println!("GC complete: removed {removed} conversation(s) inactive for >{days} days.");
+    // Also prune expired diagnostic bundles under `<data_dir>/diag/`
+    let diag_root = data_dir.join("diag");
+    if let (Ok(canon_diag), Ok(entries)) = (fs::canonicalize(&diag_root), fs::read_dir(&diag_root)) {
+        for entry in entries.flatten() {
+            if !entry
+                .file_type()
+                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+            {
+                continue;
+            }
+            let dir = entry.path();
+            if fs::canonicalize(&dir)
+                .ok()
+                .and_then(|c| c.parent().map(Path::to_path_buf))
+                .as_ref()
+                != Some(&canon_diag)
+            {
+                continue;
+            }
+            let mtime_ms = fs::metadata(&dir)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(u64::MAX);
+            if mtime_ms < cutoff_ms && fs::remove_dir_all(&dir).is_ok() {
+                stats.removed_diags += 1;
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
+/// Throttled automatic lazy GC called by exiting detached reviewer daemons (at most once per 12h,
+/// protected by non-blocking `<data_dir>/.gc.lock`, zero hook-path latency impact).
+pub fn maybe_run_auto_gc(data_dir: &Path, gc_days: u64, active_conv_id: &str) -> Option<GcStats> {
+    if gc_days == 0 {
+        return None;
+    }
+    if ensure_private_dir(data_dir).is_err() {
+        return None;
+    }
+    let lock_path = data_dir.join(".gc.lock");
+    let lock_file = open_private_rw(&lock_path).ok()?;
+    if lock_file.try_lock().is_err() {
+        return None;
+    }
+
+    let stamp_path = data_dir.join(".last_gc_ms");
+    let now = now_ms();
+    if let Ok(raw) = fs::read_to_string(&stamp_path)
+        && let Ok(last_ms) = raw.trim().parse::<u64>()
+        && now.saturating_sub(last_ms) < AUTO_GC_INTERVAL_MS
+    {
+        let _ = lock_file.unlock();
+        return None;
+    }
+
+    if let Ok(mut f) = create_private_file(&stamp_path) {
+        let _ = f.write_all(now.to_string().as_bytes());
+    }
+    let res = perform_gc(data_dir, gc_days, Some(active_conv_id)).ok();
+    let _ = lock_file.unlock();
+    res
+}
+
+fn cmd_gc(data_dir: &Path, days: u64) -> Result<(), String> {
+    let stats = perform_gc(data_dir, days, None)?;
+    println!(
+        "GC complete: removed {} conversation(s) and {} diag bundle(s) inactive for >{days} days.",
+        stats.removed_convs, stats.removed_diags
+    );
     Ok(())
 }

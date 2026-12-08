@@ -211,6 +211,17 @@ pub fn spawn_detached_reviewer(data_dir: &Path, conv_id: &str) -> Result<u32, St
 pub fn run_hook(stage: HookStage) -> Result<(), String> {
     let t0 = Instant::now();
     let data_dir = resolve_data_dir(None);
+    // Record the host-provided PLUGIN_DATA into <PLUGIN_ROOT>/.data_dir ONLY when both env vars
+    // are explicitly set by the Antigravity plugin runtime (keeps tests isolated).
+    if let (Ok(plugin_root), Ok(plugin_data)) = (env::var("PLUGIN_ROOT"), env::var("PLUGIN_DATA"))
+        && !plugin_root.trim().is_empty()
+        && !plugin_data.trim().is_empty()
+    {
+        crate::config::record_plugin_data_pointer(
+            Path::new(plugin_root.trim()),
+            Path::new(plugin_data.trim()),
+        );
+    }
     let stage_name = match stage {
         HookStage::PreInvocation => "PreInvocation",
         HookStage::PostInvocation => "PostInvocation",
@@ -717,6 +728,8 @@ fn handle_post_invocation(
                 (false, "skip_disabled")
             } else if cfg.review_mode != ReviewMode::Turn {
                 (false, "review_mode_agent_end")
+            } else if state.in_plan_mode {
+                (false, "in_plan_mode")
             } else if !cfg.review_pure_chat && state.turn_substantive_tools == 0 {
                 (false, "pure_chat_skipped")
             } else if unreviewed == 0 {
@@ -875,12 +888,26 @@ fn handle_stop(
                     StopWaitOn::Mutations => state.turn_has_mutations,
                     StopWaitOn::All => true,
                 };
-                let early_reason = if !qualifies_for_wait {
+                let skip_plan_mode = state.in_plan_mode && !cfg.review_pure_chat;
+                let continue_blocked_reason = if state.in_plan_mode {
+                    Some("plan_mode_zero_wait")
+                } else if state.auto_resume_suppressed {
+                    Some("suppressed_user_canceled")
+                } else if state.continuations_this_turn >= cfg.max_continuations {
+                    Some("max_continuations_reached")
+                } else {
+                    None
+                };
+                let early_reason = if skip_plan_mode {
+                    Some("plan_mode_zero_wait")
+                } else if !qualifies_for_wait {
                     match cfg.stop_wait_on {
                         StopWaitOn::Tools => Some("pure_chat_zero_wait"),
                         StopWaitOn::Mutations => Some("mutations_only_zero_wait"),
                         StopWaitOn::All => None,
                     }
+                } else if let Some(r) = continue_blocked_reason {
+                    Some(r)
                 } else if cfg.stop_wait == StopWait::Off {
                     Some("stop_wait_off")
                 } else if !state.health.can_run(now_ms()) {
@@ -890,10 +917,13 @@ fn handle_stop(
                 };
 
                 let already_done = state.is_final_review_done(fb);
-                let should_spawn = (qualifies_for_wait || cfg.review_pure_chat)
+                let should_spawn = !skip_plan_mode
+                    && (qualifies_for_wait || cfg.review_pure_chat)
                     && state.health.can_run(now_ms())
                     && !already_done;
                 let need_wait = wait_budget.is_some()
+                    && !skip_plan_mode
+                    && continue_blocked_reason.is_none()
                     && qualifies_for_wait
                     && state.health.can_run(now_ms())
                     && !already_done;
