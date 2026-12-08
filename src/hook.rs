@@ -204,10 +204,13 @@ pub fn spawn_detached_reviewer(data_dir: &Path, conv_id: &str) -> Result<u32, St
         return Ok(child.id());
     }
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn detached reviewer: {e}"))?;
-    Ok(child.id())
+    #[cfg(not(windows))]
+    {
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("spawn detached reviewer: {e}"))?;
+        Ok(child.id())
+    }
 }
 
 pub fn run_hook(stage: HookStage) -> Result<(), String> {

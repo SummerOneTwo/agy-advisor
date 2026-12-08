@@ -1,9 +1,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use uuid::Uuid;
 
@@ -48,6 +46,9 @@ fn probe_detached_setsid_survival() -> Result<String, String> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::thread;
+        use std::time::Instant;
         let marker = env::temp_dir().join(format!("agy-probe-setsid-{}", Uuid::new_v4().simple()));
         let mut cmd = Command::new("/bin/sh");
         cmd.args([
