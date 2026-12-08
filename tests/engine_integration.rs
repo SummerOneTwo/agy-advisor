@@ -58,6 +58,20 @@ fn run_hook_bin(
     (parsed, t0.elapsed())
 }
 
+fn wait_for_review_prompt(conv_dir: &Path, timeout: Duration) {
+    let dl = Instant::now() + timeout;
+    while Instant::now() < dl {
+        if let Ok(entries) = fs::read_dir(conv_dir.join("run"))
+            && entries
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().ends_with(".prompt.md"))
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn wait_until_reviewer_idle(data_dir: &Path, conv_id: &str, timeout: Duration) {
     let conv_dir = agy_advisor::state::conversation_dir(data_dir, conv_id);
     let dl = Instant::now() + timeout;
@@ -408,7 +422,7 @@ fn generation_bump_preempts_in_flight_review_and_marks_fault_run() {
     let spec = tmp.path().join("spec.json");
     fs::write(
         &spec,
-        r#"{"responses":[{"delay_ms":4000,"notes":[{"severity":"nit","note":"slow"}]}]}"#,
+        r#"{"responses":[{"delay_ms":6000,"notes":[{"severity":"nit","note":"slow"}]}]}"#,
     )
     .unwrap();
 
@@ -451,13 +465,14 @@ fn generation_bump_preempts_in_flight_review_and_marks_fault_run() {
         }),
     );
 
-    // Wait briefly for reviewer to enter backend.review(), then bump generation barrier!
+    // Wait for reviewer to actually enter backend.review() (indicated by `.prompt.md`),
+    // then bump generation barrier so preemption is deterministic even on slower CI runners.
     let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
-    thread::sleep(Duration::from_millis(250));
+    wait_for_review_prompt(&conv_dir, Duration::from_secs(4));
     agy_advisor::state::write_generation_file(&conv_dir, 1).unwrap();
 
-    // Wait for preempted audit record to appear (well under the 4s delay!)
-    let dl = Instant::now() + Duration::from_secs(2);
+    // Wait for preempted audit record to appear (well under the 6s delay!)
+    let dl = Instant::now() + Duration::from_secs(3);
     let mut saw_preempted = false;
     while Instant::now() < dl {
         if let Ok(audit) = fs::read_to_string(conv_dir.join("advisor.jsonl"))
@@ -891,8 +906,9 @@ fn ctl_reset_preempts_active_reviewer_without_lock_timeout() {
         }),
     );
 
-    // Wait briefly so reviewer enters the 6s scripted review, then run `ctl reset`!
-    thread::sleep(Duration::from_millis(250));
+    // Wait for reviewer to enter the 6s scripted review, then run `ctl reset`!
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    wait_for_review_prompt(&conv_dir, Duration::from_secs(4));
     let t0 = Instant::now();
     let out = Command::new(bin_path())
         .args([
