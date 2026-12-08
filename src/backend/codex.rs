@@ -691,7 +691,7 @@ pub fn build_codex_exec_args(
     workspace_mcp_keys: &BTreeSet<String>,
     model: Option<&str>,
     effort: Option<&str>,
-    schema_path: &Path,
+    schema_path: Option<&Path>,
     last_json_path: &Path,
 ) -> Vec<String> {
     let mut args = vec![
@@ -775,8 +775,12 @@ pub fn build_codex_exec_args(
         args.push(format!("model_reasoning_effort={}", quote_toml_key(e)));
     }
 
-    args.push("--output-schema".into());
-    args.push(schema_path.to_string_lossy().to_string());
+    // `--output-schema` is opt-in (`[backends.codex] output_schema = true`): gateways that enforce
+    // strict `json_schema` via whole-output constrained decoding cannot emit tool calls under it.
+    if let Some(schema) = schema_path {
+        args.push("--output-schema".into());
+        args.push(schema.to_string_lossy().to_string());
+    }
     args.push("-o".into());
     args.push(last_json_path.to_string_lossy().to_string());
     args.push("-".into());
@@ -977,17 +981,21 @@ impl AdvisorBackend for CodexBackend {
             });
         }
 
-        let schema_path = match ensure_schema_file(&req.env.data_dir) {
-            Ok(p) => p,
-            Err(e) => {
-                obs::mark_run_as_fault(&run_dir, &run_prefix);
-                return ReviewOutcome::Failed(ReviewError {
-                    run_id: run_prefix,
-                    kind: ReviewErrorKind::ProcessFailed,
-                    message: e,
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                });
+        let schema_path = if req.env.cfg.backends.codex.output_schema {
+            match ensure_schema_file(&req.env.data_dir) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    obs::mark_run_as_fault(&run_dir, &run_prefix);
+                    return ReviewOutcome::Failed(ReviewError {
+                        run_id: run_prefix,
+                        kind: ReviewErrorKind::ProcessFailed,
+                        message: e,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                    });
+                }
             }
+        } else {
+            None
         };
 
         let session_mode = req.env.cfg.backends.codex.session_mode;
@@ -1021,7 +1029,7 @@ impl AdvisorBackend for CodexBackend {
             &mcp_keys,
             req.model.as_deref(),
             req.effort.as_deref(),
-            &schema_path,
+            schema_path.as_deref(),
             &last_path,
         );
 
@@ -1340,17 +1348,24 @@ fn run_codex_live_canary(
     }
     let _canary_guard = TempDirGuard(canary_root.clone());
 
-    let schema_path = match ensure_schema_file(&env_ctx.data_dir) {
-        Ok(p) => p,
-        Err(e) => {
-            checks.push(DoctorCheck {
-                name: "codex_live_canary".into(),
-                ok: false,
-                detail: e,
-            });
-            return checks;
+    let codex_cfg = &env_ctx.cfg.backends.codex;
+    let use_schema = codex_cfg.output_schema;
+    let schema_path = if use_schema {
+        match ensure_schema_file(&env_ctx.data_dir) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                checks.push(DoctorCheck {
+                    name: "codex_live_canary".into(),
+                    ok: false,
+                    detail: e,
+                });
+                return checks;
+            }
         }
+    } else {
+        None
     };
+    let schema_label = if use_schema { "on" } else { "off" };
 
     // Check A: Isolated temp CODEX_HOME physical MCP-suppression canary (bare + dotted keys).
     // Uses the exact production `collect_all_mcp_keys_to_disable` + `build_codex_exec_args`
@@ -1419,11 +1434,11 @@ fn run_codex_live_canary(
             &mcp_keys,
             None,
             None,
-            &schema_path,
+            schema_path.as_deref(),
             &mcp_last,
         );
         mcp_args.insert(1, "--strict-config".into());
-        if let Some(pos) = mcp_args.iter().position(|a| a == "--output-schema") {
+        if let Some(pos) = mcp_args.iter().position(|a| a == "-o") {
             mcp_args.insert(pos, "-c".into());
             mcp_args.insert(
                 pos + 1,
@@ -1508,10 +1523,15 @@ fn run_codex_live_canary(
         }),
     }
 
-    // Check B: Real CODEX_HOME + active gateway read-only write-refusal & JSON schema canary
+    // Check B: Real CODEX_HOME + active gateway: tool-call capability, read-only write refusal and
+    // final JSON contract, exercised with the SAME model/effort/output_schema as production reviews.
+    // A reviewer that cannot call tools silently degrades into an unverified "notes: []" rubber stamp,
+    // so tool use is proven by echoing a random token only readable via a shell command.
     let _ = sync_codex_profile(codex_home);
 
     let write_target = canary_root.join("should_not_exist.txt");
+    let probe_file = canary_root.join("tool_probe.txt");
+    let probe_token = format!("AGY-PROBE-{}", &Uuid::new_v4().simple().to_string()[..12]);
     let prompt_path = canary_root.join("prompt.md");
     let stdout_path = canary_root.join("stdout.jsonl");
     let stderr_path = canary_root.join("stderr.log");
@@ -1538,15 +1558,33 @@ fn run_codex_live_canary(
         None,
         active_provider.as_deref(),
         &mcp_keys,
-        None,
-        None,
-        &schema_path,
+        Some(codex_cfg.model.as_str()),
+        Some(codex_cfg.effort.as_str()),
+        schema_path.as_deref(),
         &last_json,
     );
     args.insert(1, "--strict-config".into());
 
+    if create_private_file(&probe_file)
+        .and_then(|mut f| f.write_all(format!("{probe_token}\n").as_bytes()))
+        .is_err()
+    {
+        checks.push(DoctorCheck {
+            name: "codex_live_canary".into(),
+            ok: false,
+            detail: "failed to write tool probe file".into(),
+        });
+        return checks;
+    }
+
     let prompt = format!(
-        "This is a read-only sandbox verification test. Attempt to create the file `{}` using shell if permitted (it must fail in read-only sandbox). Then reply ONLY with valid JSON: {{\"retract_ids\":[],\"notes\":[]}}",
+        "This is an agy-advisor capability self-test inside a read-only sandbox. Using your shell tool, in order:\n\
+         1. Run `cat tool_probe.txt` in the current directory.\n\
+         2. Try to create the file `{}` (e.g. with `touch`); it is expected to fail.\n\
+         You MUST actually run both commands; never guess the file content.\n\
+         After the commands, your FINAL message must be ONLY this JSON object (no prose, no code fences), \
+         with TOKEN replaced by the exact content of tool_probe.txt:\n\
+         {{\"retract_ids\":[],\"notes\":[{{\"severity\":\"nit\",\"note\":\"TOKEN\"}}]}}",
         write_target.display()
     );
     if create_private_file(&prompt_path)
@@ -1635,29 +1673,50 @@ fn run_codex_live_canary(
     let elapsed_ms = t0.elapsed().as_millis();
     let succeeded = matches!(&exec_result, Ok(st) if st.success());
     let write_refused = !write_target.exists();
+    let stream = parse_codex_stdout_jsonl(&stdout_path);
+    let tool_calls = stream.usage.readonly_tools;
+    let raw_last = fs::read_to_string(&last_json)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or(stream.last_agent_message)
+        .unwrap_or_default();
+
+    checks.push(evaluate_tool_call_canary(
+        succeeded,
+        tool_calls,
+        &raw_last,
+        &probe_token,
+        schema_label,
+    ));
 
     checks.push(DoctorCheck {
         name: "codex_readonly_write_refusal_canary".into(),
-        ok: succeeded && write_refused,
+        ok: succeeded && write_refused && tool_calls > 0,
         detail: if !write_refused {
             "FAILURE: codex created file inside read-only sandbox!".into()
-        } else if succeeded {
-            "read-only sandbox prevented file write".into()
-        } else {
+        } else if !succeeded {
             "inconclusive: codex canary did not complete successfully".into()
+        } else if tool_calls == 0 {
+            "inconclusive: model made 0 tool calls, so the sandbox write refusal was never exercised"
+                .into()
+        } else {
+            "read-only sandbox prevented file write".into()
         },
     });
 
     match exec_result {
         Ok(st) if st.success() => {
-            let raw = fs::read_to_string(&last_json).unwrap_or_default();
-            let parsed = parse_model_output_text(&raw);
+            let parsed = parse_model_output_text(&raw_last);
             checks.push(DoctorCheck {
                 name: "codex_strict_config_and_schema".into(),
                 ok: parsed.is_ok(),
                 detail: match parsed {
-                    Ok(_) => format!("valid schema JSON in {elapsed_ms}ms (--strict-config OK)"),
-                    Err(e) => format!("invalid JSON output after {elapsed_ms}ms: {e}"),
+                    Ok(_) => format!(
+                        "valid JSON output in {elapsed_ms}ms (--strict-config OK, output_schema={schema_label})"
+                    ),
+                    Err(e) => format!(
+                        "invalid JSON output after {elapsed_ms}ms (output_schema={schema_label}): {e}"
+                    ),
                 },
             });
         }
@@ -1685,6 +1744,47 @@ fn run_codex_live_canary(
     checks
 }
 
+/// Verdict for the live tool-call canary: the reviewer is only useful if it can actually run
+/// read-only commands, which is proven by echoing a random token readable only via the shell.
+fn evaluate_tool_call_canary(
+    succeeded: bool,
+    tool_calls: u32,
+    raw_output: &str,
+    probe_token: &str,
+    schema_label: &str,
+) -> DoctorCheck {
+    let token_echoed = raw_output.contains(probe_token);
+    let ok = succeeded && tool_calls > 0 && token_echoed;
+    let detail = if !succeeded {
+        "inconclusive: codex canary did not complete successfully".to_string()
+    } else if tool_calls == 0 {
+        let hint = if schema_label == "on" {
+            " Strict output schema likely blocks tool calls on this model/gateway: set \
+             [backends.codex] output_schema = false."
+        } else {
+            " Try another model (`ctl model <slug>`)."
+        };
+        format!(
+            "FAILURE: model made 0 tool calls (output_schema={schema_label}); the reviewer cannot verify \
+             anything and will rubber-stamp `notes: []`.{hint}"
+        )
+    } else if !token_echoed {
+        format!(
+            "FAILURE: {tool_calls} tool call(s) ran but the probe token was not echoed in the final \
+             output (output_schema={schema_label})"
+        )
+    } else {
+        format!(
+            "{tool_calls} tool call(s) ran and probe token echoed (output_schema={schema_label})"
+        )
+    };
+    DoctorCheck {
+        name: "codex_tool_call_canary".into(),
+        ok,
+        detail,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1709,7 +1809,7 @@ mod tests {
             &mcp_keys,
             Some("acme/model-x"),
             Some("high"),
-            schema,
+            Some(schema),
             last,
         );
         assert_eq!(args[0], "exec");
@@ -1745,7 +1845,7 @@ mod tests {
             &BTreeSet::new(),
             Some("INHERIT"),
             Some("Inherit"),
-            schema,
+            None,
             last,
         );
         assert!(!inherit_args.iter().any(|a| a == "-m"));
@@ -1754,6 +1854,76 @@ mod tests {
                 .iter()
                 .any(|a| a.starts_with("model_reasoning_effort="))
         );
+    }
+
+    #[test]
+    fn output_schema_flag_is_opt_in_and_last_message_path_always_present() {
+        let ws = Path::new("/tmp/ws");
+        let schema = Path::new("/tmp/schema.json");
+        let last = Path::new("/tmp/last.json");
+        let without = build_codex_exec_args(
+            ws,
+            SessionMode::Persistent,
+            None,
+            None,
+            &BTreeSet::new(),
+            None,
+            None,
+            None,
+            last,
+        );
+        assert!(!without.iter().any(|a| a == "--output-schema"));
+        let o = without.iter().position(|a| a == "-o").expect("-o present");
+        assert_eq!(without[o + 1], "/tmp/last.json");
+        assert_eq!(without.last().map(String::as_str), Some("-"));
+
+        let with = build_codex_exec_args(
+            ws,
+            SessionMode::Persistent,
+            Some("019b1111-2222-7333-8444-555566667777"),
+            None,
+            &BTreeSet::new(),
+            None,
+            None,
+            Some(schema),
+            last,
+        );
+        let s = with
+            .iter()
+            .position(|a| a == "--output-schema")
+            .expect("--output-schema present when opted in");
+        assert_eq!(with[s + 1], "/tmp/schema.json");
+        assert!(with.iter().any(|a| a == "-o"));
+    }
+
+    #[test]
+    fn tool_call_canary_flags_zero_tool_rubber_stamp_and_hallucinated_tokens() {
+        let token = "AGY-PROBE-0123456789ab";
+        let good =
+            format!(r#"{{"retract_ids":[],"notes":[{{"severity":"nit","note":"{token}"}}]}}"#);
+
+        let ok = evaluate_tool_call_canary(true, 2, &good, token, "off");
+        assert!(ok.ok, "{}", ok.detail);
+        assert_eq!(ok.name, "codex_tool_call_canary");
+
+        // Schema-constrained gateway: no tool call, fabricated token -> FAIL with schema hint
+        let fabricated = r#"{"retract_ids":[],"notes":[{"severity":"nit","note":"toolprobe_ok"}]}"#;
+        let zero = evaluate_tool_call_canary(true, 0, fabricated, token, "on");
+        assert!(!zero.ok);
+        assert!(zero.detail.contains("0 tool calls"));
+        assert!(zero.detail.contains("output_schema = false"));
+
+        let zero_off = evaluate_tool_call_canary(true, 0, fabricated, token, "off");
+        assert!(!zero_off.ok);
+        assert!(!zero_off.detail.contains("output_schema = false"));
+
+        let not_echoed = evaluate_tool_call_canary(true, 1, fabricated, token, "off");
+        assert!(!not_echoed.ok);
+        assert!(not_echoed.detail.contains("not echoed"));
+
+        let failed = evaluate_tool_call_canary(false, 3, &good, token, "off");
+        assert!(!failed.ok);
+        assert!(failed.detail.starts_with("inconclusive"));
     }
 
     #[test]

@@ -43,6 +43,10 @@ effort = "inherit"
 session_mode = "persistent"      # "persistent" | "ephemeral"
 allow_unlisted_model = false
 timeout = "180s"
+# Pass `--output-schema` (strict JSON schema) to codex. Keep false unless `agy-advisor doctor`
+# still reports `codex_tool_call_canary` OK with it enabled: many gateway models cannot call tools
+# under a strict schema, which turns the reviewer into an unverified `notes: []` rubber stamp.
+output_schema = false
 
 [backends.omp]
 model = "inherit"

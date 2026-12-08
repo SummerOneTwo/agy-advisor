@@ -319,6 +319,36 @@ fn read_jsonl_lines(path: &Path) -> Vec<String> {
     lines
 }
 
+/// Minimum number of consecutive successful runs with zero tool calls before `ctl status` warns
+/// that the reviewer is likely unable to verify anything (e.g. schema-constrained gateway models).
+pub const ZERO_TOOL_WARN_MIN_RUNS: usize = 8;
+
+/// Tool usage over the most recent successful backend runs of a conversation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecentToolUsage {
+    /// Successful runs inspected (at most `window`).
+    pub runs: usize,
+    /// Total read-only tool calls across those runs.
+    pub tool_calls: u64,
+    /// Length of the trailing streak of successful runs with zero tool calls.
+    pub zero_tool_streak: usize,
+}
+
+pub fn recent_tool_usage(conv_dir: &Path, window: usize) -> RecentToolUsage {
+    let tools: Vec<u32> = read_jsonl_lines(&conv_dir.join("advisor.jsonl"))
+        .iter()
+        .filter_map(|l| serde_json::from_str::<AdvisorAudit>(l).ok())
+        .filter(|a| a.outcome == "succeeded")
+        .map(|a| a.readonly_tools)
+        .collect();
+    let recent = &tools[tools.len().saturating_sub(window)..];
+    RecentToolUsage {
+        runs: recent.len(),
+        tool_calls: recent.iter().map(|&t| u64::from(t)).sum(),
+        zero_tool_streak: tools.iter().rev().take_while(|&&t| t == 0).count(),
+    }
+}
+
 pub fn render_timeline(conv_dir: &Path, global_err_path: &Path, limit: usize) -> String {
     let mut items: Vec<TimelineItem> = Vec::new();
     let mut seq = 0usize;
@@ -536,6 +566,40 @@ pub fn render_run_detail(conv_dir: &Path, selector: &str) -> Result<String, Stri
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn recent_tool_usage_counts_window_and_trailing_zero_tool_streak() {
+        let tmp = TempDir::new().unwrap();
+        assert_eq!(
+            recent_tool_usage(tmp.path(), 20),
+            RecentToolUsage::default()
+        );
+
+        let line = |i: u64, outcome: &str, tools: u32| {
+            format!(
+                r#"{{"ts_ms":{i},"pid":1,"run_id":"{i:06}-1","backend":"codex","model":"m","effort":"high","turn":1,"gen":0,"step_first":0,"step_last":1,"is_final":false,"outcome":"{outcome}","elapsed_ms":10,"readonly_tools":{tools},"input_tokens":1,"cached_tokens":0,"output_tokens":1}}"#
+            )
+        };
+        let mut lines = vec![line(1, "succeeded", 3), line(2, "succeeded", 2)];
+        for i in 3..13 {
+            lines.push(line(i, "succeeded", 0));
+        }
+        // Failed runs are ignored and do not break the zero-tool streak.
+        lines.push(line(13, "failed", 0));
+        lines.push("not json".into());
+        fs::write(tmp.path().join("advisor.jsonl"), lines.join("\n")).unwrap();
+
+        let u = recent_tool_usage(tmp.path(), 20);
+        assert_eq!(u.runs, 12);
+        assert_eq!(u.tool_calls, 5);
+        assert_eq!(u.zero_tool_streak, 10);
+        assert!(u.zero_tool_streak >= ZERO_TOOL_WARN_MIN_RUNS);
+
+        let narrow = recent_tool_usage(tmp.path(), 4);
+        assert_eq!(narrow.runs, 4);
+        assert_eq!(narrow.tool_calls, 0);
+        assert_eq!(narrow.zero_tool_streak, 10);
+    }
 
     #[test]
     fn dual_ring_buffer_preserves_fault_runs_across_25_normal_runs() {

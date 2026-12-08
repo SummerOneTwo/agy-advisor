@@ -90,7 +90,7 @@ fn list_all_conversations(data_dir: &Path) -> Vec<ConvEntry> {
 }
 
 /// Resolve target conversation `(raw_conv_id, conv_dir)` from `--conv`, `ANTIGRAVITY_CONVERSATION_ID`,
-/// or `--latest` (DESIGN.md §13).
+/// or `--latest` (docs/operations.md).
 fn resolve_conversation(data_dir: &Path, target: &ConvTarget) -> Result<(String, PathBuf), String> {
     if let Some(ref prefix) = target.conv {
         let p = prefix.trim();
@@ -402,6 +402,25 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
         cards.len(),
         delivered.len()
     );
+
+    let tool_usage = obs::recent_tool_usage(&conv_dir, 20);
+    if tool_usage.runs > 0 {
+        println!(
+            "  verification  : {} tool call(s) across last {} successful run(s)",
+            tool_usage.tool_calls, tool_usage.runs
+        );
+    }
+    if active_bid != "script" && tool_usage.zero_tool_streak >= obs::ZERO_TOOL_WARN_MIN_RUNS {
+        let hint = if active_bid == "codex" && cfg.backends.codex.output_schema {
+            "set [backends.codex] output_schema = false, then run `agy-advisor doctor`"
+        } else {
+            "run `agy-advisor doctor` or try another model (`ctl model <slug>`)"
+        };
+        println!(
+            "  warning       : last {} successful reviews made 0 tool calls; the reviewer cannot verify claims and may rubber-stamp `notes: []` ({hint})",
+            tool_usage.zero_tool_streak
+        );
+    }
 
     let mut recent: Vec<_> = cards.into_iter().chain(delivered).collect();
     recent.sort_by_key(|a| std::cmp::Reverse(a.note.created_at_ms));

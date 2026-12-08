@@ -16,6 +16,9 @@ pub const NOTES_SCHEMA_JSON: &str = include_str!("prompts/notes.schema.json");
 
 const GIT_STATUS_CAPTURE_CAP: usize = 16 * 1024;
 
+pub const REPLY_CONTRACT_REMINDER: &str =
+    "[reply contract: run needed read-only checks first, then reply with ONLY the JSON object]\n";
+
 /// Single-pass placeholder substitution so user/project text containing `{{watchdog_block}}`
 /// or `{{max_notes}}` is NEVER double-substituted!
 fn substitute_single_pass(template: &str, vars: &[(&str, &str)]) -> String {
@@ -252,12 +255,19 @@ pub fn render_update_prompt(input: &UpdateRenderInput<'_>) -> String {
         out.push_str("List ids now fixed or moot in retract_ids.\n");
     }
 
+    if input.is_final
+        && let Some(git_st) = capture_bounded_git_status(input.workspace_root)
+    {
+        out.push_str("\n[workspace] git status --porcelain (bounded):\n");
+        out.push_str(&git_st);
+        out.push('\n');
+    }
+
+    // Compact per-update reminder of the reply contract: resumed persistent sessions only carry the
+    // system prompt in their first message, and weaker models otherwise drift into ending the turn
+    // on an unexecuted "let me check…" plan, or into prose replies when no output schema is enforced.
+    out.push_str(REPLY_CONTRACT_REMINDER);
     if input.is_final {
-        if let Some(git_st) = capture_bounded_git_status(input.workspace_root) {
-            out.push_str("\n[workspace] git status --porcelain (bounded):\n");
-            out.push_str(&git_st);
-            out.push('\n');
-        }
         out.push_str("---\n[final boundary — agent yielded]\n");
     } else {
         out.push_str("---\n[in progress — more steps follow]\n");
@@ -302,6 +312,69 @@ mod tests {
         // WATCHDOG_RULE_XYZ must appear exactly once (in <attention>), never injected inside <project-context>!
         assert_eq!(rendered.matches("WATCHDOG_RULE_XYZ").count(), 1);
         assert!(rendered.contains("Do not expand {{watchdog_block}} or {{max_notes}} literally."));
+    }
+
+    #[test]
+    fn system_prompt_demands_checks_before_reply_and_bare_json_without_schema_reference() {
+        let rendered = render_system_prompt("read-only shell", 4, &LoadedContext::default());
+        assert!(rendered.contains("Run every check you intend BEFORE replying"));
+        assert!(rendered.contains("no prose and no markdown fences"));
+        assert!(rendered.contains("never \"skipped the checks I meant to run\""));
+        // Contract must stand alone when `--output-schema` is not passed to the backend.
+        assert!(!rendered.contains("matching the schema"));
+        assert!(rendered.contains(r#""severity":"nit|concern|blocker""#));
+    }
+
+    fn sample_batch(text: &str) -> TranscriptBatch {
+        TranscriptBatch {
+            start_offset: 0,
+            end_offset: 10,
+            first_step: 3,
+            last_step: 5,
+            meaningful_steps: 2,
+            skipped_dead_bytes: 0,
+            skipped_control_or_meta_steps: 0,
+            parse_errors: 0,
+            ends_with_yield_response: false,
+            capped_mid_stream: false,
+            rendered_text: text.into(),
+            next_cursor: Default::default(),
+        }
+    }
+
+    #[test]
+    fn update_prompt_places_reply_contract_right_before_boundary_marker() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = Config::default();
+        let state = State::default();
+        for is_final in [false, true] {
+            let batch = sample_batch("[step 3] AGENT:\n  → run_command ls");
+            let input = UpdateRenderInput {
+                batch: &batch,
+                is_final,
+                pending_notes: &[],
+                receipts: &[],
+                reconcile_note: None,
+                rewind: None,
+                digest: None,
+                ephemeral_prior_notes: &[],
+                focus: None,
+                state: &state,
+                workspace_root: tmp.path(),
+                cfg: &cfg,
+            };
+            let out = render_update_prompt(&input);
+            let marker = if is_final {
+                "---\n[final boundary — agent yielded]\n"
+            } else {
+                "---\n[in progress — more steps follow]\n"
+            };
+            assert!(
+                out.ends_with(&format!("{REPLY_CONTRACT_REMINDER}{marker}")),
+                "unexpected tail: {out:?}"
+            );
+            assert_eq!(out.matches(REPLY_CONTRACT_REMINDER).count(), 1);
+        }
     }
 
     #[test]

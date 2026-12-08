@@ -146,6 +146,11 @@ pub struct CodexBackendConfig {
     pub session_mode: SessionMode,
     pub allow_unlisted_model: bool,
     pub timeout: String,
+    /// Pass `--output-schema` (Responses API strict `json_schema` text format) to `codex exec`.
+    /// Off by default: many gateway models enforce the schema via whole-output constrained
+    /// decoding, which makes tool calls impossible and silently turns the reviewer into an
+    /// unverified rubber stamp. The prompt contract + tolerant parser are used instead.
+    pub output_schema: bool,
 }
 
 impl Default for CodexBackendConfig {
@@ -157,6 +162,7 @@ impl Default for CodexBackendConfig {
             session_mode: SessionMode::Persistent,
             allow_unlisted_model: false,
             timeout: "180s".to_string(),
+            output_schema: false,
         }
     }
 }
@@ -506,7 +512,7 @@ impl Config {
     }
 
     pub fn default_toml_template() -> &'static str {
-        r#"# agy-advisor configuration (see docs/DESIGN.md §12)
+        r#"# agy-advisor configuration (see docs/configuration.md)
 enabled = true
 subagents = false
 backend = "codex"
@@ -538,6 +544,7 @@ effort = "inherit"
 session_mode = "persistent"       # "persistent" | "ephemeral"
 allow_unlisted_model = false
 timeout = "180s"
+output_schema = false             # true only if `agy-advisor doctor` shows tool calls still work with it
 "#
     }
 }
@@ -817,6 +824,26 @@ pub fn upsert_toml_value(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn codex_output_schema_defaults_off_and_is_opt_in_via_global_toml() {
+        assert!(!Config::default().backends.codex.output_schema);
+
+        // Shipped template must parse and keep the default off.
+        let tmpl: Config = toml::from_str(Config::default_toml_template()).unwrap();
+        assert!(!tmpl.backends.codex.output_schema);
+
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("advisor.toml"),
+            "[backends.codex]\noutput_schema = true\n",
+        )
+        .unwrap();
+        let loaded = Config::load(tmp.path(), None);
+        assert!(loaded.config.backends.codex.output_schema);
+        // Unrelated codex defaults survive the partial table merge.
+        assert_eq!(loaded.config.backends.codex.timeout, "180s");
+    }
 
     #[test]
     fn stop_wait_parsing_and_hook_timeout_budget() {
