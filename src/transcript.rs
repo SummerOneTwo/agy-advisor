@@ -3,15 +3,16 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::config::Config;
-use crate::outbox::Outbox;
+use crate::outbox::{Outbox, SelectedNote};
 use crate::render::{
-    FullTranscriptReader, RawStep, extract_user_request, is_control_command, is_meta_tool,
-    is_read_only_tool, render_step,
+    FullTranscriptReader, RawStep, extract_user_request, is_control_command,
+    is_non_substantive_tool, is_read_only_tool, render_step,
 };
 use crate::safety;
 use crate::state::{ByteCursor, ByteRange, ReviewCursor, Rewind, State, sha256_hex};
 
-const TAIL_SEED_SCAN_BYTES: u64 = 64 * 1024;
+const TAIL_SEED_WINDOWS: &[u64] = &[64 * 1024, 256 * 1024, 1024 * 1024];
+const MAX_BATCH_RENDERED_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct RewindEvent {
@@ -27,6 +28,9 @@ pub struct SyncReport {
     pub lines_scanned: u64,
     pub parse_errors: u64,
     pub rewinds: Vec<RewindEvent>,
+    /// Pending outbox files invalidated by rewinds; caller MUST unlink these ONLY AFTER
+    /// `persist_state(&state)` succeeds (Invariant 5: persist before mutating outbox).
+    pub invalidated_pending: Vec<SelectedNote>,
 }
 
 #[derive(Debug, Clone)]
@@ -40,23 +44,22 @@ pub struct TranscriptBatch {
     pub skipped_control_or_meta_steps: u32,
     pub parse_errors: u64,
     pub ends_with_yield_response: bool,
+    pub capped_mid_stream: bool,
     pub rendered_text: String,
     pub next_cursor: ReviewCursor,
 }
 
 /// Detect whether `transcript_path` belongs to an agent-spawned subagent (DESIGN.md §4.6).
-/// Verified 100% across 73/73 local subagents (0 false positives):
-/// Line 0 is `SYSTEM_MESSAGE` with `source == "SYSTEM"` containing `[Message]` and `sender=`,
-/// and no `USER_INPUT` lines exist.
 pub fn detect_subagent(transcript_path: &Path) -> Option<bool> {
     let file = File::open(transcript_path).ok()?;
     let mut reader = BufReader::new(file);
-    let mut first_line = String::new();
-    let n = reader.read_line(&mut first_line).ok()?;
-    if n == 0 || !first_line.ends_with('\n') {
+    let mut first_line = Vec::new();
+    let n = reader.read_until(b'\n', &mut first_line).ok()?;
+    if n == 0 || !first_line.ends_with(b"\n") {
         return None;
     }
-    let step0: RawStep = serde_json::from_str(&first_line).ok()?;
+    let first_str = std::str::from_utf8(&first_line).ok()?;
+    let step0: RawStep = serde_json::from_str(first_str).ok()?;
     let looks_like_subagent_step0 = step0.step_type == "SYSTEM_MESSAGE"
         && step0.source == "SYSTEM"
         && step0.content.contains("[Message]")
@@ -64,14 +67,14 @@ pub fn detect_subagent(transcript_path: &Path) -> Option<bool> {
     if !looks_like_subagent_step0 {
         return Some(false);
     }
-    // Confirm no USER_INPUT exists in the first 32 lines
-    let mut buf = String::new();
+    let mut buf = Vec::new();
     for _ in 0..32 {
         buf.clear();
-        match reader.read_line(&mut buf) {
+        match reader.read_until(b'\n', &mut buf) {
             Ok(0) => break,
-            Ok(_) if buf.ends_with('\n') => {
-                if let Ok(st) = serde_json::from_str::<RawStep>(&buf)
+            Ok(_) if buf.ends_with(b"\n") => {
+                if let Ok(s) = std::str::from_utf8(&buf)
+                    && let Ok(st) = serde_json::from_str::<RawStep>(s)
                     && st.step_type == "USER_INPUT"
                 {
                     return Some(false);
@@ -83,7 +86,6 @@ pub fn detect_subagent(transcript_path: &Path) -> Option<bool> {
     Some(true)
 }
 
-/// Count complete newline-terminated lines and exact byte offset of the last `\n` in a file.
 fn scan_last_complete_line(path: &Path) -> Result<(u64, u64), String> {
     let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut buf = [0u8; 32 * 1024];
@@ -110,34 +112,52 @@ fn scan_last_complete_line(path: &Path) -> Result<(u64, u64), String> {
 
 /// First attach or `/advisor on` tail seeding (DESIGN.md §5.1 #5):
 /// Positions `meta` and `review_cursor` at the last complete `\n` in `transcript.jsonl`,
-/// reverse-scans the trailing 64 KiB to restore `branch_max_step`, `in_plan_mode`, `in_control_turn`,
-/// and sets `needs_context_digest = true`.
+/// replays trailing lines (expanding window up to 1 MiB if the final line exceeds 64 KiB)
+/// to accurately restore `branch_max_step`, `in_plan_mode`, `in_control_turn`, `turn_substantive_tools`,
+/// `turn_has_mutations`, and `step_offsets`, handling any rewinds inside the tail window.
 pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result<(), String> {
     if !transcript_path.exists() {
         return Ok(());
     }
     let (end_offset, line_count) = scan_last_complete_line(transcript_path)?;
-    let scan_start = end_offset.saturating_sub(TAIL_SEED_SCAN_BYTES);
 
-    let mut file =
-        File::open(transcript_path).map_err(|e| format!("open {}: {e}", transcript_path.display()))?;
-    file.seek(SeekFrom::Start(scan_start))
-        .map_err(|e| format!("seek {}: {e}", transcript_path.display()))?;
+    // Reset branch-tracking state cleanly so repeated `/advisor on` never leaks stale offsets
+    state.step_offsets.clear();
+    state.user_turn_steps.clear();
+    state.dead_ranges.clear();
+    state.turn_substantive_tools = 0;
+    state.turn_has_mutations = false;
 
-    let mut tail_bytes = Vec::new();
-    file.take(end_offset - scan_start)
-        .read_to_end(&mut tail_bytes)
-        .map_err(|e| format!("read tail: {e}"))?;
+    let mut chosen_slice: Vec<u8> = Vec::new();
+    let mut chosen_start = 0u64;
+    let mut found_complete_line = false;
 
-    // If we started mid-line, skip through the first '\n'
-    let mut slice = tail_bytes.as_slice();
-    let mut cur_offset = scan_start;
-    if scan_start > 0 {
-        if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
-            slice = &slice[pos + 1..];
-            cur_offset += pos as u64 + 1;
+    for &win in TAIL_SEED_WINDOWS {
+        let scan_start = end_offset.saturating_sub(win);
+        let mut file = File::open(transcript_path)
+            .map_err(|e| format!("open {}: {e}", transcript_path.display()))?;
+        file.seek(SeekFrom::Start(scan_start))
+            .map_err(|e| format!("seek {}: {e}", transcript_path.display()))?;
+        let mut tail_bytes = Vec::new();
+        file.take(end_offset - scan_start)
+            .read_to_end(&mut tail_bytes)
+            .map_err(|e| format!("read tail: {e}"))?;
+
+        let (slice_start, has_line) = if scan_start > 0 {
+            if let Some(pos) = tail_bytes.iter().position(|&b| b == b'\n') {
+                (pos + 1, pos + 1 < tail_bytes.len())
+            } else {
+                (tail_bytes.len(), false)
+            }
         } else {
-            slice = &[];
+            (0, !tail_bytes.is_empty())
+        };
+
+        chosen_start = scan_start + slice_start as u64;
+        chosen_slice = tail_bytes[slice_start..].to_vec();
+        if has_line || scan_start == 0 {
+            found_complete_line = has_line;
+            break;
         }
     }
 
@@ -146,43 +166,67 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
     let mut in_ctrl = false;
     let mut last_user_hash = state.last_user_input_sha256.clone();
 
-    for line_bytes in slice.split(|&b| b == b'\n') {
-        let line_len = line_bytes.len() as u64 + 1;
-        if line_bytes.is_empty() {
-            cur_offset += line_len;
-            continue;
-        }
-        if let Ok(line_str) = std::str::from_utf8(line_bytes)
-            && let Ok(step) = serde_json::from_str::<RawStep>(line_str)
-        {
-            if step.step_type == "USER_INPUT" {
-                let req = extract_user_request(&step.content);
-                if is_control_command(&req) {
-                    in_ctrl = true;
-                } else {
-                    in_ctrl = false;
-                    last_user_hash = sha256_hex(req.as_bytes());
-                    state.user_turn_steps.push(step.step_index);
-                }
+    if found_complete_line {
+        let mut cur_offset = chosen_start;
+        for line_bytes in chosen_slice.split(|&b| b == b'\n') {
+            let line_len = line_bytes.len() as u64 + 1;
+            if line_bytes.is_empty() {
+                cur_offset += line_len;
+                continue;
             }
-            if !in_ctrl && step.step_type == "PLANNER_RESPONSE" && step.status == "DONE" {
-                for tc in &step.tool_calls {
-                    if tc.name == "enter_plan_mode" {
-                        in_plan = true;
-                    } else if tc.name == "exit_plan_mode" {
-                        in_plan = false;
+            if let Ok(line_str) = std::str::from_utf8(line_bytes)
+                && let Ok(step) = serde_json::from_str::<RawStep>(line_str)
+                && let Some(idx) = step.valid_step_index()
+            {
+                let is_branch_anchor = matches!(
+                    step.step_type.as_str(),
+                    "USER_INPUT" | "PLANNER_RESPONSE" | "CHECKPOINT"
+                );
+                if is_branch_anchor && idx <= branch_max {
+                    // Replay rewind inside tail window so dead branch steps don't stick
+                    state.step_offsets.split_off(&idx);
+                    state.user_turn_steps.retain(|&s| s < idx);
+                    branch_max = idx.saturating_sub(1);
+                    in_plan = false;
+                    in_ctrl = false;
+                    state.turn_substantive_tools = 0;
+                    state.turn_has_mutations = false;
+                }
+
+                state.record_step_offset(idx, cur_offset);
+                branch_max = branch_max.max(idx);
+
+                if step.step_type == "USER_INPUT" {
+                    let req = extract_user_request(&step.content);
+                    if is_control_command(&req) {
+                        in_ctrl = true;
+                    } else {
+                        in_ctrl = false;
+                        last_user_hash = sha256_hex(req.as_bytes());
+                        state.user_turn_steps.push(idx);
+                        state.turn_substantive_tools = 0;
+                        state.turn_has_mutations = false;
+                    }
+                } else if !in_ctrl && step.step_type == "PLANNER_RESPONSE" && step.status == "DONE"
+                {
+                    for tc in &step.tool_calls {
+                        if tc.name == "enter_plan_mode" {
+                            in_plan = true;
+                        } else if tc.name == "exit_plan_mode" {
+                            in_plan = false;
+                        }
+                        if !is_non_substantive_tool(&tc.name) {
+                            state.turn_substantive_tools =
+                                state.turn_substantive_tools.saturating_add(1);
+                        }
+                        if !is_read_only_tool(&tc.name) {
+                            state.turn_has_mutations = true;
+                        }
                     }
                 }
             }
-            if matches!(
-                step.step_type.as_str(),
-                "USER_INPUT" | "PLANNER_RESPONSE" | "CHECKPOINT"
-            ) {
-                state.record_step_offset(step.step_index, cur_offset);
-            }
-            branch_max = branch_max.max(step.step_index);
+            cur_offset += line_len;
         }
-        cur_offset += line_len;
     }
 
     state.meta = ByteCursor {
@@ -201,15 +245,16 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
         in_control_turn: in_ctrl,
         pairing: Default::default(),
     };
-    state.dead_ranges.clear();
     state.needs_context_digest = true;
     Ok(())
 }
 
-/// Build a bounded `max_bytes` scrubbed background digest of recent steps preceding `before_offset`.
+/// Build a bounded `max_bytes` scrubbed background digest of recent live steps preceding `before_offset`,
+/// skipping any bytes in `dead_ranges` so discarded rewind branches never leak into rotated sessions.
 pub fn build_tail_digest(
     transcript_path: &Path,
     before_offset: u64,
+    dead_ranges: &[ByteRange],
     max_bytes: usize,
     cfg: &Config,
 ) -> String {
@@ -219,7 +264,7 @@ pub fn build_tail_digest(
     let Ok(mut file) = File::open(transcript_path) else {
         return String::new();
     };
-    let scan_window = (max_bytes as u64).saturating_mul(6).max(TAIL_SEED_SCAN_BYTES);
+    let scan_window = (max_bytes as u64).saturating_mul(6).max(64 * 1024);
     let scan_start = before_offset.saturating_sub(scan_window);
     if file.seek(SeekFrom::Start(scan_start)).is_err() {
         return String::new();
@@ -233,9 +278,11 @@ pub fn build_tail_digest(
         return String::new();
     }
     let mut slice = raw.as_slice();
+    let mut cur_offset = scan_start;
     if scan_start > 0 {
         if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
             slice = &slice[pos + 1..];
+            cur_offset += pos as u64 + 1;
         } else {
             return String::new();
         }
@@ -248,7 +295,13 @@ pub fn build_tail_digest(
     let mut rendered_chunks: Vec<String> = Vec::new();
 
     for line_bytes in slice.split(|&b| b == b'\n') {
+        let line_len = line_bytes.len() as u64 + 1;
+        let line_offset = cur_offset;
+        cur_offset += line_len;
         if line_bytes.is_empty() {
+            continue;
+        }
+        if dead_ranges.iter().any(|r| r.contains_offset(line_offset)) {
             continue;
         }
         let Ok(line_str) = std::str::from_utf8(line_bytes) else {
@@ -257,6 +310,9 @@ pub fn build_tail_digest(
         let Ok(step) = serde_json::from_str::<RawStep>(line_str) else {
             continue;
         };
+        if step.valid_step_index().is_none() {
+            continue;
+        }
         if step.step_type == "USER_INPUT" {
             let req = extract_user_request(&step.content);
             if is_control_command(&req) {
@@ -268,14 +324,12 @@ pub fn build_tail_digest(
         if in_ctrl {
             continue;
         }
-        // Digest uses compact line directly (line_no=0 avoids unnecessary full scan)
         let r = render_step(&step, 0, &mut pairing, &mut full_reader, cfg, &redact_globs);
         if !r.text.is_empty() {
             rendered_chunks.push(r.text);
         }
     }
 
-    // Keep the most recent chunks up to `max_bytes`
     let mut selected = Vec::new();
     let mut used = 0usize;
     for chunk in rendered_chunks.into_iter().rev() {
@@ -290,7 +344,9 @@ pub fn build_tail_digest(
     safety::truncate_utf8_head_tail(&joined, max_bytes / 2, max_bytes / 2)
 }
 
-/// Hook-side incremental transcript scan implementing DESIGN.md §5.2 verbatim.
+/// Hook-side incremental transcript scan implementing DESIGN.md §5.2.
+/// Never deletes outbox files directly: returns `report.invalidated_pending` so caller can
+/// `persist_state(&state)` first and then unlink files (Invariant 5).
 pub fn sync_transcript(
     state: &mut State,
     outbox: &Outbox,
@@ -301,8 +357,8 @@ pub fn sync_transcript(
         return Ok(report);
     }
 
-    let mut file =
-        File::open(transcript_path).map_err(|e| format!("open {}: {e}", transcript_path.display()))?;
+    let mut file = File::open(transcript_path)
+        .map_err(|e| format!("open {}: {e}", transcript_path.display()))?;
     let file_len = file
         .metadata()
         .map_err(|e| format!("stat {}: {e}", transcript_path.display()))?
@@ -325,7 +381,6 @@ pub fn sync_transcript(
             .read_until(b'\n', &mut buf)
             .map_err(|e| format!("read {}: {e}", transcript_path.display()))?;
         if n == 0 || !buf.ends_with(b"\n") {
-            // Stop before incomplete trailing line
             break;
         }
         let line_byte_offset = cur_offset;
@@ -341,26 +396,13 @@ pub fn sync_transcript(
             report.parse_errors += 1;
             continue;
         };
-        let idx = step.step_index;
-
-        // 1. Identify and skip /advisor control turn ranges
-        if step.step_type == "USER_INPUT" {
-            let req = extract_user_request(&step.content);
-            if is_control_command(&req) {
-                state.in_control_turn = true;
-                state.branch_max_step = state.branch_max_step.max(idx);
-                continue;
-            } else {
-                state.in_control_turn = false;
-            }
-        }
-        if state.in_control_turn {
-            state.branch_max_step = state.branch_max_step.max(idx);
+        let Some(idx) = step.valid_step_index() else {
+            report.parse_errors += 1;
             continue;
-        }
+        };
 
-        // 2. History rewind detection & dead_ranges registration (without moving lagging cursor
-        //    and without bumping generation to kill warm reviewer thread)
+        // 1. History rewind detection runs BEFORE control-turn skip so rewinding out of or across
+        //    an `/advisor` control turn never goes undetected or skips unreviewed live prefixes!
         let is_branch_anchor = matches!(
             step.step_type.as_str(),
             "USER_INPUT" | "PLANNER_RESPONSE" | "CHECKPOINT"
@@ -371,24 +413,41 @@ pub fn sync_transcript(
             let prev_reviewed = state.review_cursor.max_reviewed_step;
 
             state.branch_epoch = state.branch_epoch.saturating_add(1);
-            let invalidated = outbox.invalidate_pending_from_step(idx);
-            for inv_note in invalidated {
-                state.record_receipt(
-                    inv_note.id,
-                    "invalidated_rewind",
-                    idx,
-                    Some(format!("rewound to step {idx}")),
-                );
+            state.in_control_turn = false;
+            state.review_cursor.in_control_turn = false;
+            state.in_plan_mode = false;
+
+            let invalidated = outbox.find_pending_from_step(idx);
+            for inv_note in &invalidated {
+                if !report
+                    .invalidated_pending
+                    .iter()
+                    .any(|x| x.note.id == inv_note.note.id)
+                {
+                    state.record_receipt(
+                        inv_note.note.id.clone(),
+                        "invalidated_rewind",
+                        idx,
+                        Some(format!("rewound to step {idx}")),
+                    );
+                    report.invalidated_pending.push(inv_note.clone());
+                }
             }
 
-            // Roll back human_turn_seq for discarded USER_INPUT steps in dead branch
             let before_turns = state.user_turn_steps.len();
             state.user_turn_steps.retain(|&s| s < idx);
             let popped_turns = before_turns - state.user_turn_steps.len();
             state.human_turn_seq = state.human_turn_seq.saturating_sub(popped_turns as u64);
 
-            // Register dead byte range [dead_start, line_byte_offset)
-            let recorded_range = if let Some(&dead_start) = state.step_offsets.get(&idx) {
+            // Find earliest recorded offset >= idx so rewinds targeting a non-anchor or /advisor
+            // step still find the exact dead-branch start without jumping past unreviewed live steps!
+            let dead_start_opt = state
+                .step_offsets
+                .range(idx..)
+                .next()
+                .map(|(_, &off)| off);
+
+            let recorded_range = if let Some(dead_start) = dead_start_opt {
                 state.add_dead_range(dead_start, line_byte_offset);
                 Some(ByteRange {
                     start: dead_start,
@@ -398,15 +457,15 @@ pub fn sync_transcript(
                 // Rewound past mid-session tail-seeding point: realign cursor to new branch start
                 state.dead_ranges.clear();
                 state.review_cursor.byte_offset = line_byte_offset;
-                state.review_cursor.line_no = cur_line_no - 1;
+                state.review_cursor.line_no = cur_line_no.saturating_sub(1);
                 state.needs_context_digest = true;
                 None
             };
 
             state.step_offsets.split_off(&idx);
             state.review_cursor.pairing.split_off(&idx);
-            state.review_cursor.max_reviewed_step = prev_reviewed.min(idx - 1);
-            state.branch_max_step = idx - 1;
+            state.review_cursor.max_reviewed_step = prev_reviewed.min(idx.saturating_sub(1));
+            state.branch_max_step = idx.saturating_sub(1);
 
             let mut session_rotated = false;
             if had_reviewed {
@@ -415,10 +474,16 @@ pub fn sync_transcript(
                         state.session_to_cleanup = Some(old);
                     }
                     state.needs_context_digest = true;
+                    state.needs_guard_reset = true;
                     state.rewind = None;
                     session_rotated = true;
                 } else {
-                    state.rewind = Some(Rewind { to_step: idx });
+                    // Retain the earliest rewind target across multiple rewinds before consumption
+                    let merged_to = state
+                        .rewind
+                        .map(|r| r.to_step.min(idx))
+                        .unwrap_or(idx);
+                    state.rewind = Some(Rewind { to_step: merged_to });
                 }
             }
 
@@ -431,10 +496,24 @@ pub fn sync_transcript(
             });
         }
 
-        if is_branch_anchor {
-            state.record_step_offset(idx, line_byte_offset);
-        }
+        // Record step_offsets for ALL steps (including /advisor control steps) so subsequent rewinds
+        // never miss dead-branch starts!
+        state.record_step_offset(idx, line_byte_offset);
         state.branch_max_step = state.branch_max_step.max(idx);
+
+        // 2. Identify and skip /advisor control turn ranges
+        if step.step_type == "USER_INPUT" {
+            let req = extract_user_request(&step.content);
+            if is_control_command(&req) {
+                state.in_control_turn = true;
+                continue;
+            } else {
+                state.in_control_turn = false;
+            }
+        }
+        if state.in_control_turn {
+            continue;
+        }
 
         // 3. New real human turn advancement (reconciling pre_counted_user_hash from PreInvocation(0))
         if step.step_type == "USER_INPUT" {
@@ -447,6 +526,8 @@ pub fn sync_transcript(
             if state.pre_counted_user_hash.as_deref() == Some(req_hash.as_str()) {
                 state.pre_counted_user_hash = None;
             } else {
+                // Always clear any stale unmatched pre_counted_user_hash
+                state.pre_counted_user_hash = None;
                 state.human_turn_seq = state.human_turn_seq.saturating_add(1);
                 state.continuations_this_turn = 0;
                 state.auto_resume_suppressed = false;
@@ -463,7 +544,7 @@ pub fn sync_transcript(
                 } else if tc.name == "exit_plan_mode" {
                     state.in_plan_mode = false;
                 }
-                if !is_meta_tool(&tc.name) {
+                if !is_non_substantive_tool(&tc.name) {
                     state.turn_substantive_tools = state.turn_substantive_tools.saturating_add(1);
                 }
                 if !is_read_only_tool(&tc.name) {
@@ -482,8 +563,8 @@ pub fn sync_transcript(
 }
 
 /// Reviewer-side batch reader: reads complete lines from `cursor.byte_offset` to EOF,
-/// automatically skipping any bytes falling inside `dead_ranges` without losing live prefixes.
-/// Always initializes `end_offset = cursor.byte_offset` (never 0 on empty read).
+/// automatically skipping bytes inside `dead_ranges`, and soft-capping rendered output at 64 KiB
+/// (after at least 1 meaningful step) to prevent context-overflow halt loops after long pauses.
 pub fn read_batch(
     cursor: &ReviewCursor,
     dead_ranges: &[ByteRange],
@@ -501,6 +582,7 @@ pub fn read_batch(
         skipped_control_or_meta_steps: 0,
         parse_errors: 0,
         ends_with_yield_response: false,
+        capped_mid_stream: false,
         rendered_text: String::new(),
         next_cursor: cursor.clone(),
     };
@@ -509,8 +591,8 @@ pub fn read_batch(
         return Ok(batch);
     }
 
-    let mut file =
-        File::open(transcript_path).map_err(|e| format!("open {}: {e}", transcript_path.display()))?;
+    let mut file = File::open(transcript_path)
+        .map_err(|e| format!("open {}: {e}", transcript_path.display()))?;
     let file_len = file
         .metadata()
         .map_err(|e| format!("stat {}: {e}", transcript_path.display()))?
@@ -530,6 +612,10 @@ pub fn read_batch(
     let mut buf = Vec::new();
 
     loop {
+        if batch.meaningful_steps > 0 && batch.rendered_text.len() >= MAX_BATCH_RENDERED_BYTES {
+            batch.capped_mid_stream = true;
+            break;
+        }
         buf.clear();
         let n = reader
             .read_until(b'\n', &mut buf)
@@ -541,7 +627,6 @@ pub fn read_batch(
         cur_offset += n as u64;
         cur_line_no += 1;
 
-        // Skip any line inside recorded dead_ranges
         if dead_ranges.iter().any(|r| r.contains_offset(line_byte_offset)) {
             batch.skipped_dead_bytes += n as u64;
             continue;
@@ -552,6 +637,10 @@ pub fn read_batch(
             continue;
         };
         let Ok(step) = serde_json::from_str::<RawStep>(line_str) else {
+            batch.parse_errors += 1;
+            continue;
+        };
+        let Some(idx) = step.valid_step_index() else {
             batch.parse_errors += 1;
             continue;
         };
@@ -581,12 +670,12 @@ pub fn read_batch(
         );
         if rendered.meaningful {
             if batch.first_step < 0 {
-                batch.first_step = step.step_index;
+                batch.first_step = idx;
             }
-            batch.last_step = step.step_index;
+            batch.last_step = idx;
             batch.meaningful_steps += 1;
             batch.ends_with_yield_response = rendered.is_yield_response;
-            next_cursor.max_reviewed_step = next_cursor.max_reviewed_step.max(step.step_index);
+            next_cursor.max_reviewed_step = next_cursor.max_reviewed_step.max(idx);
         } else {
             batch.skipped_control_or_meta_steps += 1;
         }
@@ -616,7 +705,6 @@ mod tests {
         ob.ensure_dirs().unwrap();
         let cfg = Config::default();
 
-        // Steps 0..=2 are live unreviewed prefix; steps 3..=4 get rewound back to step 3!
         let lines = [
             r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nBuild parser\n</USER_REQUEST>"}"#,
             r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"src/a.rs\""}}]}"#,
@@ -633,14 +721,11 @@ mod tests {
         assert_eq!(report.rewinds.len(), 1);
         assert_eq!(report.rewinds[0].to_step, 3);
         assert_eq!(report.rewinds[0].popped_turns, 1);
-        // human_turn_seq should be 2 (step 0 + live step 3), NOT 3!
         assert_eq!(st.human_turn_seq, 2);
         assert_eq!(st.branch_epoch, 1);
-        assert_eq!(st.generation, 0); // rewind MUST NOT bump generation!
+        assert_eq!(st.generation, 0);
         assert_eq!(st.dead_ranges.len(), 1);
 
-        // Reviewer cursor is still at byte 0: read_batch must include steps 0..2 AND live steps 3..4,
-        // while completely skipping DEAD BRANCH!
         let batch = read_batch(&st.review_cursor, &st.dead_ranges, &tr, &cfg).unwrap();
         assert!(batch.skipped_dead_bytes > 0);
         assert!(batch.rendered_text.contains("Build parser"));
@@ -649,6 +734,61 @@ mod tests {
         assert!(batch.rendered_text.contains("LIVE RESEND REQUEST"));
         assert!(batch.rendered_text.contains("LIVE RESEND FINAL"));
         assert!(batch.ends_with_yield_response);
+
+        // Digest must ALSO skip dead_ranges
+        let digest = build_tail_digest(&tr, st.transcript_size, &st.dead_ranges, 4096, &cfg);
+        assert!(!digest.contains("DEAD BRANCH"));
+        assert!(digest.contains("LIVE RESEND FINAL"));
+    }
+
+    #[test]
+    fn rewind_replacing_advisor_control_turn_preserves_unreviewed_live_prefix() {
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript.jsonl");
+        let ob = Outbox::new(tmp.path());
+        ob.ensure_dirs().unwrap();
+        let cfg = Config::default();
+
+        // Steps 0..1 are live unreviewed work; step 2 is `/advisor status`; user edits step 2 into a real prompt!
+        let lines = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nIMPORTANT LIVE TASK\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Working on live task"}"#,
+            r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n/advisor status\n</USER_REQUEST>"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"status text"}"#,
+            r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nEDITED PROMPT\n</USER_REQUEST>"}"#,
+        ];
+        fs::write(&tr, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let mut st = State::default();
+        let report = sync_transcript(&mut st, &ob, &tr).unwrap();
+        assert_eq!(report.rewinds.len(), 1);
+        assert_eq!(st.review_cursor.byte_offset, 0); // MUST NOT jump past steps 0..1!
+
+        let batch = read_batch(&st.review_cursor, &st.dead_ranges, &tr, &cfg).unwrap();
+        assert!(batch.rendered_text.contains("IMPORTANT LIVE TASK"));
+        assert!(!batch.rendered_text.contains("/advisor status"));
+        assert!(batch.rendered_text.contains("EDITED PROMPT"));
+    }
+
+    #[test]
+    fn seed_from_tail_replays_rewinds_and_preserves_mid_turn_tool_counts() {
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript.jsonl");
+
+        let lines = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nStart\n</USER_REQUEST>"}"#,
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"dead high step"}"#,
+            r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nReal work\n</USER_REQUEST>"}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"a.rs\""}}]}"#,
+        ];
+        fs::write(&tr, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let mut st = State::default();
+        seed_state_from_tail(&mut st, &tr).unwrap();
+        // branch_max_step MUST be 2 (live), NOT 5 (dead branch)!
+        assert_eq!(st.branch_max_step, 2);
+        assert_eq!(st.turn_substantive_tools, 1);
+        assert!(st.turn_has_mutations);
     }
 
     #[test]
@@ -676,7 +816,6 @@ mod tests {
         assert!(!batch.rendered_text.contains("Status output"));
         assert!(batch.rendered_text.contains("Fix bug"));
 
-        // Subagent transcript fixture
         let sub_tr = tmp.path().join("sub_transcript.jsonl");
         fs::write(
             &sub_tr,

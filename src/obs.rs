@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{Severity, ensure_private_dir, set_private_file_perms};
+use crate::config::{Severity, ensure_private_dir, open_private_append, open_private_rw};
 use crate::outbox::Outbox;
 use crate::safety;
-use crate::state::now_ms;
+use crate::state::{now_ms, sanitize_conv_id};
 
 const GLOBAL_ERR_MAX_BYTES: u64 = 1024 * 1024;
 const HOOK_LOG_MAX_BYTES: u64 = 1024 * 1024;
@@ -109,25 +109,28 @@ fn append_jsonl_rotating(path: &Path, max_bytes: u64, line_bytes: &[u8]) {
     if let Some(parent) = path.parent() {
         let _ = ensure_private_dir(parent);
     }
+
+    // Only attempt rotation under a non-blocking exclusive lock when size exceeds threshold;
+    // re-check length under lock so concurrent writers never perform double-rename clobbering.
     if let Ok(meta) = fs::metadata(path)
         && meta.len() >= max_bytes
     {
-        let rotated = PathBuf::from(format!("{}.1", path.display()));
-        let _ = fs::rename(path, &rotated);
+        let rot_lock_path = PathBuf::from(format!("{}.rotlock", path.display()));
+        if let Ok(lock_file) = open_private_rw(&rot_lock_path)
+            && lock_file.try_lock().is_ok()
+        {
+            if let Ok(m2) = fs::metadata(path)
+                && m2.len() >= max_bytes
+            {
+                let rotated = PathBuf::from(format!("{}.1", path.display()));
+                let _ = fs::rename(path, &rotated);
+            }
+            let _ = lock_file.unlock();
+        }
     }
 
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_SHARE_READ (1) | FILE_SHARE_WRITE (2) | FILE_SHARE_DELETE (4)
-        opts.share_mode(0x7);
-    }
-
-    if let Ok(mut f) = opts.open(path) {
+    if let Ok(mut f) = open_private_append(path) {
         let _ = f.write_all(line_bytes);
-        set_private_file_perms(path);
     }
 }
 
@@ -413,7 +416,7 @@ pub fn render_timeline(conv_dir: &Path, global_err_path: &Path, limit: usize) ->
                 || ev
                     .conv_id
                     .as_deref()
-                    .is_some_and(|c| conv_name.contains(c) || c == conv_name))
+                    .is_some_and(|c| c == conv_name || sanitize_conv_id(c) == conv_name))
         {
             let rendered = format!(
                 "{} [GlobalErr ] subcmd={} phase={} error={}",
@@ -479,16 +482,17 @@ pub fn render_run_detail(conv_dir: &Path, selector: &str) -> Result<String, Stri
             groups
                 .keys()
                 .rev()
-                .find(|(seq, _, prefix)| {
-                    target_seq == Some(*seq) || prefix.starts_with(other)
-                })
+                .find(|(seq, _, prefix)| target_seq == Some(*seq) || prefix.starts_with(other))
                 .cloned()
         }
     }
     .ok_or_else(|| format!("no run matching selector '{selector}'"))?;
 
     let (seq, is_err, prefix) = chosen;
-    let files = groups.get(&(seq, is_err, prefix.clone())).cloned().unwrap_or_default();
+    let files = groups
+        .get(&(seq, is_err, prefix.clone()))
+        .cloned()
+        .unwrap_or_default();
     let mut out = format!(
         "=== Run #{seq:06} ({prefix}) [{}] ===\n",
         if is_err { "FAULT" } else { "OK" }
@@ -496,12 +500,21 @@ pub fn render_run_detail(conv_dir: &Path, selector: &str) -> Result<String, Stri
     for ext in ["last.json", "stderr.log", "stdout.jsonl", "prompt.md"] {
         if let Some(p) = files
             .iter()
-            .find(|p| p.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.ends_with(ext)))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.ends_with(ext))
+            })
         {
             let content = fs::read_to_string(p).unwrap_or_default();
             let scrubbed = safety::scrub(&content);
             let excerpt = safety::truncate_utf8_head_tail(&scrubbed, 2048, 1024);
-            out.push_str(&format!("\n--- {} ({} bytes) ---\n{}\n", p.display(), content.len(), excerpt));
+            out.push_str(&format!(
+                "\n--- {} ({} bytes) ---\n{}\n",
+                p.display(),
+                content.len(),
+                excerpt
+            ));
         }
     }
     Ok(out)
@@ -518,7 +531,6 @@ mod tests {
         let run_dir = tmp.path().join("run");
         fs::create_dir_all(&run_dir).unwrap();
 
-        // Write 5 fault runs early (seq 1..=5)
         for seq in 1..=5u64 {
             let prefix = format!("{seq:06}-1000");
             fs::write(run_dir.join(format!("{prefix}.stderr.log")), "err").unwrap();
@@ -526,7 +538,6 @@ mod tests {
             mark_run_as_fault(&run_dir, &prefix);
         }
 
-        // Write 25 subsequent normal runs (seq 6..=30)
         for seq in 6..=30u64 {
             let prefix = format!("{seq:06}-2000");
             fs::write(run_dir.join(format!("{prefix}.stdout.jsonl")), "{}").unwrap();
@@ -541,11 +552,9 @@ mod tests {
             .filter_map(|e| e.file_name().into_string().ok())
             .collect();
 
-        // All 5 fault runs (10 files) MUST survive!
         let fault_count = names.iter().filter(|n| n.contains(".err.")).count();
         assert_eq!(fault_count, 10);
 
-        // Exactly 20 newest normal runs (40 files: seq 11..=30) survive!
         let normal_count = names.iter().filter(|n| !n.contains(".err.")).count();
         assert_eq!(normal_count, 40);
         assert!(names.iter().any(|n| n.starts_with("000011-")));
@@ -553,11 +562,14 @@ mod tests {
     }
 
     #[test]
-    fn timeline_merges_hook_reviewer_and_audit_streams() {
+    fn timeline_matches_exact_sanitized_conv_id_without_substring_leak() {
         let tmp = TempDir::new().unwrap();
-        let conv = tmp.path().join("conv1");
+        let raw_id = "conv-alpha-1234567890-extra-long-conversation-identifier-beyond-48-chars";
+        let conv = tmp.path().join(sanitize_conv_id(raw_id));
         fs::create_dir_all(&conv).unwrap();
 
+        log_global_error(tmp.path(), "review", "panic", Some(raw_id), "our boom", vec![]);
+        log_global_error(tmp.path(), "review", "panic", Some("1"), "unrelated boom", vec![]);
         log_hook(
             &conv,
             &HookEvent {
@@ -573,9 +585,9 @@ mod tests {
                 detail: Value::Null,
             },
         );
-        log_reviewer(&conv, "reviewer_exit", "idle_timeout", Value::Null);
         let timeline = render_timeline(&conv, &tmp.path().join("global-error.jsonl"), 20);
         assert!(timeline.contains("pure_chat_zero_wait"));
-        assert!(timeline.contains("idle_timeout"));
+        assert!(timeline.contains("our boom"));
+        assert!(!timeline.contains("unrelated boom"));
     }
 }

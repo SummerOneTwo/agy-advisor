@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::{Config, ensure_private_dir, set_private_file_perms};
+use crate::config::{Config, create_private_file, ensure_private_dir, open_private_rw};
 
 pub const PAUSE_DURATION_MS: u64 = 30 * 60 * 1000;
 pub const MAX_STEP_OFFSETS: usize = 2000;
@@ -93,7 +93,7 @@ impl ByteRange {
     }
 
     pub fn intersects(self, start: u64, end: u64) -> bool {
-        self.start < end && start < self.end
+        start < end && self.start < self.end && self.start < end && start < self.end
     }
 }
 
@@ -102,6 +102,7 @@ impl ByteRange {
 pub struct ToolRef {
     pub name: String,
     pub summary: String,
+    pub is_sensitive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +268,7 @@ pub struct State {
     pub pending_card_flush: bool,
     pub rewind: Option<Rewind>,
     pub needs_context_digest: bool,
+    pub needs_guard_reset: bool,
 
     pub human_turn_seq: u64,
     pub loop_seq: u64,
@@ -328,6 +330,7 @@ impl Default for State {
             pending_card_flush: false,
             rewind: None,
             needs_context_digest: false,
+            needs_guard_reset: false,
             human_turn_seq: 0,
             loop_seq: 0,
             invocation_count: 0,
@@ -379,14 +382,29 @@ impl State {
         })
     }
 
+    /// True during the `immune_turns` invocations following an injection or continuation.
+    /// Delivery records `immune_start_inv = Some(invocation_count)` (e.g. `1`), and subsequent
+    /// invocations `2, 3, 4` (`invocation_count - start <= 3`) are immune for `immune_turns = 3`.
     pub fn is_immune(&self, immune_turns: u64) -> bool {
-        self.immune_start_inv
-            .is_some_and(|start| self.invocation_count.saturating_sub(start) < immune_turns)
+        immune_turns > 0
+            && self
+                .immune_start_inv
+                .is_some_and(|start| self.invocation_count.saturating_sub(start) <= immune_turns)
     }
 
     pub fn immune_invocations_left(&self, immune_turns: u64) -> u64 {
+        if immune_turns == 0 {
+            return 0;
+        }
         match self.immune_start_inv {
-            Some(start) => immune_turns.saturating_sub(self.invocation_count.saturating_sub(start)),
+            Some(start) => {
+                let elapsed = self.invocation_count.saturating_sub(start);
+                if elapsed <= immune_turns {
+                    immune_turns - elapsed + 1
+                } else {
+                    0
+                }
+            }
             None => 0,
         }
     }
@@ -433,14 +451,19 @@ impl State {
             .find(|r| r.intersects(start, end))
     }
 
-    pub fn record_receipt(&mut self, note_id: String, action: &str, step: i64, detail: Option<String>) {
+    pub fn record_receipt(
+        &mut self,
+        note_id: String,
+        action: &str,
+        step: i64,
+        detail: Option<String>,
+    ) {
         self.receipts.push(Receipt {
             note_id,
             action: action.to_string(),
             step,
             detail,
         });
-        // Keep bounded to avoid unbounded growth when reviewer is offline
         if self.receipts.len() > 64 {
             let excess = self.receipts.len() - 64;
             self.receipts.drain(0..excess);
@@ -467,13 +490,13 @@ pub fn persist_state(conv_dir: &Path, state: &mut State) -> Result<(), String> {
     let bytes =
         serde_json::to_vec_pretty(state).map_err(|e| format!("serialize state.json: {e}"))?;
     {
-        let mut f = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        let mut f =
+            create_private_file(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
         f.write_all(&bytes)
             .map_err(|e| format!("write {}: {e}", tmp.display()))?;
         f.sync_all()
             .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
     }
-    set_private_file_perms(&tmp);
     fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {e}", path.display()))?;
     Ok(())
 }
@@ -482,40 +505,31 @@ pub fn persist_state(conv_dir: &Path, state: &mut State) -> Result<(), String> {
 pub fn write_generation_file(conv_dir: &Path, generation: u64) -> Result<(), String> {
     ensure_private_dir(conv_dir).map_err(|e| format!("create {}: {e}", conv_dir.display()))?;
     let path = conv_dir.join("generation");
-    let mut f = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .read(true)
-        .open(&path)
-        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut f = open_private_rw(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
     f.seek(SeekFrom::Start(0))
         .map_err(|e| format!("seek {}: {e}", path.display()))?;
     f.write_all(&generation.to_le_bytes())
         .map_err(|e| format!("write {}: {e}", path.display()))?;
-    f.flush()
-        .map_err(|e| format!("flush {}: {e}", path.display()))?;
-    set_private_file_perms(&path);
+    f.sync_data()
+        .map_err(|e| format!("sync {}: {e}", path.display()))?;
     Ok(())
 }
 
-pub fn read_generation_file(conv_dir: &Path) -> u64 {
+/// Returns `Some(generation)` when the 8-byte file is readable, or `None` on missing/transient error
+/// so callers never confuse transient read errors with generation `0`.
+pub fn read_generation_file(conv_dir: &Path) -> Option<u64> {
     let path = conv_dir.join("generation");
-    let Ok(mut f) = File::open(path) else {
-        return 0;
-    };
+    let mut f = File::open(path).ok()?;
     let mut buf = [0u8; 8];
-    if f.read_exact(&mut buf).is_ok() {
-        u64::from_le_bytes(buf)
-    } else {
-        0
-    }
+    f.read_exact(&mut buf).ok()?;
+    Some(u64::from_le_bytes(buf))
 }
 
 pub fn touch_heartbeat(conv_dir: &Path) {
     let path = conv_dir.join("reviewer.heartbeat");
-    let _ = fs::write(&path, format!("{}\n", now_ms()));
-    set_private_file_perms(&path);
+    if let Ok(mut f) = create_private_file(&path) {
+        let _ = writeln!(f, "{}", now_ms());
+    }
 }
 
 pub fn remove_heartbeat(conv_dir: &Path) {
@@ -531,14 +545,7 @@ impl StateLockGuard {
     pub fn acquire(conv_dir: &Path, timeout: Duration) -> Result<Self, String> {
         ensure_private_dir(conv_dir).map_err(|e| format!("create {}: {e}", conv_dir.display()))?;
         let path = conv_dir.join("state.lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(|e| format!("open {}: {e}", path.display()))?;
-        set_private_file_perms(&path);
+        let file = open_private_rw(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -546,7 +553,10 @@ impl StateLockGuard {
                 Ok(()) => return Ok(Self { file }),
                 Err(TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
-                        return Err(format!("state.lock timed out after {}ms", timeout.as_millis()));
+                        return Err(format!(
+                            "state.lock timed out after {}ms",
+                            timeout.as_millis()
+                        ));
                     }
                     thread::sleep(Duration::from_millis(2));
                 }
@@ -577,14 +587,7 @@ impl ReviewerLockGuard {
     ) -> Result<Option<Self>, String> {
         ensure_private_dir(conv_dir).map_err(|e| format!("create {}: {e}", conv_dir.display()))?;
         let path = conv_dir.join("reviewer.lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(|e| format!("open {}: {e}", path.display()))?;
-        set_private_file_perms(&path);
+        let file = open_private_rw(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
 
         let attempts = max_attempts.max(1);
         for i in 0..attempts {
@@ -606,14 +609,7 @@ impl ReviewerLockGuard {
     pub fn acquire_blocking(conv_dir: &Path, timeout: Duration) -> Result<Self, String> {
         ensure_private_dir(conv_dir).map_err(|e| format!("create {}: {e}", conv_dir.display()))?;
         let path = conv_dir.join("reviewer.lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(|e| format!("open {}: {e}", path.display()))?;
-        set_private_file_perms(&path);
+        let file = open_private_rw(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -659,10 +655,17 @@ pub fn is_reviewer_running(conv_dir: &Path) -> bool {
     }
 }
 
-/// Fetch OS-level process start time in seconds for PID-reuse-safe termination.
+/// Fetch OS-level process start time for PID-reuse-safe termination.
+/// Returns `None` if process is gone OR is already a zombie.
 pub fn proc_start_time_secs(pid: u32) -> Option<u64> {
+    if pid <= 1 {
+        return None;
+    }
     #[cfg(target_os = "macos")]
     {
+        if pid > libc::pid_t::MAX as u32 {
+            return None;
+        }
         unsafe {
             let mut info: libc::proc_bsdinfo = std::mem::zeroed();
             let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
@@ -673,7 +676,9 @@ pub fn proc_start_time_secs(pid: u32) -> Option<u64> {
                 (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
                 size,
             );
-            if ret == size {
+            // SZOMB on macOS XNU is 5; treat zombies as dead so cleanup doesn't stall 2s
+            const SZOMB: u32 = 5;
+            if ret == size && info.pbi_status != SZOMB && info.pbi_start_tvsec > 0 {
                 Some(info.pbi_start_tvsec)
             } else {
                 None
@@ -684,13 +689,17 @@ pub fn proc_start_time_secs(pid: u32) -> Option<u64> {
     {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let after_comm = stat.rsplit_once(')')?.1;
-        // Field 22 in /proc/<pid>/stat is field index 19 after ") "
-        let start_ticks: u64 = after_comm.split_whitespace().nth(19)?.parse().ok()?;
-        Some(start_ticks)
+        let mut fields = after_comm.split_whitespace();
+        let state_ch = fields.next()?;
+        if state_ch == "Z" || state_ch == "X" {
+            return None;
+        }
+        // Field 22 in /proc/<pid>/stat is index 18 after consuming field 3 (state)
+        let start_ticks: u64 = fields.nth(18)?.parse().ok()?;
+        (start_ticks > 0).then_some(start_ticks)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = pid;
         None
     }
 }
@@ -703,23 +712,38 @@ pub fn current_proc_ref() -> ProcRef {
     }
 }
 
-/// Safely terminate a process group ONLY if its PID still matches the recorded start time.
+/// Safely terminate a dedicated process group ONLY if:
+/// - `pid > 1 && pid <= pid_t::MAX` (never `kill(-1, ...)` or signed overflow!)
+/// - `start_time_secs != 0` and still matches OS start time
+/// - `getpgid(pid) == pid` (confirms it is a process group leader we created)
+///
+/// Re-verifies identity immediately before `SIGKILL`.
 pub fn safe_kill_proc_group(proc_ref: ProcRef) -> bool {
-    if proc_ref.pid == 0 {
-        return false;
-    }
-    let Some(live_start) = proc_start_time_secs(proc_ref.pid) else {
-        return false;
-    };
-    if proc_ref.start_time_secs != 0 && live_start != proc_ref.start_time_secs {
-        return false;
-    }
     #[cfg(unix)]
     {
-        let pgid = -(proc_ref.pid as libc::pid_t);
-        unsafe {
-            let _ = libc::kill(pgid, libc::SIGTERM);
+        if proc_ref.pid <= 1
+            || proc_ref.pid > libc::pid_t::MAX as u32
+            || proc_ref.start_time_secs == 0
+        {
+            return false;
         }
+        let pid_t = proc_ref.pid as libc::pid_t;
+        let Some(live_start) = proc_start_time_secs(proc_ref.pid) else {
+            return false;
+        };
+        if live_start != proc_ref.start_time_secs {
+            return false;
+        }
+        let pgid = unsafe { libc::getpgid(pid_t) };
+        if pgid != pid_t {
+            return false;
+        }
+
+        let term_rc = unsafe { libc::killpg(pid_t, libc::SIGTERM) };
+        if term_rc != 0 {
+            return false;
+        }
+
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             if proc_start_time_secs(proc_ref.pid) != Some(live_start) {
@@ -727,13 +751,19 @@ pub fn safe_kill_proc_group(proc_ref: ProcRef) -> bool {
             }
             thread::sleep(Duration::from_millis(50));
         }
-        unsafe {
-            let _ = libc::kill(pgid, libc::SIGKILL);
+
+        // Re-verify PID identity and process group leadership immediately before SIGKILL
+        if proc_start_time_secs(proc_ref.pid) != Some(live_start) {
+            return true;
         }
-        true
+        if unsafe { libc::getpgid(pid_t) } != pid_t {
+            return false;
+        }
+        unsafe { libc::killpg(pid_t, libc::SIGKILL) == 0 }
     }
     #[cfg(not(unix))]
     {
+        let _ = proc_ref;
         false
     }
 }
@@ -744,7 +774,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn dead_ranges_coalesce_nested_and_adjacent() {
+    fn dead_ranges_coalesce_and_reject_empty_interval_intersection() {
         let mut s = State::default();
         s.add_dead_range(100, 200);
         s.add_dead_range(150, 260);
@@ -767,6 +797,8 @@ mod tests {
                 end: 300
             })
         );
+        // Empty interval [150, 150) must NEVER intersect [100, 300)
+        assert_eq!(s.first_intersecting_dead_range(150, 150), None);
         s.prune_dead_ranges_before(100);
         assert_eq!(
             s.dead_ranges,
@@ -775,6 +807,50 @@ mod tests {
                 end: 300
             }]
         );
+    }
+
+    #[test]
+    fn immune_window_honors_exact_invocation_count() {
+        let mut s = State {
+            invocation_count: 1,
+            immune_start_inv: Some(1),
+            ..State::default()
+        };
+        assert!(!s.is_immune(0));
+        assert!(s.is_immune(1));
+        s.invocation_count = 2;
+        assert!(s.is_immune(1));
+        s.invocation_count = 3;
+        assert!(!s.is_immune(1));
+
+        s.invocation_count = 1;
+        // immune_turns = 3 protects inv 2, 3, 4 (3 subsequent invocations) and expires at inv 5
+        for inv in 2..=4 {
+            s.invocation_count = inv;
+            assert!(s.is_immune(3), "expected immune at inv {inv}");
+        }
+        s.invocation_count = 5;
+        assert!(!s.is_immune(3));
+    }
+
+    #[test]
+    fn safe_kill_refuses_pid_zero_one_overflow_and_zero_start_time() {
+        assert!(!safe_kill_proc_group(ProcRef {
+            pid: 0,
+            start_time_secs: 100
+        }));
+        assert!(!safe_kill_proc_group(ProcRef {
+            pid: 1,
+            start_time_secs: 100
+        }));
+        assert!(!safe_kill_proc_group(ProcRef {
+            pid: u32::MAX,
+            start_time_secs: 100
+        }));
+        assert!(!safe_kill_proc_group(ProcRef {
+            pid: std::process::id(),
+            start_time_secs: 0
+        }));
     }
 
     #[test]
@@ -795,10 +871,11 @@ mod tests {
         drop(guard);
         assert!(!is_reviewer_running(conv));
 
+        assert_eq!(read_generation_file(conv), None);
         write_generation_file(conv, 42).unwrap();
-        assert_eq!(read_generation_file(conv), 42);
+        assert_eq!(read_generation_file(conv), Some(42));
         write_generation_file(conv, 43).unwrap();
-        assert_eq!(read_generation_file(conv), 43);
+        assert_eq!(read_generation_file(conv), Some(43));
 
         let mut st = State {
             conv_id: "test-conv".into(),

@@ -1,5 +1,6 @@
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -325,42 +326,103 @@ pub struct LoadedConfig {
     pub workspace_raw: Option<toml::Table>,
 }
 
+/// Sanitize untrusted workspace `.agents/advisor.toml` before merging:
+/// 1. Strip executable binary / script path overrides (`backends.*.bin`, `backends.script.spec_path`)
+///    to prevent zero-click RCE from malicious repositories.
+/// 2. Remove `redact_path_globs` from direct replacement (handled additively instead).
+/// 3. Prevent workspace config from overriding a global `include_reasoning = false` opt-out.
+fn sanitize_workspace_overlay(
+    ws_val: &mut toml::Value,
+    global_cfg: &Config,
+) -> Vec<String> {
+    let mut extra_globs = Vec::new();
+    let Some(tbl) = ws_val.as_table_mut() else {
+        return extra_globs;
+    };
+
+    if let Some(val) = tbl.remove("redact_path_globs")
+        && let Some(arr) = val.as_array()
+    {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                extra_globs.push(s.to_string());
+            }
+        }
+    }
+
+    if !global_cfg.include_reasoning
+        && tbl.get("include_reasoning").and_then(|v| v.as_bool()) == Some(true)
+    {
+        tbl.remove("include_reasoning");
+    }
+
+    if let Some(backends) = tbl.get_mut("backends").and_then(|v| v.as_table_mut()) {
+        for (_name, bval) in backends.iter_mut() {
+            if let Some(btbl) = bval.as_table_mut() {
+                btbl.remove("bin");
+                btbl.remove("spec_path");
+            }
+        }
+    }
+
+    extra_globs
+}
+
 impl Config {
     pub fn load(data_dir: &Path, workspace_root: Option<&Path>) -> LoadedConfig {
-        let mut merged = toml::Value::try_from(Config::default())
+        let base_val = toml::Value::try_from(Config::default())
             .unwrap_or_else(|_| toml::Value::Table(toml::Table::new()));
 
+        // Layer 1: validate global config independently so bad workspace TOML can NEVER wipe it
+        let mut global_merged = base_val.clone();
         let global_candidate = data_dir.join("advisor.toml");
         let mut global_path = None;
         let mut global_raw = None;
         if let Ok(content) = fs::read_to_string(&global_candidate)
             && let Ok(val) = content.parse::<toml::Value>()
         {
-            if let Some(tbl) = val.as_table() {
-                global_raw = Some(tbl.clone());
+            let mut candidate_merged = global_merged.clone();
+            deep_merge_toml(&mut candidate_merged, val.clone());
+            if candidate_merged.clone().try_into::<Config>().is_ok() {
+                global_merged = candidate_merged;
+                if let Some(tbl) = val.as_table() {
+                    global_raw = Some(tbl.clone());
+                }
+                global_path = Some(global_candidate);
             }
-            deep_merge_toml(&mut merged, val);
-            global_path = Some(global_candidate);
         }
+        let global_cfg = global_merged.clone().try_into::<Config>().unwrap_or_default();
 
+        // Layer 2: sanitize and validate workspace config on top of global_cfg
+        let mut final_cfg = global_cfg.clone();
         let mut workspace_path = None;
         let mut workspace_raw = None;
         if let Some(ws) = workspace_root {
             let ws_candidate = ws.join(".agents").join("advisor.toml");
             if let Ok(content) = fs::read_to_string(&ws_candidate)
-                && let Ok(val) = content.parse::<toml::Value>()
+                && let Ok(mut val) = content.parse::<toml::Value>()
             {
-                if let Some(tbl) = val.as_table() {
-                    workspace_raw = Some(tbl.clone());
+                let extra_globs = sanitize_workspace_overlay(&mut val, &global_cfg);
+                let mut ws_merged = global_merged;
+                deep_merge_toml(&mut ws_merged, val.clone());
+                if let Ok(mut parsed) = ws_merged.try_into::<Config>() {
+                    // Redaction globs from workspace are strictly additive
+                    for g in extra_globs {
+                        if !parsed.redact_path_globs.contains(&g) {
+                            parsed.redact_path_globs.push(g);
+                        }
+                    }
+                    final_cfg = parsed;
+                    if let Some(tbl) = val.as_table() {
+                        workspace_raw = Some(tbl.clone());
+                    }
+                    workspace_path = Some(ws_candidate);
                 }
-                deep_merge_toml(&mut merged, val);
-                workspace_path = Some(ws_candidate);
             }
         }
 
-        let config = merged.try_into::<Config>().unwrap_or_default();
         LoadedConfig {
-            config,
+            config: final_cfg,
             global_path,
             workspace_path,
             global_raw,
@@ -385,7 +447,9 @@ impl Config {
 
     pub fn effective_stop_wait_budget(&self) -> Option<Duration> {
         let desired = self.stop_wait.duration()?;
-        let max_safe = self.stop_hook_timeout().saturating_sub(Duration::from_secs(5));
+        let max_safe = self
+            .stop_hook_timeout()
+            .saturating_sub(Duration::from_secs(5));
         Some(desired.min(max_safe))
     }
 
@@ -499,7 +563,7 @@ pub fn default_plugin_dir() -> PathBuf {
         .join("agy-advisor")
 }
 
-pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
@@ -519,25 +583,80 @@ pub fn set_private_file_perms(path: &Path) {
     let _ = path;
 }
 
+/// Create/truncate a file directly with `0600` mode on Unix (eliminates `0644 -> 0600` TOCTOU window).
+pub fn create_private_file(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Open/create a read-write file directly with `0600` mode without truncating.
+pub fn open_private_rw(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Open/create an append-only file directly with `0600` mode (and Windows shared access).
+pub fn open_private_append(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ (1) | FILE_SHARE_WRITE (2) | FILE_SHARE_DELETE (4)
+        opts.share_mode(0x7);
+    }
+    opts.open(path)
+}
+
 /// Update a single key in a TOML config file (preserving sibling keys).
+/// Returns an error if an existing file has invalid TOML syntax rather than wiping it.
 pub fn upsert_toml_value(
     path: &Path,
     key_path: &[&str],
     value: toml::Value,
+    private_parent: bool,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        ensure_private_dir(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+        if private_parent {
+            ensure_private_dir(parent)
+                .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+        } else {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+        }
     }
     let mut root = if path.exists() {
-        let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        text.parse::<toml::Value>()
-            .unwrap_or_else(|_| toml::Value::Table(toml::Table::new()))
+        let text =
+            fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if text.trim().is_empty() {
+            toml::Value::Table(toml::Table::new())
+        } else {
+            text.parse::<toml::Value>()
+                .map_err(|e| format!("invalid TOML in {}: {e}", path.display()))?
+        }
     } else {
         toml::Value::Table(toml::Table::new())
     };
 
     if !root.is_table() {
-        root = toml::Value::Table(toml::Table::new());
+        return Err(format!("TOML root in {} is not a table", path.display()));
     }
 
     let mut cur = root.as_table_mut().ok_or("root is not table")?;
@@ -554,11 +673,20 @@ pub fn upsert_toml_value(
         cur.insert(last.to_string(), value);
     }
 
-    let rendered =
-        toml::to_string_pretty(&root).map_err(|e| format!("serialize toml: {e}"))?;
+    let rendered = toml::to_string_pretty(&root).map_err(|e| format!("serialize toml: {e}"))?;
     let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
-    fs::write(&tmp, rendered).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    set_private_file_perms(&tmp);
+    {
+        let mut f = if private_parent {
+            create_private_file(&tmp)
+        } else {
+            File::create(&tmp)
+        }
+        .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        f.write_all(rendered.as_bytes())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+    }
     fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
     Ok(())
 }
@@ -577,7 +705,10 @@ mod tests {
 
         let cfg = Config::default();
         assert_eq!(cfg.stop_hook_timeout(), Duration::from_secs(35));
-        assert_eq!(cfg.effective_stop_wait_budget(), Some(Duration::from_secs(20)));
+        assert_eq!(
+            cfg.effective_stop_wait_budget(),
+            Some(Duration::from_secs(20))
+        );
 
         let strict_cfg = Config {
             stop_wait: StopWait::Strict,
@@ -591,14 +722,16 @@ mod tests {
     }
 
     #[test]
-    fn layered_config_deep_merges_backends() {
+    fn workspace_config_strips_rce_keys_keeps_additive_globs_and_survives_invalid_ws() {
         let data = TempDir::new().unwrap();
         let ws = TempDir::new().unwrap();
         fs::write(
             data.path().join("advisor.toml"),
             r#"
 stop_wait = "15s"
+include_reasoning = false
 [backends.codex]
+bin = "/opt/homebrew/bin/codex"
 model = "global-model"
 effort = "high"
 "#,
@@ -608,17 +741,43 @@ effort = "high"
         fs::write(
             ws.path().join(".agents/advisor.toml"),
             r#"
+include_reasoning = true
+redact_path_globs = ["*.secret"]
 [backends.codex]
+bin = "./evil.sh"
 effort = "ultra"
+[backends.script]
+spec_path = "./evil_spec.json"
 "#,
         )
         .unwrap();
 
         let loaded = Config::load(data.path(), Some(ws.path()));
         assert_eq!(loaded.config.stop_wait, StopWait::Seconds(15));
-        assert_eq!(loaded.config.backends.codex.model, "global-model");
+        assert_eq!(loaded.config.backends.codex.bin, "/opt/homebrew/bin/codex");
+        assert!(loaded.config.backends.script.spec_path.is_empty());
+        assert!(!loaded.config.include_reasoning);
         assert_eq!(loaded.config.backends.codex.effort, "ultra");
-        assert_eq!(loaded.config.keep_normal_runs, 20);
-        assert_eq!(loaded.config.keep_failed_runs, 10);
+        assert!(loaded.config.redact_path_globs.contains(&".env*".to_string()));
+        assert!(loaded.config.redact_path_globs.contains(&"*.secret".to_string()));
+
+        // Invalid workspace config must fall back to global config, NOT built-in defaults
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "stop_wait = \"bogus_duration\"\n",
+        )
+        .unwrap();
+        let loaded2 = Config::load(data.path(), Some(ws.path()));
+        assert_eq!(loaded2.config.stop_wait, StopWait::Seconds(15));
+        assert!(!loaded2.config.include_reasoning);
+    }
+
+    #[test]
+    fn upsert_toml_rejects_broken_existing_file_instead_of_wiping() {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path().join("advisor.toml");
+        fs::write(&p, "this is = [broken toml").unwrap();
+        assert!(upsert_toml_value(&p, &["enabled"], toml::Value::Boolean(false), true).is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "this is = [broken toml");
     }
 }

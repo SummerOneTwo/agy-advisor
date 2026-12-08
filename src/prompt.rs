@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -12,6 +13,34 @@ use crate::transcript::TranscriptBatch;
 
 pub const SYSTEM_PROMPT_TEMPLATE: &str = include_str!("prompts/system.md");
 pub const NOTES_SCHEMA_JSON: &str = include_str!("prompts/notes.schema.json");
+
+const GIT_STATUS_CAPTURE_CAP: usize = 16 * 1024;
+
+/// Single-pass placeholder substitution so user/project text containing `{{watchdog_block}}`
+/// or `{{max_notes}}` is NEVER double-substituted!
+fn substitute_single_pass(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len() + 512);
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open..];
+        let mut matched = false;
+        for &(needle, value) in vars {
+            if let Some(tail) = after_open.strip_prefix(needle) {
+                out.push_str(value);
+                rest = tail;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            out.push_str("{{");
+            rest = &after_open[2..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
 
 pub fn render_system_prompt(
     verification_tools_prompt: &str,
@@ -34,60 +63,92 @@ pub fn render_system_prompt(
             ctx.watchdog.trim()
         )
     };
+    let max_notes_str = max_notes.to_string();
 
-    SYSTEM_PROMPT_TEMPLATE
-        .replace("{{verification_tools}}", verification_tools_prompt)
-        .replace("{{max_notes}}", &max_notes.to_string())
-        .replace("{{project_context_block}}", &project_context_block)
-        .replace("{{watchdog_block}}", &watchdog_block)
+    substitute_single_pass(
+        SYSTEM_PROMPT_TEMPLATE,
+        &[
+            ("{{verification_tools}}", verification_tools_prompt),
+            ("{{max_notes}}", &max_notes_str),
+            ("{{project_context_block}}", &project_context_block),
+            ("{{watchdog_block}}", &watchdog_block),
+        ],
+    )
 }
 
 /// Capture bounded `git status --porcelain` with a strict 1.5s timeout and `AGY_ADVISOR_CHILD=1`.
+/// Drains stdout concurrently on a background thread (retaining up to 16 KiB while draining the
+/// rest) so large dirty workspaces NEVER deadlock the OS pipe buffer.
 pub fn capture_bounded_git_status(workspace_root: &Path) -> Option<String> {
     if !workspace_root.exists() {
         return None;
     }
-    let mut child = Command::new("git")
-        .args(["status", "--porcelain"])
+    let mut cmd = Command::new("git");
+    cmd.args(["status", "--porcelain"])
         .current_dir(workspace_root)
         .env("AGY_ADVISOR_CHILD", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+
+    let reader_handle = thread::spawn(move || {
+        let mut reader = stdout;
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if captured.len() < GIT_STATUS_CAPTURE_CAP {
+                        let take = n.min(GIT_STATUS_CAPTURE_CAP - captured.len());
+                        captured.extend_from_slice(&buf[..take]);
+                    }
+                }
+            }
+        }
+        captured
+    });
 
     let deadline = Instant::now() + Duration::from_millis(1500);
-    loop {
+    let exited_ok = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let out = child.wait_with_output().ok()?;
-                let text = String::from_utf8_lossy(&out.stdout);
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    return None;
-                }
-                let scrubbed = safety::scrub(trimmed);
-                return Some(safety::truncate_utf8(&scrubbed, 2048).to_string());
-            }
+            Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    break false;
                 }
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(15));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                break false;
             }
         }
+    };
+
+    let bytes = reader_handle.join().ok()?;
+    if !exited_ok {
+        return None;
     }
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let scrubbed = safety::scrub(trimmed);
+    Some(safety::truncate_utf8(&scrubbed, 2048).to_string())
 }
 
 pub struct UpdateRenderInput<'a> {
@@ -222,5 +283,52 @@ pub fn compose_full_prompt(
         format!("{sys}\n\n{update}")
     } else {
         update
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn system_prompt_single_pass_prevents_double_placeholder_substitution() {
+        let ctx = LoadedContext {
+            project_context: "Do not expand {{watchdog_block}} or {{max_notes}} literally.".into(),
+            watchdog: "WATCHDOG_RULE_XYZ".into(),
+        };
+        let rendered = render_system_prompt("read-only shell", 4, &ctx);
+        // WATCHDOG_RULE_XYZ must appear exactly once (in <attention>), never injected inside <project-context>!
+        assert_eq!(rendered.matches("WATCHDOG_RULE_XYZ").count(), 1);
+        assert!(rendered.contains("Do not expand {{watchdog_block}} or {{max_notes}} literally."));
+    }
+
+    #[test]
+    fn bounded_git_status_drains_large_dirty_workspace_without_pipe_deadlock() {
+        let tmp = TempDir::new().unwrap();
+        let init_ok = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(tmp.path())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !init_ok {
+            return;
+        }
+        // Create 1,200 untracked files with long names (~90 KiB of porcelain output > OS pipe buffer)
+        let dir = tmp.path().join("many_files_dir_with_a_reasonably_long_prefix_name");
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..1200 {
+            let fname = format!("file_{i:04}_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt");
+            fs::write(dir.join(fname), "x").unwrap();
+        }
+        let t0 = Instant::now();
+        let status = capture_bounded_git_status(tmp.path());
+        assert!(status.is_some());
+        assert!(status.as_ref().unwrap().len() <= 2048);
+        assert!(
+            t0.elapsed() < Duration::from_millis(1400),
+            "git status should finish fast without hitting 1.5s pipe deadlock"
+        );
     }
 }

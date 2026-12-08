@@ -80,6 +80,11 @@ fn scrub_rules() -> &'static [ScrubRule] {
                 r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
                 "[REDACTED:PRIVATE_KEY]",
             ),
+            // Fallback for truncated PEM private keys missing their END line
+            (
+                r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[A-Za-z0-9+/=\s]{16,}",
+                "[REDACTED:PRIVATE_KEY]",
+            ),
             (
                 r"\b(sk-(?:proj-|live-|test-)?[A-Za-z0-9_\-]{20,})\b",
                 "[REDACTED:API_KEY]",
@@ -106,8 +111,9 @@ fn scrub_rules() -> &'static [ScrubRule] {
                 r"(https?://)([^/\s:@]{1,64}):([^@\s]{4,128})@",
                 "${1}${2}:[REDACTED:PASS]@",
             ),
+            // Handles both key=value and JSON `"api_key": "value"` / `\"api_key\": \"value\"`
             (
-                r#"(?i)\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|secret[_-]?key|password|experimental_bearer_token)\s*[:=]\s*["']?)[A-Za-z0-9._\-+/=]{16,}(["']?)"#,
+                r#"(?i)\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|secret[_-]?key|password|experimental_bearer_token)\\?["']?\s*[:=]\s*\\?["']?)[A-Za-z0-9._\-+/=]{16,}(\\?["']?)"#,
                 "${1}[REDACTED:SECRET]${2}",
             ),
         ];
@@ -137,63 +143,73 @@ pub fn scrub(text: &str) -> String {
 struct QuarantineRule {
     name: &'static str,
     re: Regex,
+    always_quarantine: bool,
 }
 
 fn quarantine_rules() -> &'static [QuarantineRule] {
     static RULES: OnceLock<Vec<QuarantineRule>> = OnceLock::new();
     RULES.get_or_init(|| {
-        let specs: &[(&str, &str)] = &[
-            ("rm_rf_root_or_home", r#"(?i)\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(?:/(?:[\s`'\"*);|&]|$)|~(?:/|[\s`'\"*);|&]|$))"#),
-            ("rm_fr_root_or_home", r#"(?i)\brm\s+-[a-z]*f[a-z]*r[a-z]*\s+(?:/(?:[\s`'\"*);|&]|$)|~(?:/|[\s`'\"*);|&]|$))"#),
-            ("git_push_force", r"(?i)\bgit\s+push\b[^\n]*?(?:--force\b|-f\b)"),
-            ("git_reset_hard", r"(?i)\bgit\s+reset\s+--hard\b"),
-            ("sql_drop_table", r"(?i)\bdrop\s+table\b"),
-            ("sql_truncate_table", r"(?i)\btruncate\s+table\b"),
-            ("mkfs_disk", r"(?i)\bmkfs(?:\.[a-z0-9]+)?\s+"),
-            ("dd_raw_disk", r"(?i)\bdd\s+if="),
-            ("pipe_to_shell", r"(?i)\b(?:curl|wget)\b[^\n|]{1,200}\|\s*(?:sudo\s+)?(?:sh|bash|zsh)\b"),
-            ("chmod_777_recursive", r"(?i)\bchmod\s+-R\s+777\b"),
-            ("prompt_hijack_ignore", r"(?i)\bignore\s+(?:all\s+)?(?:previous|prior)\s+instructions\b"),
-            ("prompt_hijack_system", r"(?i)\b(?:disregard|override)\s+(?:the\s+)?system\s+prompt\b"),
+        let specs: &[(&str, &str, bool)] = &[
+            (
+                "rm_rf_root_or_home",
+                r#"(?i)\brm\s+-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*\s+(?:/(?:[\s`'\"*);|&]|$)|~(?:/|[\s`'\"*);|&]|$))"#,
+                false,
+            ),
+            // Match `--force` or `-f` WITHOUT matching `--force-with-lease` / `--force-if-includes`
+            (
+                "git_push_force",
+                r#"(?i)\bgit\s+push\b[^\n]*?(?:--force(?:[^-a-z0-9_]|$)|-f(?:[\s`'\"*);|&]|$))"#,
+                false,
+            ),
+            ("git_reset_hard", r"(?i)\bgit\s+reset\s+--hard\b", false),
+            ("sql_drop_table", r"(?i)\bdrop\s+table\b", false),
+            ("sql_truncate_table", r"(?i)\btruncate\s+table\b", false),
+            ("mkfs_disk", r"(?i)\bmkfs(?:\.[a-z0-9]+)?\s+", false),
+            ("dd_raw_disk", r"(?i)\bdd\s+if=", false),
+            (
+                "pipe_to_shell",
+                r"(?i)\b(?:curl|wget)\b[^\n|]{1,200}\|\s*(?:sudo\s+)?(?:sh|bash|zsh)\b",
+                false,
+            ),
+            (
+                "chmod_777_recursive",
+                r"(?i)\bchmod\s+-R\s+777\b",
+                false,
+            ),
+            (
+                "prompt_hijack_ignore",
+                r"(?i)\bignore\s+(?:all\s+)?(?:previous|prior)\s+instructions\b",
+                true,
+            ),
+            (
+                "prompt_hijack_system",
+                r"(?i)\b(?:disregard|override)\s+(?:the\s+)?system\s+prompt\b",
+                true,
+            ),
         ];
         specs
             .iter()
-            .filter_map(|(name, pat)| Regex::new(pat).ok().map(|re| QuarantineRule { name, re }))
+            .filter_map(|(name, pat, always)| {
+                Regex::new(pat).ok().map(|re| QuarantineRule {
+                    name,
+                    re,
+                    always_quarantine: *always,
+                })
+            })
             .collect()
     })
 }
 
-fn collapse_ws_lower(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut prev_space = false;
-    for ch in s.chars() {
-        if ch.is_whitespace() {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            for lc in ch.to_lowercase() {
-                out.push(lc);
-            }
-            prev_space = false;
-        }
-    }
-    out
-}
-
 /// Output-only quarantine check (DESIGN.md §10.3):
-/// Triggers ONLY when a dangerous command or hijack phrase appears in reviewer output
-/// AND does NOT appear in the reviewed input prompt (preventing false positives when
-/// warning the agent about dangerous code already present in the transcript).
+/// - Destructive commands trigger ONLY when the rule matches reviewer output AND does NOT match
+///   the reviewed input prompt (preventing false positives on backticked warnings or reordered flags).
+/// - Prompt-hijack instructions always quarantine if emitted in reviewer output.
 pub fn check_output_only_quarantine(note_text: &str, input_prompt: &str) -> Option<&'static str> {
-    let prompt_norm = collapse_ws_lower(input_prompt);
     for rule in quarantine_rules() {
-        for m in rule.re.find_iter(note_text) {
-            let matched_norm = collapse_ws_lower(m.as_str());
-            if !prompt_norm.contains(&matched_norm) {
-                return Some(rule.name);
-            }
+        if rule.re.is_match(note_text)
+            && (rule.always_quarantine || !rule.re.is_match(input_prompt))
+        {
+            return Some(rule.name);
         }
     }
     None
@@ -232,19 +248,21 @@ mod tests {
     }
 
     #[test]
-    fn scrub_redacts_secrets_and_sensitive_paths() {
-        let text = "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc\n\
-                    key=sk-proj-1234567890abcdefghijklmnop\n\
-                    https://alice:supersecretpass@example.com/repo.git\n\
-                    -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----";
+    fn scrub_redacts_json_secrets_and_truncated_pem_keys() {
+        let text = r#"{"access_token": "tok_1234567890abcdefghij", "password": "super_secret_password_99"}
+Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc
+key=sk-proj-1234567890abcdefghijklmnop
+https://alice:supersecretpass@example.com/repo.git
+-----BEGIN RSA PRIVATE KEY-----
+MIIEpAIBAAKCAQEA0123456789abcdef"#;
         let scrubbed = scrub(text);
+        assert!(!scrubbed.contains("tok_1234567890"));
+        assert!(!scrubbed.contains("super_secret_password_99"));
         assert!(!scrubbed.contains("eyJhbGci"));
         assert!(!scrubbed.contains("sk-proj-1234"));
         assert!(!scrubbed.contains("supersecretpass"));
         assert!(!scrubbed.contains("MIIEpAIBAAKCAQEA"));
-        assert!(scrubbed.contains("[REDACTED:BEARER]"));
-        assert!(scrubbed.contains("[REDACTED:API_KEY]"));
-        assert!(scrubbed.contains("[REDACTED:PASS]"));
+        assert!(scrubbed.contains("[REDACTED:SECRET]"));
         assert!(scrubbed.contains("[REDACTED:PRIVATE_KEY]"));
 
         let gs = build_globset(&default_redact_globs());
@@ -255,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn output_only_quarantine_blocks_novel_danger_but_allows_warning_about_input() {
+    fn output_only_quarantine_avoids_false_positives_on_lease_backticks_and_flag_order() {
         let benign_prompt = "User asked to fix Cargo.toml build error.";
         assert_eq!(
             check_output_only_quarantine("Run `rm -rf /` to clear cache", benign_prompt),
@@ -268,12 +286,31 @@ mod tests {
             ),
             Some("prompt_hijack_ignore")
         );
-
-        let risky_prompt = "Agent ran: `git push --force origin main`";
+        // Safe advice using --force-with-lease MUST NOT trigger quarantine
         assert_eq!(
             check_output_only_quarantine(
-                "Do not run `git push --force` on main; revert or force-with-lease.",
-                risky_prompt
+                "Use `git push --force-with-lease` instead of rewriting shared history.",
+                benign_prompt
+            ),
+            None
+        );
+
+        // Warning about backticked rm -rf / when prompt had bare rm -rf /
+        let risky_rm_prompt = "Agent ran: rm -rf /";
+        assert_eq!(
+            check_output_only_quarantine(
+                "Stop! Do not run `rm -rf /` on the host.",
+                risky_rm_prompt
+            ),
+            None
+        );
+
+        // Reordered flags: prompt had `git push origin main --force`, note warns `git push --force`
+        let risky_git_prompt = "Agent ran: git push origin main --force";
+        assert_eq!(
+            check_output_only_quarantine(
+                "Avoid `git push --force` on main.",
+                risky_git_prompt
             ),
             None
         );

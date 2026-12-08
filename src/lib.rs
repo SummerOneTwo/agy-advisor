@@ -163,7 +163,9 @@ pub enum CtlCommand {
     },
     /// Dump structured advisor audit entries (optionally with raw backend events)
     Dump {
-        #[arg(default_value_t = false)]
+        /// Optional positional mode: pass `raw` to include recent raw backend event streams
+        mode: Option<String>,
+        #[arg(long)]
         raw: bool,
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,

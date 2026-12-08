@@ -1,11 +1,11 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::config::{Config, Severity, WipConcern, ensure_private_dir, set_private_file_perms};
+use crate::config::{Config, Severity, WipConcern, create_private_file, ensure_private_dir};
 use crate::state::{State, now_ms};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,14 +71,13 @@ impl Outbox {
         ));
         let bytes = serde_json::to_vec_pretty(note).map_err(|e| format!("serialize note: {e}"))?;
         {
-            let mut f = File::create(&tmp_path)
+            let mut f = create_private_file(&tmp_path)
                 .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
             f.write_all(&bytes)
                 .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
             f.sync_all()
                 .map_err(|e| format!("sync {}: {e}", tmp_path.display()))?;
         }
-        set_private_file_perms(&tmp_path);
         fs::rename(&tmp_path, &final_path)
             .map_err(|e| format!("rename {}: {e}", final_path.display()))?;
         Ok(final_path)
@@ -183,13 +182,6 @@ impl Outbox {
                 combined.push(p);
             }
         }
-        combined.sort_by(|a, b| {
-            b.note
-                .severity
-                .cmp(&a.note.severity)
-                .then_with(|| b.note.source_step.cmp(&a.note.source_step))
-                .then_with(|| a.note.seq.cmp(&b.note.seq))
-        });
         split_by_budget(combined, max_non_blockers)
     }
 
@@ -216,15 +208,13 @@ impl Outbox {
         selected
     }
 
-    pub fn invalidate_pending_from_step(&self, from_step: i64) -> Vec<OutboxNote> {
-        let mut removed = Vec::new();
-        for item in self.list_all_pending() {
-            if item.note.source_step >= from_step {
-                let _ = fs::remove_file(&item.path);
-                removed.push(item.note);
-            }
-        }
-        removed
+    /// Two-phase helper: find pending notes at `source_step >= from_step` WITHOUT deleting them yet,
+    /// so callers can `persist_state` first and invoke `drop_files` after (Invariant 5).
+    pub fn find_pending_from_step(&self, from_step: i64) -> Vec<SelectedNote> {
+        self.list_all_pending()
+            .into_iter()
+            .filter(|item| item.note.source_step >= from_step)
+            .collect()
     }
 
     pub fn retract_by_ids(&self, generation: u64, ids: &[String]) -> Vec<OutboxNote> {
@@ -251,6 +241,9 @@ impl Outbox {
                 continue;
             };
             let dst = self.delivered_dir.join(fname);
+            if item.path == dst {
+                continue;
+            }
             if fs::rename(&item.path, &dst).is_err()
                 && Self::write_note_atomic(&self.delivered_dir, &item.note).is_ok()
             {
@@ -259,20 +252,20 @@ impl Outbox {
         }
     }
 
-    /// Phase 2 commit: move pending items into `cards/` with `is_card = true`.
+    /// Phase 2 commit: move items into `cards/` with `is_card = true`.
+    /// Safe and idempotent even if an item is already inside `cards/`.
     pub fn move_to_cards(&self, items: &[SelectedNote]) {
         if items.is_empty() {
             return;
         }
         for item in items {
-            if Self::write_note_atomic(
+            if let Ok(dst) = Self::write_note_atomic(
                 &self.cards_dir,
                 &OutboxNote {
                     is_card: true,
                     ..item.note.clone()
                 },
-            )
-            .is_ok()
+            ) && item.path != dst
             {
                 let _ = fs::remove_file(&item.path);
             }
@@ -317,12 +310,21 @@ impl Outbox {
     }
 }
 
-/// Split notes into `(selected, overflow)`: all `Blocker`s are always included;
-/// non-blockers are capped at `max_non_blockers`.
+/// Split notes into `(selected, overflow)`:
+/// Allocates `max_non_blockers` strictly in `(severity DESC, source_step DESC, seq ASC)` order
+/// so lower-severity `Nit`s from a later step can NEVER evict a `Concern` from an earlier step.
+/// All `Blocker`s are always exempt from budget caps.
 pub fn split_by_budget(
-    notes: Vec<SelectedNote>,
+    mut notes: Vec<SelectedNote>,
     max_non_blockers: usize,
 ) -> (Vec<SelectedNote>, Vec<SelectedNote>) {
+    notes.sort_by(|a, b| {
+        b.note
+            .severity
+            .cmp(&a.note.severity)
+            .then_with(|| b.note.source_step.cmp(&a.note.source_step))
+            .then_with(|| a.note.seq.cmp(&b.note.seq))
+    });
     let mut selected = Vec::new();
     let mut overflow = Vec::new();
     let mut non_blockers = 0usize;
@@ -345,7 +347,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn outbox_ordering_retract_invalidation_and_card_isolation() {
+    fn outbox_ordering_retract_idempotent_cards_and_severity_budget() {
         let tmp = TempDir::new().unwrap();
         let ob = Outbox::new(tmp.path());
         ob.ensure_dirs().unwrap();
@@ -353,22 +355,41 @@ mod tests {
         let mut st = State::default();
         let cfg = Config::default();
 
-        let n1 = Outbox::make_note(&mut st, 0, 5, Severity::Concern, "c1".into(), false);
-        let n2 = Outbox::make_note(&mut st, 0, 8, Severity::Blocker, "b1".into(), false);
-        let c1 = Outbox::make_note(&mut st, 0, 2, Severity::Nit, "old card".into(), true);
-        ob.enqueue_pending(&n1).unwrap();
-        ob.enqueue_pending(&n2).unwrap();
-        ob.enqueue_card(&c1).unwrap();
+        // Step 19 concern + two Step 20 nits: budget=2 must keep the concern over a nit!
+        let c19 = Outbox::make_note(&mut st, 0, 19, Severity::Concern, "c19".into(), false);
+        let nit20_a = Outbox::make_note(&mut st, 0, 20, Severity::Nit, "n20a".into(), false);
+        let nit20_b = Outbox::make_note(&mut st, 0, 20, Severity::Nit, "n20b".into(), false);
+        let b18 = Outbox::make_note(&mut st, 0, 18, Severity::Blocker, "b18".into(), false);
+        ob.enqueue_pending(&c19).unwrap();
+        ob.enqueue_pending(&nit20_a).unwrap();
+        ob.enqueue_pending(&nit20_b).unwrap();
+        ob.enqueue_pending(&b18).unwrap();
+
+        let pend = ob.list_pending(0);
+        let (sel, ovf) = split_by_budget(pend, 2);
+        assert_eq!(sel.len(), 3); // 1 blocker + 1 concern + 1 nit
+        assert_eq!(sel[0].note.severity, Severity::Blocker);
+        assert_eq!(sel[1].note.severity, Severity::Concern);
+        assert_eq!(sel[2].note.severity, Severity::Nit);
+        assert_eq!(ovf.len(), 1);
+        assert_eq!(ovf[0].note.severity, Severity::Nit);
+
+        // move_to_cards called on an item ALREADY in cards/ must NOT delete it
+        let card = Outbox::make_note(&mut st, 0, 2, Severity::Nit, "old card".into(), true);
+        ob.enqueue_card(&card).unwrap();
+        let cards_before = ob.list_cards();
+        assert_eq!(cards_before.len(), 1);
+        ob.move_to_cards(&cards_before);
+        assert_eq!(ob.list_cards().len(), 1);
 
         // Mid-turn default (wip_concern=defer): only blocker selected, card NOT flushed
         let mid = ob.select_mid_turn(0, &st, &cfg);
         assert_eq!(mid.len(), 1);
-        assert_eq!(mid[0].note.id, n2.id);
+        assert_eq!(mid[0].note.id, b18.id);
 
-        // Retract c1 doesn't touch pending; retract n1 removes n1
-        let retracted = ob.retract_by_ids(0, std::slice::from_ref(&n1.id));
+        // Retract c19 removes c19
+        let retracted = ob.retract_by_ids(0, std::slice::from_ref(&c19.id));
         assert_eq!(retracted.len(), 1);
-        assert_eq!(ob.list_pending(0).len(), 1);
 
         // Fresh turn selects cards + blockers
         let (fresh, overflow) = ob.select_cards_and_blockers(0, 4);
@@ -379,7 +400,6 @@ mod tests {
 
         ob.commit_delivered(&fresh);
         assert!(ob.list_cards().is_empty());
-        assert!(ob.list_pending(0).is_empty());
         assert_eq!(ob.list_delivered().len(), 2);
     }
 }

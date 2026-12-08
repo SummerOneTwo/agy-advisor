@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use globset::GlobSet;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::config::Config;
@@ -23,7 +23,21 @@ pub const PRIORITY_ARG_KEYS: &[&str] = &[
     "Url",
 ];
 
-pub const META_TOOLS: &[&str] = &[
+pub const PATH_ARG_KEYS: &[&str] = &[
+    "Path",
+    "TargetFile",
+    "AbsolutePath",
+    "DirectoryPath",
+    "SearchPath",
+];
+
+/// Tools folded/hidden from transcript rendering (DESIGN.md §6.3).
+/// Intentionally excludes `ask_question`, `enter_plan_mode`, `exit_plan_mode` so user Q&A
+/// answers remain visible to the reviewer!
+pub const RENDER_META_TOOLS: &[&str] = &["update_focus", "update_steps"];
+
+/// Tools excluded from `turn_substantive_tools` counting (DESIGN.md §5.2).
+pub const NON_SUBSTANTIVE_TOOLS: &[&str] = &[
     "update_focus",
     "update_steps",
     "ask_question",
@@ -52,30 +66,66 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "exit_plan_mode",
 ];
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct RawToolCall {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub args: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct RawStep {
-    pub step_index: i64,
+    /// Required step index; `None` or `< 0` is treated as a parse error so malformed lines
+    /// can NEVER default to `0` and trigger a catastrophic false rewind.
+    pub step_index: Option<i64>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub source: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "deserialize_null_default")]
     pub step_type: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub status: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub content: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub thinking: String,
-    pub error: String,
+    pub error: Option<Value>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub tool_calls: Vec<RawToolCall>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub truncated_fields: Vec<String>,
 }
 
-pub fn is_meta_tool(name: &str) -> bool {
-    META_TOOLS.contains(&name)
+impl RawStep {
+    pub fn valid_step_index(&self) -> Option<i64> {
+        self.step_index.filter(|&idx| idx >= 0)
+    }
+
+    pub fn error_text(&self) -> String {
+        match &self.error {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+        }
+    }
+}
+
+pub fn is_render_meta_tool(name: &str) -> bool {
+    RENDER_META_TOOLS.contains(&name)
+}
+
+pub fn is_non_substantive_tool(name: &str) -> bool {
+    NON_SUBSTANTIVE_TOOLS.contains(&name)
 }
 
 pub fn is_read_only_tool(name: &str) -> bool {
@@ -92,24 +142,79 @@ pub fn is_control_command(text: &str) -> bool {
     }
 }
 
+fn strip_tag_block(input: &str, open_tag: &str, close_tag: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(open_tag) {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + open_tag.len()..];
+        if let Some(end) = after_open.find(close_tag) {
+            rest = &after_open[end + close_tag.len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_at_mentions(text: &str) -> Vec<String> {
+    let mut mentions = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("@[") {
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find(']') {
+            let item = after[..end].trim();
+            if !item.is_empty() {
+                mentions.push(format!("@[{item}]"));
+            }
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+    mentions
+}
+
 /// Extract clean user request text from Antigravity `USER_INPUT.content`:
-/// strips `<ADDITIONAL_METADATA>` and `<USER_SETTINGS_CHANGE>`, keeping `<USER_REQUEST>` body.
+/// - Uses `rfind("</USER_REQUEST>")` so quoted `</USER_REQUEST>` inside the prompt isn't truncated.
+/// - Strips `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>` and `<USER_SETTINGS_CHANGE>...</USER_SETTINGS_CHANGE>`
+///   spans cleanly even when they precede the prompt.
+/// - Preserves any `@[...]` paths that appeared outside `<USER_REQUEST>`.
 pub fn extract_user_request(content: &str) -> String {
     if let Some(start) = content.find("<USER_REQUEST>") {
         let after = &content[start + "<USER_REQUEST>".len()..];
-        if let Some(end) = after.find("</USER_REQUEST>") {
-            return after[..end].trim().to_string();
+        let (body, outside) = if let Some(end) = after.rfind("</USER_REQUEST>") {
+            (&after[..end], &after[end + "</USER_REQUEST>".len()..])
+        } else {
+            (after, "")
+        };
+        let mut req = body.trim().to_string();
+        let outside_stripped = strip_tag_block(
+            &strip_tag_block(outside, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
+            "<USER_SETTINGS_CHANGE>",
+            "</USER_SETTINGS_CHANGE>",
+        );
+        let extra_mentions: Vec<String> = extract_at_mentions(&outside_stripped)
+            .into_iter()
+            .filter(|m| !req.contains(m))
+            .collect();
+        if !extra_mentions.is_empty() {
+            if !req.is_empty() {
+                req.push('\n');
+            }
+            req.push_str(&extra_mentions.join(" "));
         }
-        return after.trim().to_string();
+        return req;
     }
-    let mut cleaned = content;
-    if let Some(idx) = cleaned.find("<ADDITIONAL_METADATA>") {
-        cleaned = &cleaned[..idx];
-    }
-    if let Some(idx) = cleaned.find("<USER_SETTINGS_CHANGE>") {
-        cleaned = &cleaned[..idx];
-    }
-    cleaned.trim().to_string()
+
+    let stripped = strip_tag_block(
+        &strip_tag_block(content, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
+        "<USER_SETTINGS_CHANGE>",
+        "</USER_SETTINGS_CHANGE>",
+    );
+    stripped.trim().to_string()
 }
 
 /// Antigravity encodes every tool call argument value as a JSON string inside `args`
@@ -130,12 +235,35 @@ pub fn decode_arg_string(args: &BTreeMap<String, Value>, key: &str) -> Option<St
     }
 }
 
-pub fn summarize_tool_call(tc: &RawToolCall) -> String {
-    for key in ["Path", "TargetFile", "AbsolutePath", "CommandLine", "toolSummary", "query", "Url"] {
+pub fn tool_targets_sensitive_path(tc: &RawToolCall, redact_globs: &GlobSet) -> bool {
+    for &key in PATH_ARG_KEYS {
+        if let Some(p) = decode_arg_string(&tc.args, key)
+            && safety::is_sensitive_path(&p, redact_globs)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn summarize_tool_call(tc: &RawToolCall, is_sensitive: bool) -> String {
+    if is_sensitive {
+        return "[redacted: sensitive path]".to_string();
+    }
+    for key in [
+        "Path",
+        "TargetFile",
+        "AbsolutePath",
+        "CommandLine",
+        "toolSummary",
+        "query",
+        "Url",
+    ] {
         if let Some(s) = decode_arg_string(&tc.args, key) {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
-                return safety::truncate_utf8(trimmed, 80).to_string();
+                let scrubbed = safety::scrub(trimmed);
+                return safety::truncate_utf8(&scrubbed, 80).to_string();
             }
         }
     }
@@ -143,11 +271,13 @@ pub fn summarize_tool_call(tc: &RawToolCall) -> String {
 }
 
 /// Streaming 1:1 line reader for sibling `transcript_full.jsonl` to avoid O(N^2) rescans.
+/// Uses raw byte `read_until(b'\n')` and resets its reader on partial lines or read errors so it
+/// never remains stranded mid-line.
 pub struct FullTranscriptReader {
     path: PathBuf,
     reader: Option<BufReader<File>>,
     current_line: u64,
-    failed: bool,
+    missing_file: bool,
 }
 
 impl FullTranscriptReader {
@@ -160,21 +290,26 @@ impl FullTranscriptReader {
             path: full_path,
             reader: None,
             current_line: 0,
-            failed: false,
+            missing_file: false,
         }
+    }
+
+    fn reset(&mut self) {
+        self.reader = None;
+        self.current_line = 0;
     }
 
     /// Fetch 1-based line `target_line` from `transcript_full.jsonl` and verify `step_index`.
     /// Returns `None` immediately on lag, missing file, or step_index mismatch (never blocks).
     pub fn fetch_step(&mut self, target_line: u64, expected_step_index: i64) -> Option<RawStep> {
-        if self.failed || target_line == 0 {
+        if self.missing_file || target_line == 0 {
             return None;
         }
         if self.reader.is_none() || target_line <= self.current_line {
             let file = match File::open(&self.path) {
                 Ok(f) => f,
                 Err(_) => {
-                    self.failed = true;
+                    self.missing_file = true;
                     return None;
                 }
             };
@@ -182,18 +317,32 @@ impl FullTranscriptReader {
             self.current_line = 0;
         }
 
-        let reader = self.reader.as_mut()?;
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         while self.current_line < target_line {
             buf.clear();
-            let n = reader.read_line(&mut buf).ok()?;
-            if n == 0 || !buf.ends_with('\n') {
-                return None;
+            let read_res = self.reader.as_mut()?.read_until(b'\n', &mut buf);
+            match read_res {
+                Ok(0) => {
+                    self.reset();
+                    return None;
+                }
+                Ok(_) if !buf.ends_with(b"\n") => {
+                    // Partial live line: reset reader so next call won't start mid-line
+                    self.reset();
+                    return None;
+                }
+                Ok(_) => {
+                    self.current_line += 1;
+                }
+                Err(_) => {
+                    self.reset();
+                    return None;
+                }
             }
-            self.current_line += 1;
         }
-        let parsed: RawStep = serde_json::from_str(&buf).ok()?;
-        if parsed.step_index == expected_step_index {
+        let line_str = std::str::from_utf8(&buf).ok()?;
+        let parsed: RawStep = serde_json::from_str(line_str).ok()?;
+        if parsed.valid_step_index() == Some(expected_step_index) {
             Some(parsed)
         } else {
             None
@@ -230,57 +379,68 @@ fn render_edit_or_write_tool(tc: &RawToolCall, redact_globs: &GlobSet) -> Option
 
     let path = decode_arg_string(&tc.args, "Path")
         .or_else(|| decode_arg_string(&tc.args, "TargetFile"))
+        .or_else(|| decode_arg_string(&tc.args, "AbsolutePath"))
         .unwrap_or_else(|| "<unknown>".to_string());
 
-    if safety::is_sensitive_path(&path, redact_globs) {
+    if safety::is_sensitive_path(&path, redact_globs) || tool_targets_sensitive_path(tc, redact_globs)
+    {
         return Some(format!(
             "  → {} Path=[redacted: sensitive path]\n",
             tc.name
         ));
     }
 
-    let mut out = format!("  → {} Path={}\n", tc.name, path);
+    let safe_path = safety::scrub(&path);
+    let mut out = format!("  → {} Path={}\n", tc.name, safe_path);
     let mut body = String::new();
 
     if is_edit {
-        // Handle `Edits` / `ReplacementChunks` array or single `Target` + `Replacement`
-        if let Some(raw_edits) = tc.args.get("Edits").or_else(|| tc.args.get("ReplacementChunks")) {
+        if let Some(raw_edits) = tc
+            .args
+            .get("Edits")
+            .or_else(|| tc.args.get("ReplacementChunks"))
+        {
             let decoded = decode_arg_value(raw_edits);
             if let Some(arr) = decoded.as_array() {
                 for (i, item) in arr.iter().enumerate() {
-                    let target = item
-                        .get("Target")
-                        .or_else(|| item.get("TargetContent"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let repl = item
-                        .get("Replacement")
-                        .or_else(|| item.get("ReplacementContent"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
+                    // Scrub BEFORE truncating so secrets/PEM blocks are never split mid-token!
+                    let target = safety::scrub(
+                        item.get("Target")
+                            .or_else(|| item.get("TargetContent"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
+                    );
+                    let repl = safety::scrub(
+                        item.get("Replacement")
+                            .or_else(|| item.get("ReplacementContent"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
+                    );
                     body.push_str(&format!(
                         "    [hunk {}]\n    --- target\n    {}\n    +++ replacement\n    {}\n",
                         i + 1,
-                        safety::truncate_utf8(target, 600).replace('\n', "\n    "),
-                        safety::truncate_utf8(repl, 600).replace('\n', "\n    "),
+                        safety::truncate_utf8(&target, 600).replace('\n', "\n    "),
+                        safety::truncate_utf8(&repl, 600).replace('\n', "\n    "),
                     ));
                     if body.len() > 2600 {
                         break;
                     }
                 }
             } else {
-                body.push_str(&format!(
-                    "    edits={}\n",
-                    safety::truncate_utf8(&decoded.to_string(), 1024)
-                ));
+                let scrubbed = safety::scrub(&decoded.to_string());
+                body.push_str(&format!("    edits={}\n", safety::truncate_utf8(&scrubbed, 1024)));
             }
         } else {
-            let target = decode_arg_string(&tc.args, "Target")
-                .or_else(|| decode_arg_string(&tc.args, "TargetContent"))
-                .unwrap_or_default();
-            let repl = decode_arg_string(&tc.args, "Replacement")
-                .or_else(|| decode_arg_string(&tc.args, "ReplacementContent"))
-                .unwrap_or_default();
+            let target = safety::scrub(
+                &decode_arg_string(&tc.args, "Target")
+                    .or_else(|| decode_arg_string(&tc.args, "TargetContent"))
+                    .unwrap_or_default(),
+            );
+            let repl = safety::scrub(
+                &decode_arg_string(&tc.args, "Replacement")
+                    .or_else(|| decode_arg_string(&tc.args, "ReplacementContent"))
+                    .unwrap_or_default(),
+            );
             if !target.is_empty() || !repl.is_empty() {
                 body.push_str(&format!(
                     "    --- target\n    {}\n    +++ replacement\n    {}\n",
@@ -290,9 +450,11 @@ fn render_edit_or_write_tool(tc: &RawToolCall, redact_globs: &GlobSet) -> Option
             }
         }
     } else if is_write {
-        let content = decode_arg_string(&tc.args, "Content")
-            .or_else(|| decode_arg_string(&tc.args, "CodeContent"))
-            .unwrap_or_default();
+        let content = safety::scrub(
+            &decode_arg_string(&tc.args, "Content")
+                .or_else(|| decode_arg_string(&tc.args, "CodeContent"))
+                .unwrap_or_default(),
+        );
         if !content.is_empty() {
             let truncated = safety::truncate_utf8_head_tail(&content, 1200, 800);
             body.push_str(&format!(
@@ -304,7 +466,7 @@ fn render_edit_or_write_tool(tc: &RawToolCall, redact_globs: &GlobSet) -> Option
 
     if !body.is_empty() {
         let bounded = safety::truncate_utf8_head_tail(&body, 1500, 1000);
-        out.push_str(&safety::scrub(&bounded));
+        out.push_str(&bounded);
         if !out.ends_with('\n') {
             out.push('\n');
         }
@@ -317,13 +479,8 @@ fn render_generic_tool_call(tc: &RawToolCall, redact_globs: &GlobSet) -> String 
         return rendered;
     }
 
-    // Check if tool targets a sensitive path
-    for key in ["Path", "TargetFile", "AbsolutePath"] {
-        if let Some(p) = decode_arg_string(&tc.args, key)
-            && safety::is_sensitive_path(&p, redact_globs)
-        {
-            return format!("  → {} {}=[redacted: sensitive path]\n", tc.name, key);
-        }
+    if tool_targets_sensitive_path(tc, redact_globs) {
+        return format!("  → {} [redacted: sensitive path]\n", tc.name);
     }
 
     let mut parts = Vec::new();
@@ -372,13 +529,21 @@ pub fn render_step(
     cfg: &Config,
     redact_globs: &GlobSet,
 ) -> RenderedStep {
+    let Some(step_idx) = step.valid_step_index() else {
+        return RenderedStep {
+            text: String::new(),
+            meaningful: false,
+            is_yield_response: false,
+        };
+    };
+
     match step.step_type.as_str() {
         "USER_INPUT" => {
             let req = extract_user_request(&step.content);
             let scrubbed = safety::scrub(&req);
             let bounded = safety::truncate_utf8_head_tail(&scrubbed, 2048, 1024);
             RenderedStep {
-                text: format!("[step {}] USER:\n{}\n", step.step_index, bounded),
+                text: format!("[step {step_idx}] USER:\n{bounded}\n"),
                 meaningful: true,
                 is_yield_response: false,
             }
@@ -387,41 +552,6 @@ pub fn render_step(
             if matches!(step.status.as_str(), "CANCELED" | "INVALID") {
                 return RenderedStep {
                     text: String::new(),
-                    meaningful: false,
-                    is_yield_response: false,
-                };
-            }
-
-            // Record tool pairings (`s + 1 + i`) for all tool calls on this step
-            for (i, tc) in step.tool_calls.iter().enumerate() {
-                pairing.insert(
-                    step.step_index + 1 + i as i64,
-                    ToolRef {
-                        name: tc.name.clone(),
-                        summary: summarize_tool_call(tc),
-                    },
-                );
-            }
-            // Keep pairing map bounded
-            while pairing.len() > 256 {
-                if let Some(&oldest) = pairing.keys().next() {
-                    pairing.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
-
-            let all_meta = !step.tool_calls.is_empty()
-                && step.tool_calls.iter().all(|tc| is_meta_tool(&tc.name))
-                && step.content.trim().is_empty();
-            if all_meta {
-                let names: Vec<&str> = step.tool_calls.iter().map(|t| t.name.as_str()).collect();
-                return RenderedStep {
-                    text: format!(
-                        "[step {}] AGENT (meta: {})\n",
-                        step.step_index,
-                        names.join(", ")
-                    ),
                     meaningful: false,
                     is_yield_response: false,
                 };
@@ -439,7 +569,7 @@ pub fn render_step(
                     )
                 });
             let full_step = if needs_full {
-                full_reader.fetch_step(line_no, step.step_index)
+                full_reader.fetch_step(line_no, step_idx)
             } else {
                 None
             };
@@ -449,7 +579,39 @@ pub fn render_step(
                 .map(|fs| fs.tool_calls.as_slice())
                 .unwrap_or(step.tool_calls.as_slice());
 
-            let mut out = format!("[step {}] AGENT:\n", step.step_index);
+            // Record tool pairings (`s + 1 + i`), propagating sensitive-path status to GENERIC!
+            for (i, tc) in effective_calls.iter().enumerate() {
+                let is_sensitive = tool_targets_sensitive_path(tc, redact_globs);
+                pairing.insert(
+                    step_idx + 1 + i as i64,
+                    ToolRef {
+                        name: tc.name.clone(),
+                        summary: summarize_tool_call(tc, is_sensitive),
+                        is_sensitive,
+                    },
+                );
+            }
+            while pairing.len() > 256 {
+                if let Some(&oldest) = pairing.keys().next() {
+                    pairing.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+
+            let all_render_meta = !effective_calls.is_empty()
+                && effective_calls.iter().all(|tc| is_render_meta_tool(&tc.name))
+                && step.content.trim().is_empty();
+            if all_render_meta {
+                let names: Vec<&str> = effective_calls.iter().map(|t| t.name.as_str()).collect();
+                return RenderedStep {
+                    text: format!("[step {step_idx}] AGENT (meta: {})\n", names.join(", ")),
+                    meaningful: false,
+                    is_yield_response: false,
+                };
+            }
+
+            let mut out = format!("[step {step_idx}] AGENT:\n");
             if cfg.include_reasoning && !step.thinking.trim().is_empty() {
                 let thinking = safety::scrub(step.thinking.trim());
                 out.push_str(&format!(
@@ -465,7 +627,7 @@ pub fn render_step(
                 ));
             }
             for tc in effective_calls {
-                if is_meta_tool(&tc.name) {
+                if is_render_meta_tool(&tc.name) {
                     out.push_str(&format!("  → {} (meta)\n", tc.name));
                 } else {
                     out.push_str(&render_generic_tool_call(tc, redact_globs));
@@ -480,29 +642,38 @@ pub fn render_step(
             }
         }
         "GENERIC" => {
-            let tool_ref = pairing.get(&step.step_index);
-            let tool_name = tool_ref
-                .map(|t| t.name.as_str())
-                .unwrap_or("tool");
-            if is_meta_tool(tool_name) {
+            let tool_ref = pairing.get(&step_idx);
+            let tool_name = tool_ref.map(|t| t.name.as_str()).unwrap_or("tool");
+            if is_render_meta_tool(tool_name) {
                 return RenderedStep {
                     text: String::new(),
                     meaningful: false,
                     is_yield_response: false,
                 };
             }
-            if step.status == "RUNNING" {
+            if tool_ref.is_some_and(|t| t.is_sensitive) {
                 return RenderedStep {
                     text: format!(
-                        "[step {}] ← {} [backgrounded — final output arrives later as a task message]\n",
-                        step.step_index, tool_name
+                        "[step {step_idx}] ← {tool_name} [{}]: [redacted: sensitive path]\n",
+                        step.status
                     ),
                     meaningful: true,
                     is_yield_response: false,
                 };
             }
-            let status_tag = if !step.error.is_empty() {
-                format!("{}: {}", step.status, safety::truncate_utf8(&step.error, 200))
+            if step.status == "RUNNING" {
+                return RenderedStep {
+                    text: format!(
+                        "[step {step_idx}] ← {tool_name} [backgrounded — final output arrives later as a task message]\n"
+                    ),
+                    meaningful: true,
+                    is_yield_response: false,
+                };
+            }
+            let raw_err = step.error_text();
+            let status_tag = if !raw_err.is_empty() {
+                let scrubbed_err = safety::scrub(&raw_err);
+                format!("{}: {}", step.status, safety::truncate_utf8(&scrubbed_err, 200))
             } else {
                 step.status.clone()
             };
@@ -510,12 +681,9 @@ pub fn render_step(
             let scrubbed = safety::scrub(stripped.trim());
             let bounded = safety::truncate_utf8_head_tail(&scrubbed, 1024, 512);
             let text = if bounded.is_empty() {
-                format!("[step {}] ← {} [{}]\n", step.step_index, tool_name, status_tag)
+                format!("[step {step_idx}] ← {tool_name} [{status_tag}]\n")
             } else {
-                format!(
-                    "[step {}] ← {} [{}]:\n{}\n",
-                    step.step_index, tool_name, status_tag, bounded
-                )
+                format!("[step {step_idx}] ← {tool_name} [{status_tag}]:\n{bounded}\n")
             };
             RenderedStep {
                 text,
@@ -539,19 +707,17 @@ pub fn render_step(
                     .unwrap_or("sdk message");
                 return RenderedStep {
                     text: format!(
-                        "[step {}] [system-sdk: {}]\n",
-                        step.step_index,
+                        "[step {step_idx}] [system-sdk: {}]\n",
                         safety::truncate_utf8(&safety::scrub(first_line.trim()), 120)
                     ),
                     meaningful: false,
                     is_yield_response: false,
                 };
             }
-            // source == "SYSTEM" carries async run_command outputs and subagent replies -> render in full spec!
             let scrubbed = safety::scrub(step.content.trim());
             let bounded = safety::truncate_utf8_head_tail(&scrubbed, 1024, 512);
             RenderedStep {
-                text: format!("[step {}] ← SYSTEM [task/message]:\n{}\n", step.step_index, bounded),
+                text: format!("[step {step_idx}] ← SYSTEM [task/message]:\n{bounded}\n"),
                 meaningful: true,
                 is_yield_response: false,
             }
@@ -561,8 +727,7 @@ pub fn render_step(
             let bounded = safety::truncate_utf8(&scrubbed, 3072);
             RenderedStep {
                 text: format!(
-                    "[step {}] [primary context compacted — verify earlier constraints were not dropped]\n{}\n",
-                    step.step_index, bounded
+                    "[step {step_idx}] [primary context compacted — verify earlier constraints were not dropped]\n{bounded}\n"
                 ),
                 meaningful: true,
                 is_yield_response: false,
@@ -572,7 +737,7 @@ pub fn render_step(
             let scrubbed = safety::scrub(step.content.trim());
             let bounded = safety::truncate_utf8(&scrubbed, 1024);
             RenderedStep {
-                text: format!("[step {}] ERROR: {}\n", step.step_index, bounded),
+                text: format!("[step {step_idx}] ERROR: {bounded}\n"),
                 meaningful: true,
                 is_yield_response: false,
             }
@@ -616,7 +781,6 @@ mod tests {
         assert_eq!(pairing.get(&5).unwrap().name, "edit_file");
         assert_eq!(pairing.get(&6).unwrap().name, "list_dir");
 
-        // Out-of-order GENERIC: step 6 arrives before step 5
         let gen6: RawStep = serde_json::from_str(
             r#"{"step_index":6,"type":"GENERIC","status":"INVALID","error":"unknown tool"}"#,
         )
@@ -630,6 +794,65 @@ mod tests {
         .unwrap();
         let r5 = render_step(&gen5, 3, &mut pairing, &mut full_reader, &cfg, &globs);
         assert!(r5.text.contains("backgrounded — final output arrives later"));
+    }
+
+    #[test]
+    fn redacts_generic_output_for_read_file_on_env_and_keeps_ask_question_visible() {
+        let tmp = TempDir::new().unwrap();
+        let compact = tmp.path().join("transcript.jsonl");
+        let cfg = Config::default();
+        let globs = cfg.build_redact_globset();
+        let mut pairing = BTreeMap::new();
+        let mut full_reader = FullTranscriptReader::for_compact_path(&compact);
+
+        // read_file on .env MUST redact its paired GENERIC output even if values don't match secret regexes
+        let call_env: RawStep = serde_json::from_str(
+            r#"{"step_index":10,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"/repo/.env\""}},{"name":"ask_question","args":{"questions":"\"Use SQLite?\""}}]}"#,
+        )
+        .unwrap();
+        let r_call = render_step(&call_env, 1, &mut pairing, &mut full_reader, &cfg, &globs);
+        assert!(r_call.text.contains("[redacted: sensitive path]"));
+        assert!(r_call.text.contains("ask_question"));
+
+        let env_out: RawStep = serde_json::from_str(
+            r#"{"step_index":11,"type":"GENERIC","status":"DONE","content":"MY_CUSTOM_FLAG=plain_short_val\nPROD_HOST=internal.corp"}"#,
+        )
+        .unwrap();
+        let r_env = render_step(&env_out, 2, &mut pairing, &mut full_reader, &cfg, &globs);
+        assert!(!r_env.text.contains("MY_CUSTOM_FLAG"));
+        assert!(!r_env.text.contains("PROD_HOST"));
+        assert!(r_env.text.contains("[redacted: sensitive path]"));
+
+        // ask_question answer in GENERIC must remain visible to reviewer!
+        let qa_out: RawStep = serde_json::from_str(
+            r#"{"step_index":12,"type":"GENERIC","status":"DONE","content":"User answered: Yes, use SQLite."}"#,
+        )
+        .unwrap();
+        let r_qa = render_step(&qa_out, 3, &mut pairing, &mut full_reader, &cfg, &globs);
+        assert!(r_qa.meaningful);
+        assert!(r_qa.text.contains("Yes, use SQLite."));
+    }
+
+    #[test]
+    fn raw_step_accepts_null_fields_and_rejects_missing_step_index() {
+        let with_nulls: RawStep = serde_json::from_str(
+            r#"{"step_index":7,"source":null,"type":"GENERIC","status":"DONE","content":null,"thinking":null,"error":{"code":500},"tool_calls":null,"truncated_fields":null}"#,
+        )
+        .unwrap();
+        assert_eq!(with_nulls.valid_step_index(), Some(7));
+        assert!(with_nulls.error_text().contains("500"));
+
+        let missing_idx: RawStep = serde_json::from_str(r#"{"type":"USER_INPUT"}"#).unwrap();
+        assert_eq!(missing_idx.valid_step_index(), None);
+    }
+
+    #[test]
+    fn extract_user_request_handles_quoted_closing_tag_and_leading_metadata() {
+        let quoted = "<USER_REQUEST>\nFix tag </USER_REQUEST> handling\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>";
+        assert_eq!(extract_user_request(quoted), "Fix tag </USER_REQUEST> handling");
+
+        let leading_meta = "<USER_SETTINGS_CHANGE>Model changed</USER_SETTINGS_CHANGE>\nFix the crash";
+        assert_eq!(extract_user_request(leading_meta), "Fix the crash");
     }
 
     #[test]
