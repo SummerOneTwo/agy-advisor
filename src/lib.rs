@@ -1,0 +1,185 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(name = "agy-advisor", version, about = "Background read-only trajectory advisor for Antigravity")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Antigravity lifecycle hook entrypoint (stdin JSON -> stdout JSON)
+    Hook {
+        #[command(subcommand)]
+        stage: HookStage,
+    },
+    /// Detached single-instance background reviewer daemon
+    Review {
+        #[arg(long)]
+        conv_id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Control plane and diagnostics CLI (/advisor)
+    Ctl {
+        #[command(flatten)]
+        target: ConvTarget,
+        #[command(subcommand)]
+        action: Option<CtlCommand>,
+    },
+    /// Install plugin bundle into Antigravity plugins directory
+    Install {
+        #[arg(long)]
+        plugin_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Uninstall plugin bundle and generated Codex profile
+    Uninstall {
+        #[arg(long)]
+        plugin_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        purge_data: bool,
+    },
+    /// Run health, isolation, and read-only canary checks
+    Doctor {
+        #[arg(long)]
+        plugin_dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        skip_live_canary: bool,
+    },
+    /// Run Phase 0 empirical host and backend probes
+    Probe {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Offline transcript replay and dry-render validation
+    Replay {
+        #[arg(long)]
+        transcript: Option<PathBuf>,
+        #[arg(long)]
+        scan_all_local: bool,
+        #[arg(long)]
+        dry_render: bool,
+        #[arg(long)]
+        backend: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Subcommand)]
+pub enum HookStage {
+    PreInvocation,
+    PostInvocation,
+    Stop,
+}
+
+#[derive(Debug, Clone, Default, Args)]
+pub struct ConvTarget {
+    /// Conversation ID or unique prefix (defaults to ANTIGRAVITY_CONVERSATION_ID)
+    #[arg(long, global = true)]
+    pub conv: Option<String>,
+    /// Select the most recently active conversation
+    #[arg(long, global = true)]
+    pub latest: bool,
+    /// Override plugin data directory
+    #[arg(long, global = true)]
+    pub data_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CtlCommand {
+    /// Enable advisor for this conversation
+    On,
+    /// Disable advisor for this conversation and preempt in-flight reviews
+    Off,
+    /// Show advisor status, health, active model/effort, and recent findings
+    Status,
+    /// List recent advisor conversations
+    List {
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// View merged chronological timeline or inspect a specific backend run
+    Logs {
+        #[arg(default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        follow: bool,
+    },
+    /// List available models for the active backend
+    Models,
+    /// Set or inherit reviewer model for the active backend
+    Model {
+        slug: String,
+        #[arg(long)]
+        allow_unlisted: bool,
+        #[arg(long)]
+        workspace: bool,
+        #[arg(long)]
+        global: bool,
+    },
+    /// Set or inherit reasoning effort for the active backend
+    Effort {
+        level: String,
+        #[arg(long)]
+        workspace: bool,
+        #[arg(long)]
+        global: bool,
+    },
+    /// Switch active reviewer backend
+    Backend {
+        id: String,
+        #[arg(long)]
+        workspace: bool,
+        #[arg(long)]
+        global: bool,
+    },
+    /// Dump structured advisor audit entries (optionally with raw backend events)
+    Dump {
+        #[arg(default_value_t = false)]
+        raw: bool,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Export a fully scrubbed diagnostic bundle
+    Diag {
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Trigger an on-demand synchronous review
+    Ask {
+        focus: Option<String>,
+    },
+    /// Reset backend session, emission guard, and health circuit breaker
+    Reset,
+    /// Garbage-collect conversations inactive for >30 days
+    Gc {
+        #[arg(long, default_value_t = 30)]
+        days: u64,
+    },
+}
+
+pub fn run(cli: Cli) -> Result<(), String> {
+    match cli.command {
+        Commands::Hook { .. } => {
+            println!("{{}}");
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}

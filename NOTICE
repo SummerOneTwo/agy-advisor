@@ -1,0 +1,12 @@
+agy-advisor
+===========
+
+Prompt architecture, phase-aware advisory delivery semantics,
+AdvisorEmissionGuard normalization/deduplication, and output-only
+quarantine design are adapted from can1357/oh-my-pi:
+
+  https://github.com/can1357/oh-my-pi
+  Licensed under the MIT License
+  Copyright (c) 2025 Mario Zechner
+  Copyright (c) 2025-2026 Can Bölük
+  Copyright (c) 2026 Stencil Labs, Inc.
