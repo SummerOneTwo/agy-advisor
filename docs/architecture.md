@@ -99,7 +99,7 @@ These are enforced in code and must not be broken. [AGENTS.md](../AGENTS.md) lis
 
 ## Key product decisions
 
-- **Stop wait** ([ADR 0003](./adr/0003-bounded-stop-wait.md)): turns with no substantive tool calls get zero wait. Other turns wait up to `stop_wait` (60 s by default) for the final review. Waiting is decoupled from the backend timeout: a late review still lands as a card.
+- **Stop wait** ([ADR 0003](./adr/0003-bounded-stop-wait.md), [ADR 0008](./adr/0008-default-stop-wait-off.md)): `"off"` by default (zero wait at `Stop` so follow-up messages are never blocked, while the detached final review still runs in the background and lands as next-turn cards). Opt-in `"<n>s"` or `"strict"` waits up to a bounded budget decoupled from the backend timeout.
 - **Subagents** are skipped by default (`subagents = false`). They are detected from their first transcript row.
 - **Per-conversation isolation**: all state is keyed by conversation id. Edit excerpts come from the conversation's own transcript, not the shared working tree, so several conversations can work in one workspace.
 - **Model inherit**: by default the reviewer follows the backend's current model and effort, so switching providers needs no advisor changes. Overrides exist per conversation, workspace and globally ([backends.md](./backends.md#model-and-effort-selection)).

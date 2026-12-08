@@ -293,7 +293,7 @@ impl Default for Config {
             continue_severity: Severity::Concern,
             immune_turns: 3,
             max_continuations: 2,
-            stop_wait: StopWait::Seconds(60),
+            stop_wait: StopWait::Off,
             stop_wait_on: StopWaitOn::Tools,
             review_pure_chat: false,
             include_reasoning: true,
@@ -526,7 +526,7 @@ max_notes_per_update = 4
 continue_severity = "concern"     # "nit" | "concern" | "blocker"
 immune_turns = 3
 max_continuations = 2
-stop_wait = "60s"                 # "off" | "<n>s" | "strict"
+stop_wait = "off"                 # "off" | "<n>s" | "strict"
 stop_wait_on = "tools"            # "tools" | "mutations" | "all"
 review_pure_chat = false
 include_reasoning = true
@@ -927,10 +927,18 @@ mod tests {
         assert_eq!(StopWait::parse_str("strict").unwrap(), StopWait::Strict);
 
         let cfg = Config::default();
-        assert_eq!(cfg.stop_hook_timeout(), Duration::from_secs(75));
+        assert_eq!(cfg.stop_wait, StopWait::Off);
+        assert_eq!(cfg.stop_hook_timeout(), Duration::from_secs(15));
+        assert_eq!(cfg.effective_stop_wait_budget(), None);
+
+        let timed_cfg = Config {
+            stop_wait: StopWait::Seconds(20),
+            ..Config::default()
+        };
+        assert_eq!(timed_cfg.stop_hook_timeout(), Duration::from_secs(35));
         assert_eq!(
-            cfg.effective_stop_wait_budget(),
-            Some(Duration::from_secs(60))
+            timed_cfg.effective_stop_wait_budget(),
+            Some(Duration::from_secs(20))
         );
 
         let strict_cfg = Config {

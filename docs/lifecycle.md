@@ -70,8 +70,9 @@ Lock timeout 400 ms. Only acts when the agent is `fullyIdle` (`not_fully_idle` o
 1. Record the final boundary (generation + transcript size).
 2. If `terminationReason != "NO_TOOL_CALL"` (for example the user canceled), mark the turn settled, move all pending notes to cards, and allow. A user cancel also suppresses auto-resume for the rest of the turn.
 3. Decide whether to wait for a final review:
-   - pure-chat turns (no substantive tools) and plan-mode turns get zero wait;
-   - `stop_wait_on` selects which turns qualify: `tools` (any substantive tool), `mutations` (writes or commands), or `all`;
+   - by default (`stop_wait = "off"`), `Stop` does zero wait so it never blocks sending the next message, while still spawning the detached background final review ([ADR 0008](./adr/0008-default-stop-wait-off.md));
+   - pure-chat turns (no substantive tools) and plan-mode turns always get zero wait;
+   - when `stop_wait` is `"<n>s"` or `"strict"`, `stop_wait_on` selects which turns qualify: `tools` (any substantive tool), `mutations` (writes or commands), or `all`;
    - `review_pure_chat` controls whether a background review still runs for pure chat.
 4. Ensure a reviewer is running for the final batch, then poll the state every 80 ms until the final review is done, health stops allowing runs, or the deadline passes. The deadline is `min(stop_wait, Stop hook timeout − 5 s)`, which keeps the hook from being hard-killed while it writes state ([ADR 0003](./adr/0003-bounded-stop-wait.md)).
 5. Partition the pending notes:
@@ -111,6 +112,7 @@ Each line has `hook`, `inv`, `action`, `reason`, `elapsed_ms` and `detail`. Comm
 | `spawn` / `spawned_reviewer` | Reviewer started (`child_pid`). |
 | `allow` / `final_review_clean` | Final review finished without triggering notes. |
 | `allow` / `wait_timeout_allow` | `stop_wait` ran out before the final review finished. |
+| `allow` / `stop_wait_off` | `stop_wait = "off"`: returned immediately while the background final review finishes asynchronously. |
 | `allow` / `pure_chat_zero_wait`, `plan_mode_zero_wait` | Zero-wait turns. |
 | `continue` / `continued_on_notes` | Stop resumed the agent with notes. |
 | `skip` / `skip_subagent`, `skip_control_turn`, `skip_disabled` | Hook short-circuited. |

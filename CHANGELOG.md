@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-08
+
+### Changed
+- **config**: default `stop_wait` is now `"off"` (`Stop` hook timeout `15s` on `install`) so `Stop` never blocks sending follow-up messages while the detached final review finishes in the background and delivers notes on the next turn; opt-in synchronous waiting remains available via `stop_wait = "<n>s"` or `"strict"`. See [ADR 0008](docs/adr/0008-default-stop-wait-off.md).
+
 ## [0.1.1] - 2026-12-08
 
 ### Changed

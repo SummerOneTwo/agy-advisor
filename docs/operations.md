@@ -108,7 +108,7 @@ There are three per-conversation JSONL streams, each with a single writer: hooks
 |---|---|---|
 | Reviews succeed but never produce notes; `tools=0` on every run; `ctl status` shows the zero-tool-call warning | The backend model cannot call tools. Typically a gateway model with `output_schema = true`. | Set `[backends.codex] output_schema = false` (the default) and run `doctor`. If `codex_tool_call_canary` still fails, switch models (`ctl model <slug>`). |
 | `doctor` fails `codex_strict_config_and_schema` with invalid JSON | The model ignores the reply contract. | Try another model or effort, and inspect `ctl logs --run last-err`. |
-| The agent pauses up to 60 s (`stop_wait`) at the end of turns (`wait_timeout_allow`) | The final review is slower than `stop_wait`. | Lower `stop_wait`, use `stop_wait_on = "mutations"`, or choose a faster model or effort. Late notes still arrive as cards on the next turn. |
+| The agent pauses at the end of turns (`wait_timeout_allow`) | `stop_wait` is enabled (`"<n>s"` / `"strict"`) and the final review is slower than `stop_wait`. | Set `stop_wait = "off"` (the default, then re-run `install`), lower `stop_wait`, use `stop_wait_on = "mutations"`, or choose a faster model or effort. Late notes still arrive as cards on the next turn. |
 | Long turns get no mid-turn notes (`max_reviews_per_turn_reached`) | The per-turn review cap was hit, and the final review covers the backlog. | Raise `max_reviews_per_turn` or `review_interval`. |
 | `health: paused` | The backend hit a rate limit (paused 30 min). | Wait, or `ctl reset` once the quota is back. |
 | `health: halted` | 3 consecutive backend failures. | Read `ctl status` (`last_error`) and `ctl logs --run last-err`, fix the cause, then `ctl reset`. |

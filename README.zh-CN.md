@@ -44,7 +44,7 @@ AI Coding Agent 很擅长把事情做完，但也极其擅长在出错时“把�
 - **独立只读轨迹审查**：每个会话独立拉起脱离式后台守护进程（`review`），增量阅读原始轨迹与内联编辑片段，按需用只读工具独立取证；绝不修改工作区文件，强制 `--strict-config` / 禁用外部 MCP 与插件，并通过 `AGY_ADVISOR_CHILD=1` 阻断自递归。
 - **步间纠偏 + 收尾门禁（阶段感知投递）**：
   - **执行中（`PreInvocation` / `PostInvocation`）**：仅对真正的 `blocker` 立即通过两阶段原子 Outbox（`pending` -> `inflight` -> `done`）插话纠偏，`concern` / `nit` 默认延后（`wip_concern = "defer"`），不打断正常施工节奏。
-  - **收尾前（`Stop`）**：纯聊天问答零等待（`< 5 ms`）；含工具或修改操作的回合短暂等待终审完成（默认 `stop_wait = "60s"`），发现达到 `continue_severity` 的未核销问题时直接拦截过早收工并要求续跑修正。
+  - **收尾前（`Stop`）**：默认零阻塞（`stop_wait = "off"`，`< 10 ms` 立即解锁发送框，绝不卡下一条消息发送）——已就绪的 `blocker` 当场拦截，终审在后台独立跑完后于下一轮开头自动注入；需要收尾同步等待拦停时可按需开启 `stop_wait = "<N>s"` 或 `"strict"`。
 - **默认沉默、严格防噪**：克制提示词设计 + `AdvisorEmissionGuard`（NFKC 归一化去重、严重度预算）+ `immune_turns` 冷却期 + `max_continuations` 续跑上限，没硬伤时不废话，不刷屏、不死循环。
 - **自定义守则（`WATCHDOG.md`）**：支持全局与项目级 `<workspace>/.agents/WATCHDOG.md` 叠加规则（例如禁止调低测试阈值、禁止跳过全量测试、禁止带红灯 CI 合并），由审查者持续把关。
 - **多后端与配置实时跟随**：支持 `codex`、`omp`、`pi` 及用于确定性回放的 `script` 后端；默认 `inherit` 自动跟随后端当前模型与思考强度，同时支持全局、工作区、当前会话三层按后端独立覆盖。

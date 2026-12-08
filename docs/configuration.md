@@ -42,7 +42,7 @@ The directory layout is described in [operations.md](./operations.md#storage-lay
 | `continue_severity` | `"concern"` | Lowest severity that may resume the agent at `Stop` (`nit` / `concern` / `blocker`). |
 | `immune_turns` | `3` | Invocations after a delivered concern/blocker during which further concerns do not interrupt. |
 | `max_continuations` | `2` | `Stop → continue` resumes per human turn. |
-| `stop_wait` | `"60s"` | How long `Stop` waits for the final review: `"off"`, `"<n>s"`, or `"strict"` (up to 295 s). Re-run `install` after changing it, because it sets the `Stop` hook timeout. |
+| `stop_wait` | `"off"` | How long `Stop` waits for the final review: `"off"` (zero wait; background final review still runs and delivers cards on the next turn — [ADR 0008](./adr/0008-default-stop-wait-off.md)), `"<n>s"`, or `"strict"` (up to 295 s). Re-run `install` after changing it, because it sets the `Stop` hook timeout. |
 | `stop_wait_on` | `"tools"` | Which turns wait: `"tools"` (any substantive tool), `"mutations"` (writes/commands), `"all"`. |
 | `review_pure_chat` | `false` | Run a background review for turns with no substantive tool calls. |
 | `include_reasoning` | `true` | Send the primary agent's thinking to the reviewer backend. |

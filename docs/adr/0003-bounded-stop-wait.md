@@ -1,6 +1,6 @@
 # 0003. Bounded Stop wait decoupled from review timeout
 
-- Status: Accepted
+- Status: Superseded by 0008
 - Date: 2026-12-08
 
 ## Context

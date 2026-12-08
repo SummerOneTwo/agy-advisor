@@ -13,7 +13,7 @@ agy-advisor runs inside Antigravity as a plugin. It relies on two things the hos
 |---|---|---|
 | `PreInvocation` | `agy-advisor hook pre-invocation` | 5 s |
 | `PostInvocation` | `agy-advisor hook post-invocation` | 5 s |
-| `Stop` | `agy-advisor hook stop` | `stop_wait + 15 s` (300 s for `stop_wait = "strict"`) |
+| `Stop` | `agy-advisor hook stop` | `15 s` when `stop_wait = "off"` (default); `stop_wait + 15 s` for `"<n>s"`; `300 s` for `"strict"` |
 
   The command is `./bin/agy-advisor …` on macOS/Linux and `bin\agy-advisor.exe …` on Windows. The `Stop` timeout is derived from config when you install. Re-run `install` after changing `stop_wait`; see [lifecycle.md](./lifecycle.md#stop) for how the wait budget stays below this timeout.
 - `skills/advisor/SKILL.md` — the `/advisor` skill, which calls `agy-advisor ctl …` ([operations.md](./operations.md)).

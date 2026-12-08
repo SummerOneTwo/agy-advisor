@@ -1,6 +1,6 @@
 [package]
 name = "agy-advisor"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 authors = ["SummerOneTwo <89140025+SummerOneTwo@users.noreply.github.com>"]
 description = "Background read-only trajectory advisor plugin for Antigravity"
