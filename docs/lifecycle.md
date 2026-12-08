@@ -50,7 +50,7 @@ Lock timeout 300 ms. No network calls (target p99 < 25 ms).
 
 - Non-blocker notes are capped at `max_notes_per_update`; the rest stay cards. Delivering a `concern` or `blocker` starts an **immunity window** of `immune_turns` invocations, during which further concerns do not interrupt.
 - Delivery is two-phase: record receipts and persist `state.json` first, then move the files to `outbox/delivered/` ([Invariant 5](./architecture.md#system-invariants)).
-- Output is `injectSteps` with the model-facing text, wrapped as untrusted advice ([security.md](./security.md#inbound-advice-handling)), plus a markdown card for the user.
+- Output is `injectSteps` with the model-facing text wrapped as untrusted advice ([security.md](./security.md#inbound-advice-handling)): a `systemMessage` (collapsible System Message row in the UI, no `metadata`) when `show_ui = true`, or an `ephemeralMessage` (hidden from the UI) when `show_ui = false` ([ADR 0007](./adr/0007-avoid-host-system-message-metadata-panic.md)).
 
 ## PostInvocation
 
@@ -77,7 +77,7 @@ Lock timeout 400 ms. Only acts when the agent is `fullyIdle` (`not_fully_idle` o
 5. Partition the pending notes:
    - if the final review is **done**: blockers, plus notes at or above `continue_severity` when not immune, may trigger a continue;
    - if it is **not done**: only blockers may trigger a continue. Unconfirmed concerns and nits become cards (`wait_timeout_allow`).
-6. **Continue** only when: there is a trigger, not in plan mode, auto-resume not suppressed, and `continuations_this_turn < max_continuations`. A continue bumps `generation` (which preempts in-flight reviews), stores a user-visible card to show in the next `PreInvocation`, and returns `{"decision":"continue","reason":…}`.
+6. **Continue** only when: there is a trigger, not in plan mode, auto-resume not suppressed, and `continuations_this_turn < max_continuations`. A continue bumps `generation` (which preempts in-flight reviews) and returns `{"decision":"continue","reason":…}`, which Antigravity injects directly as a system message.
 7. Otherwise mark the turn settled, move pending notes to cards, and allow. A review that finishes after the turn settled writes its notes straight to `cards/`.
 
 | `Stop` situation | `nit` | `concern` | `blocker` |
@@ -91,7 +91,7 @@ Lock timeout 400 ms. Only acts when the agent is `fullyIdle` (`not_fully_idle` o
 Per conversation under `outbox/`:
 
 - `pending/` — notes from the reviewer that have not been shown yet, tagged with generation and source step. Notes from an older generation, or from a rewound branch, are invalidated.
-- `cards/` — notes held for the next human turn (over budget, deferred, or late). The directory is pruned by severity.
+- `cards/` — notes held for the next human turn (over budget, deferred, or late). Because they have not been shown to the agent yet, `cards/` participate in `retract_ids`, reviewer pending-note context, and history-rewind invalidation alongside `pending/`. The directory is pruned by severity.
 - `delivered/` — notes already shown, kept for audit and `ctl status`.
 
 Every move goes atomic file write → persist state → rename. A failed state write leaves the files where they were. Receipts (`delivered`, `carded`, `retracted`, `suppressed_*`) go back to the reviewer in the next update, so it knows what the agent actually saw.

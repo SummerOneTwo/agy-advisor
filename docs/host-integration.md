@@ -26,7 +26,7 @@ No `PreToolUse` / `PostToolUse` hooks are registered, so agy-advisor never takes
 - **Input**: one JSON object on stdin, which includes the conversation id, workspace paths, `cwd`, `invocationNum`, `lastUserInput`, and (for `Stop`) `fullyIdle` and `terminationReason`.
 - **Output**: always exactly one valid JSON object on stdout:
   - `{}` means no action;
-  - `PreInvocation` may return `injectSteps` with a `systemMessage` for the model plus `metadata.user_markdown`, which Antigravity renders as a card for the user;
+  - `PreInvocation` may return `injectSteps` with either `{"systemMessage": {"systemMessage": "…"}}` (when `show_ui = true`, default: delivers `<advisor-feedback>` to the model and renders a collapsible System Message row in the UI) or `{"ephemeralMessage": "…"}` (when `show_ui = false`: converted to a hidden system message for the model without showing a UI row). `systemMessage.metadata` is intentionally omitted to avoid a host reflection panic ([ADR 0007](./adr/0007-avoid-host-system-message-metadata-panic.md));
   - `Stop` may return `{"decision": "continue", "reason": "…"}` to resume the agent.
 - **Fail-open**: a silent panic hook and `catch_unwind` wrap every hook ([src/main.rs](../src/main.rs)). Any error or panic is recorded (scrubbed) and the hook prints `{}`. A broken advisor must never break the host.
 - **Workspace root**: the entry of `workspacePaths` that contains `cwd`, else `workspacePaths[0]`, else `cwd`.

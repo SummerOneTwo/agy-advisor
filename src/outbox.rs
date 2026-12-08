@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -170,6 +171,30 @@ impl Outbox {
         Self::read_dir_notes(&self.delivered_dir)
     }
 
+    /// List all undelivered notes visible to the current branch: current-generation `pending/`
+    /// plus any `cards/` still awaiting delivery (deduplicated by `note.id`).
+    pub fn list_undelivered(&self, generation: u64) -> Vec<SelectedNote> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for item in self
+            .list_pending(generation)
+            .into_iter()
+            .chain(self.list_cards())
+        {
+            if seen.insert(item.note.id.clone()) {
+                out.push(item);
+            }
+        }
+        out.sort_by(|a, b| {
+            b.note
+                .source_step
+                .cmp(&a.note.source_step)
+                .then_with(|| b.note.severity.cmp(&a.note.severity))
+                .then_with(|| a.note.seq.cmp(&b.note.seq))
+        });
+        out
+    }
+
     /// Select all pending cards plus any current-generation pending blockers for a fresh human turn.
     pub fn select_cards_and_blockers(
         &self,
@@ -208,11 +233,13 @@ impl Outbox {
         selected
     }
 
-    /// Two-phase helper: find pending notes at `source_step >= from_step` WITHOUT deleting them yet,
-    /// so callers can `persist_state` first and invoke `drop_files` after (Invariant 5).
+    /// Two-phase helper: find all undelivered notes (`pending/` and `cards/`) at
+    /// `source_step >= from_step` WITHOUT deleting them yet, so callers can `persist_state`
+    /// first and invoke `drop_files` after (Invariant 5).
     pub fn find_pending_from_step(&self, from_step: i64) -> Vec<SelectedNote> {
         self.list_all_pending()
             .into_iter()
+            .chain(self.list_cards())
             .filter(|item| item.note.source_step >= from_step)
             .collect()
     }
@@ -221,9 +248,17 @@ impl Outbox {
         if ids.is_empty() {
             return Vec::new();
         }
+        let mut seen = BTreeSet::new();
         let mut retracted = Vec::new();
-        for item in self.list_pending(generation) {
-            if ids.iter().any(|id| id == &item.note.id) && fs::remove_file(&item.path).is_ok() {
+        for item in self
+            .list_pending(generation)
+            .into_iter()
+            .chain(self.list_cards())
+        {
+            if ids.iter().any(|id| id == &item.note.id)
+                && fs::remove_file(&item.path).is_ok()
+                && seen.insert(item.note.id.clone())
+            {
                 retracted.push(item.note);
             }
         }
@@ -445,5 +480,41 @@ mod tests {
         let remaining = ob.list_cards();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].note.id, old_blocker.id);
+    }
+
+    #[test]
+    fn retract_and_rewind_lookup_cover_cards_as_well_as_pending() {
+        let tmp = TempDir::new().unwrap();
+        let ob = Outbox::new(tmp.path());
+        ob.ensure_dirs().unwrap();
+
+        let mut st = State::default();
+        let card_early =
+            Outbox::make_note(&mut st, 0, 5, Severity::Concern, "early card".into(), true);
+        let card_late =
+            Outbox::make_note(&mut st, 0, 12, Severity::Concern, "late card".into(), true);
+        let pend_late =
+            Outbox::make_note(&mut st, 0, 14, Severity::Concern, "late pend".into(), false);
+        ob.enqueue_card(&card_early).unwrap();
+        ob.enqueue_card(&card_late).unwrap();
+        ob.enqueue_pending(&pend_late).unwrap();
+
+        let undelivered = ob.list_undelivered(0);
+        assert_eq!(undelivered.len(), 3);
+
+        // History rewind to step 10 must find both late card and late pending note, keeping step 5.
+        let rewound = ob.find_pending_from_step(10);
+        let rewound_ids: BTreeSet<String> = rewound.iter().map(|n| n.note.id.clone()).collect();
+        assert!(rewound_ids.contains(&card_late.id));
+        assert!(rewound_ids.contains(&pend_late.id));
+        assert!(!rewound_ids.contains(&card_early.id));
+
+        // Retracting a note that Stop already moved into cards/ must remove it from cards/.
+        let retracted = ob.retract_by_ids(0, std::slice::from_ref(&card_late.id));
+        assert_eq!(retracted.len(), 1);
+        assert_eq!(retracted[0].id, card_late.id);
+        let cards_after = ob.list_cards();
+        assert_eq!(cards_after.len(), 1);
+        assert_eq!(cards_after[0].note.id, card_early.id);
     }
 }

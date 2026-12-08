@@ -130,6 +130,15 @@ pub enum CtlCommand {
     On,
     /// Disable advisor for this conversation and preempt in-flight reviews
     Off,
+    /// Control whether delivered advice shows a collapsible System Message row in the chat UI
+    Ui {
+        /// Mode: `on`, `off`, or `inherit`
+        mode: String,
+        #[arg(long)]
+        workspace: bool,
+        #[arg(long)]
+        global: bool,
+    },
     /// Show advisor status, health, active model/effort, and recent findings
     Status,
     /// List recent advisor conversations

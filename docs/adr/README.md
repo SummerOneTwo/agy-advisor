@@ -10,6 +10,7 @@ Short records of decisions that are not obvious from the code: the context, what
 | [0004](./0004-isolated-codex-profile.md) | Isolated Codex profile on the user's CODEX_HOME | Accepted |
 | [0005](./0005-split-jsonl-observability.md) | Single-writer split JSONL logs | Accepted |
 | [0006](./0006-output-schema-opt-in.md) | Make Codex `--output-schema` opt-in | Accepted |
+| [0007](./0007-avoid-host-system-message-metadata-panic.md) | Avoid `systemMessage.metadata` panic in Antigravity hooks and add `show_ui` toggle | Accepted |
 
 ## Adding an ADR
 

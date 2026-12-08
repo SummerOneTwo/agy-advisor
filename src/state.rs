@@ -251,6 +251,7 @@ pub struct ProcRef {
 pub struct State {
     pub conv_id: String,
     pub enabled_override: Option<bool>,
+    pub show_ui_override: Option<bool>,
     pub is_subagent: Option<bool>,
     pub workspace_root: String,
     pub transcript_path: String,
@@ -287,7 +288,6 @@ pub struct State {
     pub last_boundary_guidance_loop: u64,
 
     pub continuation_pending: bool,
-    pub pending_continue_user_card: Option<String>,
     pub continuations_this_turn: u32,
     pub auto_resume_suppressed: bool,
     pub immune_start_inv: Option<u64>,
@@ -316,6 +316,7 @@ impl Default for State {
         Self {
             conv_id: String::new(),
             enabled_override: None,
+            show_ui_override: None,
             is_subagent: None,
             workspace_root: String::new(),
             transcript_path: String::new(),
@@ -348,7 +349,6 @@ impl Default for State {
             last_user_input_sha256: String::new(),
             last_boundary_guidance_loop: 0,
             continuation_pending: false,
-            pending_continue_user_card: None,
             continuations_this_turn: 0,
             auto_resume_suppressed: false,
             immune_start_inv: None,
@@ -375,6 +375,10 @@ impl Default for State {
 impl State {
     pub fn effective_enabled(&self, cfg: &Config) -> bool {
         self.enabled_override.unwrap_or(cfg.enabled)
+    }
+
+    pub fn effective_show_ui(&self, cfg: &Config) -> bool {
+        self.show_ui_override.unwrap_or(cfg.show_ui)
     }
 
     pub fn active_backend_id<'a>(&'a self, cfg: &'a Config) -> &'a str {

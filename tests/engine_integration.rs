@@ -271,7 +271,8 @@ fn end_to_end_detached_reviewer_stop_continue_and_ui_card_delivery() {
             .contains("Verify error path in src/lib.rs:42")
     );
 
-    // Continuation's first PreInvocation MUST deliver the ui_only user_markdown card!
+    // Continuation's first PreInvocation must NOT emit a metadata.user_markdown step
+    // (`Stop` already injected `reason` as a system message, and metadata triggers host panic).
     let (cont_pre, _) = run_hook_bin(
         &data,
         &spec,
@@ -285,14 +286,7 @@ fn end_to_end_detached_reviewer_stop_continue_and_ui_card_delivery() {
             "lastUserInput": "Refactor parser"
         }),
     );
-    let injected = &cont_pre["injectSteps"][0]["systemMessage"];
-    assert_eq!(injected["systemMessage"], "");
-    assert!(
-        injected["metadata"]["user_markdown"]
-            .as_str()
-            .unwrap()
-            .contains("**[CONCERN]**")
-    );
+    assert_eq!(cont_pre, json!({}));
 
     // Verify timeline logs contain both reviewer audit and Stop continuation reason
     let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
@@ -419,10 +413,8 @@ fn stop_timeout_blocks_unverified_concern_and_delivers_late_card_on_next_human_t
             .contains("Late arriving concern for next turn card.")
     );
     assert!(
-        injected["metadata"]["user_markdown"]
-            .as_str()
-            .unwrap()
-            .contains("Late arriving concern for next turn card.")
+        injected.get("metadata").is_none(),
+        "systemMessage must omit metadata to avoid Antigravity ScrubInternalFields panic"
     );
 
     wait_until_reviewer_idle(&data, conv_id, Duration::from_secs(4));
@@ -956,4 +948,314 @@ fn ctl_reset_preempts_active_reviewer_without_lock_timeout() {
         t0.elapsed()
     );
     wait_until_reviewer_idle(&data, conv_id, Duration::from_secs(4));
+}
+
+#[test]
+fn show_ui_toggle_switches_between_system_message_and_ephemeral_message() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(data.join("advisor.toml"), "backend = \"script\"\n").unwrap();
+    let spec = tmp.path().join("spec.json");
+    fs::write(&spec, r#"{"responses":[]}"#).unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    let conv_id = "conv-show-ui-toggle";
+
+    // Attach conversation on turn 1
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Turn 1"
+        }),
+    );
+
+    // Disable UI display for this session via `ctl ui off`
+    let ui_off = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ui",
+            "off",
+        ])
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        ui_off.status.success(),
+        "ctl ui off failed: {}",
+        String::from_utf8_lossy(&ui_off.stderr)
+    );
+
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    let mut st = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    let card1 = agy_advisor::outbox::Outbox::make_note(
+        &mut st,
+        0,
+        1,
+        agy_advisor::config::Severity::Concern,
+        "Hidden UI concern note.".into(),
+        true,
+    );
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+    ob.enqueue_card(&card1).unwrap();
+
+    // Turn 2 PreInvocation with ui=off MUST emit ephemeralMessage (hidden system message)
+    let (pre_hidden, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Turn 2"
+        }),
+    );
+    let step_hidden = &pre_hidden["injectSteps"][0];
+    assert!(
+        step_hidden["ephemeralMessage"]
+            .as_str()
+            .unwrap()
+            .contains("Hidden UI concern note.")
+    );
+    assert!(step_hidden.get("systemMessage").is_none());
+
+    // Turn UI back on via `ctl ui on`
+    let ui_on = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ui",
+            "on",
+        ])
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(ui_on.status.success());
+
+    let mut st2 = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    let card2 = agy_advisor::outbox::Outbox::make_note(
+        &mut st2,
+        0,
+        2,
+        agy_advisor::config::Severity::Concern,
+        "Visible collapsible UI concern note.".into(),
+        true,
+    );
+    agy_advisor::state::persist_state(&conv_dir, &mut st2).unwrap();
+    ob.enqueue_card(&card2).unwrap();
+
+    // Turn 3 PreInvocation with ui=on MUST emit systemMessage without metadata
+    let (pre_visible, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Turn 3"
+        }),
+    );
+    let step_visible = &pre_visible["injectSteps"][0];
+    assert!(
+        step_visible["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("Visible collapsible UI concern note.")
+    );
+    assert!(step_visible["systemMessage"].get("metadata").is_none());
+    assert!(step_visible.get("ephemeralMessage").is_none());
+}
+
+#[test]
+fn reviewer_retracts_carded_note_and_rewind_drops_cards_without_flushing() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        "backend = \"script\"\nmin_batch_steps = 1\n",
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nInitial check\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"src/lib.rs\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"lib content"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"First answer"}"#,
+        ],
+    );
+
+    let conv_id = "conv-card-retract-rewind";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    ob.ensure_dirs().unwrap();
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(&spec, r#"{"responses":[]}"#).unwrap();
+
+    // Seed state at step 3
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Initial check"
+        }),
+    );
+
+    // Enqueue a card that Stop timeout moved from pending/ to cards/ while undelivered
+    let mut st = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    let card_retract = agy_advisor::outbox::Outbox::make_note(
+        &mut st,
+        0,
+        2,
+        agy_advisor::config::Severity::Concern,
+        "False positive card to be retracted.".into(),
+        true,
+    );
+    let retract_id = card_retract.id.clone();
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+    ob.enqueue_card(&card_retract).unwrap();
+
+    // Append new steps so `ctl ask` has a fresh batch and script retracts the carded note
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nVerify again\n</USER_REQUEST>"}"#,
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Verified."}"#,
+        ],
+    );
+    fs::write(
+        &spec,
+        json!({
+            "responses": [
+                {
+                    "retract_ids": [retract_id],
+                    "notes": []
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let ask_out = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        ask_out.status.success(),
+        "ctl ask failed: {}",
+        String::from_utf8_lossy(&ask_out.stderr)
+    );
+
+    // Card must be retracted from outbox/cards/ and recorded in advisor.jsonl
+    assert!(
+        ob.list_cards().is_empty(),
+        "retract_ids must remove matching undelivered card from outbox/cards/"
+    );
+    let audit_log = fs::read_to_string(conv_dir.join("advisor.jsonl")).unwrap();
+    assert!(audit_log.contains(&retract_id));
+
+    // Verify prompt shown to reviewer listed the carded note under pending deferred notes
+    let prompt_files: Vec<_> = fs::read_dir(conv_dir.join("run"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".prompt.md"))
+        .collect();
+    assert!(!prompt_files.is_empty());
+    let prompt_text = fs::read_to_string(prompt_files[0].path()).unwrap();
+    assert!(prompt_text.contains(&format!("id=\"{retract_id}\"")));
+
+    // Part B: History rewind must invalidate cards at source_step >= rewind target before flush!
+    let mut st2 = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    let keep_card = agy_advisor::outbox::Outbox::make_note(
+        &mut st2,
+        0,
+        2,
+        agy_advisor::config::Severity::Concern,
+        "Card before rewind boundary.".into(),
+        true,
+    );
+    let drop_card = agy_advisor::outbox::Outbox::make_note(
+        &mut st2,
+        0,
+        5,
+        agy_advisor::config::Severity::Concern,
+        "Card on discarded branch.".into(),
+        true,
+    );
+    st2.branch_max_step = 5;
+    agy_advisor::state::persist_state(&conv_dir, &mut st2).unwrap();
+    ob.enqueue_card(&keep_card).unwrap();
+    ob.enqueue_card(&drop_card).unwrap();
+
+    // Append rewound USER_INPUT at step_index 4 (replaces steps >= 4)
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nRewound question\n</USER_REQUEST>"}"#,
+        ],
+    );
+    let (pre_rewound, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Rewound question"
+        }),
+    );
+    let delivered_msg = pre_rewound["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(delivered_msg.contains("Card before rewind boundary."));
+    assert!(!delivered_msg.contains("Card on discarded branch."));
+    assert!(ob.list_cards().is_empty());
 }

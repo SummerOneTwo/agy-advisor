@@ -24,8 +24,8 @@ agy-advisor brings an [oh-my-pi](https://github.com/can1357/oh-my-pi) (omp) styl
 | Trajectory deltas at each loop boundary | Incremental reads of `transcript.jsonl` (full edit args taken from `transcript_full.jsonl` by line) | The format is undocumented, so it is isolated in one adapter with lag and corruption fallbacks ([host-integration.md](./host-integration.md)). |
 | Reviewer with persistent, append-only context | Backend `SessionHandle` (Codex: `exec -p agy-advisor resume <thread>`) | Receipts, reconcile notes and rotation keep its memory consistent. |
 | Read-only evidence gathering | Backend-native read-only mode (Codex read-only sandbox) | `doctor` proves writes are refused and tools actually run. |
-| Blocker interjection + visible card | `PreInvocation` `injectSteps` (`systemMessage` + `user_markdown`) | A running tool cannot be aborted; steps are seconds apart. |
-| Resume on final notes | `Stop` returns `{"decision":"continue"}` | `Stop` has no card channel, so the card is shown by the next `PreInvocation`. |
+| Blocker interjection + visible notice | `PreInvocation` `injectSteps` (`systemMessage` collapsible row, or `ephemeralMessage` when `show_ui = false`) | A running tool cannot be aborted; steps are seconds apart ([ADR 0007](./adr/0007-avoid-host-system-message-metadata-panic.md)). |
+| Resume on final notes | `Stop` returns `{"decision":"continue","reason":…}` | `Stop` injects `reason` directly as a system message. |
 | Wake an idle loop | No public API | `Stop` waits for a bounded time; late notes become cards for the next human turn. |
 | `/advisor` command | Skill + `agy-advisor ctl` | `/advisor` turns are skipped by hooks and by the reviewer. |
 
@@ -99,7 +99,7 @@ These are enforced in code and must not be broken. [AGENTS.md](../AGENTS.md) lis
 
 ## Key product decisions
 
-- **Stop wait** ([ADR 0003](./adr/0003-bounded-stop-wait.md)): turns with no substantive tool calls get zero wait. Other turns wait up to `stop_wait` (20 s by default) for the final review. Waiting is decoupled from the backend timeout: a late review still lands as a card.
+- **Stop wait** ([ADR 0003](./adr/0003-bounded-stop-wait.md)): turns with no substantive tool calls get zero wait. Other turns wait up to `stop_wait` (60 s by default) for the final review. Waiting is decoupled from the backend timeout: a late review still lands as a card.
 - **Subagents** are skipped by default (`subagents = false`). They are detected from their first transcript row.
 - **Per-conversation isolation**: all state is keyed by conversation id. Edit excerpts come from the conversation's own transcript, not the shared working tree, so several conversations can work in one workspace.
 - **Model inherit**: by default the reviewer follows the backend's current model and effort, so switching providers needs no advisor changes. Overrides exist per conversation, workspace and globally ([backends.md](./backends.md#model-and-effort-selection)).

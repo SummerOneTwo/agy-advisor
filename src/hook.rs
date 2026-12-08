@@ -470,6 +470,34 @@ fn load_or_init_state(
     Ok(st)
 }
 
+/// Render the `PreInvocation` `injectSteps` payload without populating `systemMessage.metadata`
+/// (see docs/adr/0007-avoid-host-system-message-metadata-panic.md).
+fn render_pre_invocation_inject(model_msg: &str, show_ui: bool) -> (String, &'static str) {
+    if show_ui {
+        (
+            json!({
+                "injectSteps": [{
+                    "systemMessage": {
+                        "systemMessage": model_msg
+                    }
+                }]
+            })
+            .to_string(),
+            "system_message",
+        )
+    } else {
+        (
+            json!({
+                "injectSteps": [{
+                    "ephemeralMessage": model_msg
+                }]
+            })
+            .to_string(),
+            "ephemeral_message",
+        )
+    }
+}
+
 fn handle_pre_invocation(
     input: &HookInput,
     conv_dir: &Path,
@@ -530,10 +558,15 @@ fn handle_pre_invocation(
             let flush_cards_now =
                 is_fresh_exec_loop && std::mem::replace(&mut state.pending_card_flush, false);
             let enabled = state.effective_enabled(cfg);
+            let show_ui = state.effective_show_ui(cfg);
 
             if !enabled {
                 if flush_cards_now {
-                    let cards = outbox.list_cards();
+                    let cards: Vec<_> = outbox
+                        .list_cards()
+                        .into_iter()
+                        .filter(|s| !invalidated_ids.contains(&s.note.id))
+                        .collect();
                     if !cards.is_empty() {
                         let (selected, _overflow) =
                             split_by_budget(cards, cfg.max_notes_per_update);
@@ -551,23 +584,20 @@ fn handle_pre_invocation(
                         outbox.commit_delivered(&selected);
                         let model_msg =
                             delivery::render_for_model(&selected, true, state.branch_max_step);
-                        let user_md = delivery::render_for_user(&selected, state.branch_max_step);
+                        let (payload, channel) = render_pre_invocation_inject(&model_msg, show_ui);
                         push_log(
                             &mut logs,
                             &state,
                             "deliver",
                             "delivered",
-                            json!({ "ids": ids, "channel": "dual", "disabled_flush": true }),
+                            json!({
+                                "ids": ids,
+                                "channel": channel,
+                                "show_ui": show_ui,
+                                "disabled_flush": true
+                            }),
                         );
-                        json!({
-                            "injectSteps": [{
-                                "systemMessage": {
-                                    "systemMessage": model_msg,
-                                    "metadata": { "user_markdown": user_md }
-                                }
-                            }]
-                        })
-                        .to_string()
+                        payload
                     } else {
                         persist_state(conv_dir, &mut state)?;
                         outbox.drop_files(&report.invalidated_pending);
@@ -582,7 +612,6 @@ fn handle_pre_invocation(
                 }
             } else {
                 state.invocation_count = state.invocation_count.saturating_add(1);
-                let ui_only = state.pending_continue_user_card.take();
 
                 let live_pending: Vec<_> = outbox
                     .list_pending(state.generation)
@@ -591,7 +620,11 @@ fn handle_pre_invocation(
                     .collect();
 
                 let (selected, no_delivery_reason) = if flush_cards_now {
-                    let mut combined = outbox.list_cards();
+                    let mut combined: Vec<_> = outbox
+                        .list_cards()
+                        .into_iter()
+                        .filter(|s| !invalidated_ids.contains(&s.note.id))
+                        .collect();
                     for p in live_pending {
                         if p.note.severity == Severity::Blocker {
                             combined.push(p);
@@ -667,14 +700,10 @@ fn handle_pre_invocation(
                 outbox.drop_files(&report.invalidated_pending);
                 outbox.commit_delivered(&selected);
 
-                let merged_user_md = delivery::join_non_empty_markdown(
-                    ui_only,
-                    delivery::render_for_user(&selected, state.branch_max_step),
-                );
-
                 if !selected.is_empty() {
                     let model_msg =
                         delivery::render_for_model(&selected, long_guidance, state.branch_max_step);
+                    let (payload, channel) = render_pre_invocation_inject(&model_msg, show_ui);
                     push_log(
                         &mut logs,
                         &state,
@@ -682,41 +711,13 @@ fn handle_pre_invocation(
                         "delivered",
                         json!({
                             "ids": selected_ids,
-                            "channel": "dual",
+                            "channel": channel,
+                            "show_ui": show_ui,
                             "flush_cards_now": flush_cards_now,
                             "immune_started": immune_started
                         }),
                     );
-                    json!({
-                        "injectSteps": [{
-                            "systemMessage": {
-                                "systemMessage": model_msg,
-                                "metadata": { "user_markdown": merged_user_md }
-                            }
-                        }]
-                    })
-                    .to_string()
-                } else if !merged_user_md.is_empty() {
-                    push_log(
-                        &mut logs,
-                        &state,
-                        "deliver",
-                        "delivered",
-                        json!({
-                            "ids": [],
-                            "channel": "ui_only",
-                            "flush_cards_now": flush_cards_now
-                        }),
-                    );
-                    json!({
-                        "injectSteps": [{
-                            "systemMessage": {
-                                "systemMessage": "",
-                                "metadata": { "user_markdown": merged_user_md }
-                            }
-                        }]
-                    })
-                    .to_string()
+                    payload
                 } else {
                     push_log(
                         &mut logs,
@@ -1143,8 +1144,6 @@ fn handle_stop(
                 if sel.iter().any(|n| n.note.severity >= Severity::Concern) {
                     state.immune_start_inv = Some(state.invocation_count);
                 }
-                state.pending_continue_user_card =
-                    Some(delivery::render_for_user(&sel, state.branch_max_step));
 
                 let sent_ids: Vec<String> = sel.iter().map(|s| s.note.id.clone()).collect();
                 let carded_count = hold_for_cards.len() + overflow.len();

@@ -9,7 +9,7 @@ From lowest to highest precedence:
 1. Built-in defaults.
 2. Global config: `<data_dir>/advisor.toml`.
 3. Workspace config: `<workspace>/.agents/advisor.toml` (untrusted; sanitized, see below).
-4. Per-conversation overrides set with `ctl on|off`, `ctl backend`, `ctl model`, `ctl effort` (stored in `state.json`). `ctl model|effort|backend --workspace|--global` writes to layer 3 or 2 instead.
+4. Per-conversation overrides set with `ctl on|off`, `ctl ui`, `ctl backend`, `ctl model`, `ctl effort` (stored in `state.json`). `ctl ui|model|effort|backend --workspace|--global` writes to layer 3 or 2 instead.
 
 A global file that fails to parse or validate is ignored as a whole and defaults are used. A broken workspace file never discards a valid global config.
 
@@ -42,11 +42,12 @@ The directory layout is described in [operations.md](./operations.md#storage-lay
 | `continue_severity` | `"concern"` | Lowest severity that may resume the agent at `Stop` (`nit` / `concern` / `blocker`). |
 | `immune_turns` | `3` | Invocations after a delivered concern/blocker during which further concerns do not interrupt. |
 | `max_continuations` | `2` | `Stop → continue` resumes per human turn. |
-| `stop_wait` | `"20s"` | How long `Stop` waits for the final review: `"off"`, `"<n>s"`, or `"strict"` (up to 295 s). Re-run `install` after changing it, because it sets the `Stop` hook timeout. |
+| `stop_wait` | `"60s"` | How long `Stop` waits for the final review: `"off"`, `"<n>s"`, or `"strict"` (up to 295 s). Re-run `install` after changing it, because it sets the `Stop` hook timeout. |
 | `stop_wait_on` | `"tools"` | Which turns wait: `"tools"` (any substantive tool), `"mutations"` (writes/commands), `"all"`. |
 | `review_pure_chat` | `false` | Run a background review for turns with no substantive tool calls. |
 | `include_reasoning` | `true` | Send the primary agent's thinking to the reviewer backend. |
 | `wip_concern` | `"defer"` | Mid-turn concerns: `"defer"` to the final boundary, or `"steer"` (inject immediately when not immune). |
+| `show_ui` | `true` | Show a collapsible System Message row in the chat UI when `PreInvocation` injects advice (`false` injects silently via `ephemeralMessage`, [ADR 0007](./adr/0007-avoid-host-system-message-metadata-panic.md)). |
 | `notify_desktop` | `false` | Reserved; not implemented yet (the key is accepted and ignored). |
 | `rotate_input_tokens` | `96000` | Rotate the backend session when per-call input exceeds this (or 40% of the model context window). |
 | `rotate_max_reviews` | `30` | Rotate the backend session after this many reviews. |

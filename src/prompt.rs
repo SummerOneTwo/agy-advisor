@@ -323,6 +323,8 @@ mod tests {
         // Contract must stand alone when `--output-schema` is not passed to the backend.
         assert!(!rendered.contains("matching the schema"));
         assert!(rendered.contains(r#""severity":"nit|concern|blocker""#));
+        assert!(rendered.contains("NEVER emit a note announcing or apologizing for a retraction"));
+        assert!(rendered.contains("NEVER emit status-confirmation or non-applicable-rule notes"));
     }
 
     fn sample_batch(text: &str) -> TranscriptBatch {

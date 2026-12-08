@@ -177,7 +177,7 @@ pub fn render_skill_md(abs_bin: &Path) -> Result<String, String> {
     Ok(format!(
         "---\n\
 name: advisor\n\
-description: Control and inspect the background code advisor — on, off, status, logs, list, models, model, effort, backend, dump, diag, ask, reset.\n\
+description: Control and inspect the background code advisor — on, off, ui, status, logs, list, models, model, effort, backend, dump, diag, ask, reset.\n\
 ---\n\
 Run {cmd_span} with `run_command` (when called with no args, pass `status`).\n\
 - The CLI reads `ANTIGRAVITY_CONVERSATION_ID` from the environment automatically.\n\

@@ -16,12 +16,13 @@ max_notes_per_update = 4
 continue_severity = "concern"    # "nit" | "concern" | "blocker"
 immune_turns = 3
 max_continuations = 2
-stop_wait = "20s"                # "off" | "<N>s" | "strict"
+stop_wait = "60s"                # "off" | "<N>s" | "strict"
 stop_wait_on = "tools"           # "tools" | "mutations" | "all"
 review_pure_chat = false
 
 include_reasoning = true
 wip_concern = "defer"            # "defer" | "steer"
+show_ui = true                   # show collapsible System Message row in UI (false = hidden)
 notify_desktop = false
 
 rotate_input_tokens = 96000

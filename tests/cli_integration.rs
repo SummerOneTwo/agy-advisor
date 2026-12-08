@@ -72,6 +72,7 @@ fn install_and_uninstall_in_isolated_tempdir_writes_valid_flat_hooks_and_manifes
     let skill = fs::read_to_string(plugin_dir.join("skills/advisor/SKILL.md")).unwrap();
     assert!(skill.contains("ctl <args>"));
     assert!(skill.contains("agy-advisor"));
+    assert!(skill.contains("ui,"));
     assert!(data_dir.join("advisor.toml").is_file());
     assert!(data_dir.join("schema/notes.schema.json").is_file());
 
@@ -146,6 +147,56 @@ fn ctl_lifecycle_logs_dump_raw_and_scrubbed_diag_bundle() {
     let (ok, out, err) = run_cmd(&["ctl", "--data-dir", data_str, "--latest", "status"], &[]);
     assert!(ok, "ctl status failed: {err}");
     assert!(out.contains("backend       : script"));
+    assert!(out.contains("ui            : on [default]"));
+
+    // `ctl --latest ui off / inherit / --global`
+    let (ok, _, err) = run_cmd(
+        &["ctl", "--data-dir", data_str, "--latest", "ui", "off"],
+        &[],
+    );
+    assert!(ok, "ctl ui off failed: {err}");
+    let (ok, out, _) = run_cmd(&["ctl", "--data-dir", data_str, "--latest", "status"], &[]);
+    assert!(ok && out.contains("ui            : off [session]"));
+
+    let (ok, _, err) = run_cmd(
+        &["ctl", "--data-dir", data_str, "--latest", "ui", "inherit"],
+        &[],
+    );
+    assert!(ok, "ctl ui inherit failed: {err}");
+    let (ok, out, _) = run_cmd(&["ctl", "--data-dir", data_str, "--latest", "status"], &[]);
+    assert!(ok && out.contains("ui            : on [default]"));
+
+    let (ok, _, err) = run_cmd(
+        &[
+            "ctl",
+            "--data-dir",
+            data_str,
+            "--latest",
+            "ui",
+            "off",
+            "--global",
+        ],
+        &[],
+    );
+    assert!(ok, "ctl ui off --global failed: {err}");
+    let (ok, out, _) = run_cmd(&["ctl", "--data-dir", data_str, "--latest", "status"], &[]);
+    assert!(ok && out.contains("ui            : off [global]"));
+
+    let (ok, _, err) = run_cmd(
+        &[
+            "ctl",
+            "--data-dir",
+            data_str,
+            "--latest",
+            "ui",
+            "inherit",
+            "--global",
+        ],
+        &[],
+    );
+    assert!(ok, "ctl ui inherit --global failed: {err}");
+    let (ok, out, _) = run_cmd(&["ctl", "--data-dir", data_str, "--latest", "status"], &[]);
+    assert!(ok && out.contains("ui            : on [default]"));
 
     // `ctl --latest logs` and `--run last-err`
     let (ok, out, err) = run_cmd(&["ctl", "--data-dir", data_str, "--latest", "logs"], &[]);

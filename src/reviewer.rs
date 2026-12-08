@@ -547,7 +547,7 @@ fn execute_single_review_returning_audit(
         st.run_seq = st.run_seq.saturating_add(1);
         let run_seq = st.run_seq;
 
-        let pending_notes = outbox.list_pending(expected_gen);
+        let pending_notes = outbox.list_undelivered(expected_gen);
         let receipts = std::mem::take(&mut st.receipts);
         let reconcile = st.reconcile_note.take();
         let rewind = st.rewind.take();
@@ -1058,7 +1058,7 @@ fn apply_outcome(
             );
             plan.audit.outcome = "succeeded".into();
 
-            let pending_now = outbox.list_pending(prep.expected_gen);
+            let pending_now = outbox.list_undelivered(prep.expected_gen);
             for rid in &res.output.retract_ids {
                 if pending_now.iter().any(|p| &p.note.id == rid) {
                     plan.retract_ids_to_unlink.push(rid.clone());

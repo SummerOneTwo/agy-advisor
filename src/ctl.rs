@@ -8,8 +8,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use crate::backend::{HostEnv, create_backend};
 use crate::config::{
-    Config, create_private_file, ensure_private_dir, open_private_rw, resolve_data_dir,
-    upsert_toml_value,
+    Config, create_private_file, ensure_private_dir, open_private_rw, remove_toml_key,
+    resolve_data_dir, upsert_toml_value,
 };
 use crate::doctor::{collect_doctor_report, format_doctor_report};
 use crate::guard::AdvisorEmissionGuard;
@@ -165,6 +165,11 @@ pub fn run_ctl(target: ConvTarget, action: Option<CtlCommand>) -> Result<(), Str
         CtlCommand::Gc { days } => cmd_gc(&data_dir, days),
         CtlCommand::On => cmd_toggle(&data_dir, &target, true),
         CtlCommand::Off => cmd_toggle(&data_dir, &target, false),
+        CtlCommand::Ui {
+            mode,
+            workspace,
+            global,
+        } => cmd_set_ui(&data_dir, &target, &mode, workspace, global),
         CtlCommand::Status => cmd_status(&data_dir, &target),
         CtlCommand::Logs { limit, run, follow } => cmd_logs(&data_dir, &target, limit, run, follow),
         CtlCommand::Models => cmd_models(&data_dir, &target),
@@ -286,6 +291,90 @@ fn cmd_toggle(data_dir: &Path, target: &ConvTarget, enable: bool) -> Result<(), 
     Ok(())
 }
 
+fn cmd_set_ui(
+    data_dir: &Path,
+    target: &ConvTarget,
+    mode: &str,
+    workspace: bool,
+    global: bool,
+) -> Result<(), String> {
+    if workspace && global {
+        return Err("cannot specify both --workspace and --global".to_string());
+    }
+    let parsed = match mode.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" => Some(true),
+        "off" | "false" => Some(false),
+        "inherit" => None,
+        _ => {
+            return Err(format!(
+                "invalid ui mode '{mode}' (expected 'on', 'off', or 'inherit')"
+            ));
+        }
+    };
+
+    if global {
+        let path = data_dir.join("advisor.toml");
+        match parsed {
+            Some(v) => {
+                upsert_toml_value(&path, &["show_ui"], toml::Value::Boolean(v), true)?;
+                println!(
+                    "Set global show_ui = {} ({})",
+                    if v { "on" } else { "off" },
+                    path.display()
+                );
+            }
+            None => {
+                remove_toml_key(&path, &["show_ui"], true)?;
+                println!("Cleared global show_ui override ({})", path.display());
+            }
+        }
+        return Ok(());
+    }
+
+    if workspace {
+        let st_opt = resolve_conversation(data_dir, target)
+            .ok()
+            .and_then(|(_, d)| load_state(&d).ok().flatten());
+        let ws = current_workspace_for_state(st_opt.as_ref());
+        let path = ws.join(".agents/advisor.toml");
+        match parsed {
+            Some(v) => {
+                upsert_toml_value(&path, &["show_ui"], toml::Value::Boolean(v), false)?;
+                println!(
+                    "Set workspace show_ui = {} ({})",
+                    if v { "on" } else { "off" },
+                    path.display()
+                );
+            }
+            None => {
+                remove_toml_key(&path, &["show_ui"], false)?;
+                println!("Cleared workspace show_ui override ({})", path.display());
+            }
+        }
+        return Ok(());
+    }
+
+    let (conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
+    let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
+    let mut st = load_state(&conv_dir)?.unwrap_or_else(|| State {
+        conv_id: conv_id.clone(),
+        workspace_root: env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .to_string_lossy()
+            .to_string(),
+        ..State::default()
+    });
+    st.show_ui_override = parsed;
+    persist_state(&conv_dir, &mut st)?;
+    let label = match parsed {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "inherit",
+    };
+    println!("Set session ui = {label} for {conv_id}.");
+    Ok(())
+}
+
 fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
     let (conv_id, conv_dir) = match resolve_conversation(data_dir, target) {
         Ok(v) => v,
@@ -307,6 +396,7 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
                 "agy-advisor (no active conversation matched; showing global/workspace defaults)"
             );
             println!("  enabled : {}", cfg.enabled);
+            println!("  ui      : {}", if cfg.show_ui { "on" } else { "off" });
             println!("  backend : {}", cfg.backend);
             println!(
                 "  model   : {} [{}]",
@@ -360,6 +450,26 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
         (None, _) => format!("(default) [{}]", resolved.effort_source),
     };
 
+    let (ui_on, ui_source) = if let Some(ov) = st.show_ui_override {
+        (ov, "session")
+    } else if let Some(ws_val) = loaded
+        .workspace_raw
+        .as_ref()
+        .and_then(|t| t.get("show_ui"))
+        .and_then(|v| v.as_bool())
+    {
+        (ws_val, "workspace")
+    } else if let Some(gl_val) = loaded
+        .global_raw
+        .as_ref()
+        .and_then(|t| t.get("show_ui"))
+        .and_then(|v| v.as_bool())
+    {
+        (gl_val, "global")
+    } else {
+        (cfg.show_ui, "default")
+    };
+
     println!("agy-advisor status ({conv_id})");
     println!(
         "  enabled       : {} (reviewer running: {})",
@@ -369,6 +479,10 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
             "off"
         },
         is_reviewer_running(&conv_dir)
+    );
+    println!(
+        "  ui            : {} [{ui_source}]",
+        if ui_on { "on" } else { "off" }
     );
     println!("  health        : {health_str}");
     if let Some(ref err) = st.health.last_error {

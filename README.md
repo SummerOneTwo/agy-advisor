@@ -44,7 +44,7 @@ That is why we built **`agy-advisor`** — an independent second pair of eyes ru
 - **Independent, Read-Only Trajectory Auditing**: Spawns a detached background reviewer (`review`) per conversation that reads incremental raw transcripts (user intent, internal thinking, tool calls, tool outputs, and inline edits) and independently fact-checks claims with read-only tools. It never edits workspace files, strips external MCP/hooks/plugins (`--strict-config`), and enforces `AGY_ADVISOR_CHILD=1` recursion protection.
 - **Mid-Turn Steering & Premature-Exit Gating**:
   - **During work (`PreInvocation` / `PostInvocation`)**: delivers genuine `blocker`s immediately via an atomic two-phase outbox (`pending` -> `inflight` -> `done`), while deferring `concern`/`nit` items (`wip_concern = "defer"`) so in-progress work is never derailed.
-  - **Before sign-off (`Stop`)**: zero wait (`< 5 ms`) on pure chat turns; waits briefly (`stop_wait = "20s"` by default) on tool/mutation turns and blocks premature exits (`continue`) when unverified claims, failed checks, or regressions remain.
+  - **Before sign-off (`Stop`)**: zero wait (`< 5 ms`) on pure chat turns; waits briefly (`stop_wait = "60s"` by default) on tool/mutation turns and blocks premature exits (`continue`) when unverified claims, failed checks, or regressions remain.
 - **Default-Silent & Anti-Noise**: Strictly restrained prompting, `AdvisorEmissionGuard` (NFKC normalization, deduplication, non-blocker budgets), `immune_turns` cooldown, and `max_continuations` caps keep the advisor quiet unless there is a concrete technical issue.
 - **Custom Guardrails (`WATCHDOG.md`)**: Drop global or repo-level `WATCHDOG.md` rules (e.g., never weaken assertions, never merge with pending CI, always run full verification) that the advisor actively enforces.
 - **Multi-Backend & Inherit-First Models**: Supports `codex`, `omp`, `pi`, and deterministic `script` backends. Defaults to `inherit` so model and reasoning effort automatically follow your backend's live settings, with global, workspace, and session overrides.
@@ -124,6 +124,7 @@ Inside Antigravity, use the installed `/advisor` skill, or invoke `agy-advisor c
 | Command | Description |
 | --- | --- |
 | `agy-advisor ctl on` / `off` | Enable or disable advisor for the active conversation |
+| `agy-advisor ctl ui <on\|off\|inherit>` | Show or hide the collapsible System Message row in chat UI (`--workspace`, `--global`, or session-only; model still receives feedback when `off`) |
 | `agy-advisor ctl status` | Show health state, active backend, effective model/effort, token usage, and recent findings |
 | `agy-advisor ctl ask [focus]` | Trigger an immediate synchronous review (optionally scoped to `focus`) |
 | `agy-advisor ctl models` | List available models for the active backend |

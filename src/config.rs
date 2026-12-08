@@ -267,6 +267,7 @@ pub struct Config {
     pub review_pure_chat: bool,
     pub include_reasoning: bool,
     pub wip_concern: WipConcern,
+    pub show_ui: bool,
     pub notify_desktop: bool,
     pub rotate_input_tokens: u64,
     pub rotate_max_reviews: u32,
@@ -292,11 +293,12 @@ impl Default for Config {
             continue_severity: Severity::Concern,
             immune_turns: 3,
             max_continuations: 2,
-            stop_wait: StopWait::Seconds(20),
+            stop_wait: StopWait::Seconds(60),
             stop_wait_on: StopWaitOn::Tools,
             review_pure_chat: false,
             include_reasoning: true,
             wip_concern: WipConcern::Defer,
+            show_ui: true,
             notify_desktop: false,
             rotate_input_tokens: 96_000,
             rotate_max_reviews: 30,
@@ -524,11 +526,12 @@ max_notes_per_update = 4
 continue_severity = "concern"     # "nit" | "concern" | "blocker"
 immune_turns = 3
 max_continuations = 2
-stop_wait = "20s"                 # "off" | "<n>s" | "strict"
+stop_wait = "60s"                 # "off" | "<n>s" | "strict"
 stop_wait_on = "tools"            # "tools" | "mutations" | "all"
 review_pure_chat = false
 include_reasoning = true
 wip_concern = "defer"             # "defer" | "steer"
+show_ui = true                    # show collapsible System Message row in UI (false = hidden)
 notify_desktop = false
 rotate_input_tokens = 96000
 rotate_max_reviews = 30
@@ -820,10 +823,81 @@ pub fn upsert_toml_value(
     Ok(())
 }
 
+/// Remove a single key from a TOML config file (preserving sibling keys).
+/// No-op if the file or key does not exist; returns an error if existing TOML is invalid.
+pub fn remove_toml_key(path: &Path, key_path: &[&str], private_parent: bool) -> Result<(), String> {
+    if key_path.is_empty() || !path.exists() {
+        return Ok(());
+    }
+    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    let mut root = text
+        .parse::<toml::Value>()
+        .map_err(|e| format!("invalid TOML in {}: {e}", path.display()))?;
+    let Some(mut cur) = root.as_table_mut() else {
+        return Err(format!("TOML root in {} is not a table", path.display()));
+    };
+    for &seg in &key_path[..key_path.len().saturating_sub(1)] {
+        let Some(next) = cur.get_mut(seg).and_then(|v| v.as_table_mut()) else {
+            return Ok(());
+        };
+        cur = next;
+    }
+    let Some(&last) = key_path.last() else {
+        return Ok(());
+    };
+    if cur.remove(last).is_none() {
+        return Ok(());
+    }
+
+    let rendered = toml::to_string_pretty(&root).map_err(|e| format!("serialize toml: {e}"))?;
+    let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+    {
+        let mut f = if private_parent {
+            create_private_file(&tmp)
+        } else {
+            File::create(&tmp)
+        }
+        .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        f.write_all(rendered.as_bytes())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn show_ui_defaults_true_and_supports_override_and_removal() {
+        assert!(Config::default().show_ui);
+
+        let tmpl: Config = toml::from_str(Config::default_toml_template()).unwrap();
+        assert!(tmpl.show_ui);
+
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("advisor.toml");
+        fs::write(&cfg_path, "show_ui = false\nreview_interval = 5\n").unwrap();
+        let loaded = Config::load(tmp.path(), None);
+        assert!(!loaded.config.show_ui);
+        assert_eq!(loaded.config.review_interval, 5);
+
+        remove_toml_key(&cfg_path, &["show_ui"], true).unwrap();
+        let reloaded = Config::load(tmp.path(), None);
+        assert!(reloaded.config.show_ui);
+        assert_eq!(reloaded.config.review_interval, 5);
+
+        // Removing a missing key or from a missing file is a safe no-op.
+        remove_toml_key(&cfg_path, &["show_ui"], true).unwrap();
+        remove_toml_key(&tmp.path().join("missing.toml"), &["show_ui"], true).unwrap();
+    }
 
     #[test]
     fn codex_output_schema_defaults_off_and_is_opt_in_via_global_toml() {
@@ -853,10 +927,10 @@ mod tests {
         assert_eq!(StopWait::parse_str("strict").unwrap(), StopWait::Strict);
 
         let cfg = Config::default();
-        assert_eq!(cfg.stop_hook_timeout(), Duration::from_secs(35));
+        assert_eq!(cfg.stop_hook_timeout(), Duration::from_secs(75));
         assert_eq!(
             cfg.effective_stop_wait_budget(),
-            Some(Duration::from_secs(20))
+            Some(Duration::from_secs(60))
         );
 
         let strict_cfg = Config {
