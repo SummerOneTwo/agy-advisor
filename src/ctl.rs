@@ -1,0 +1,929 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, UNIX_EPOCH};
+
+use crate::backend::{HostEnv, create_backend};
+use crate::config::{
+    Config, create_private_file, ensure_private_dir, resolve_data_dir, upsert_toml_value,
+};
+use crate::doctor::{collect_doctor_report, format_doctor_report};
+use crate::guard::AdvisorEmissionGuard;
+use crate::model;
+use crate::obs;
+use crate::outbox::Outbox;
+use crate::reviewer;
+use crate::safety;
+use crate::state::{
+    HealthStatus, ModelPref, State, StateLockGuard, conversation_dir, is_reviewer_running,
+    load_state, now_ms, persist_state, safe_kill_proc_group, sanitize_conv_id,
+    write_generation_file,
+};
+use crate::transcript;
+use crate::{ConvTarget, CtlCommand};
+
+const CTL_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct ConvEntry {
+    conv_id: String,
+    dir: PathBuf,
+    state: State,
+    mtime_ms: u64,
+}
+
+fn list_all_conversations(data_dir: &Path) -> Vec<ConvEntry> {
+    let convs_root = data_dir.join("conversations");
+    let Ok(entries) = fs::read_dir(&convs_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let state_path = dir.join("state.json");
+        let Ok(Some(st)) = load_state(&dir) else {
+            continue;
+        };
+        let mtime_ms = fs::metadata(&state_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(st.updated_at_ms);
+        let conv_id = if !st.conv_id.is_empty() {
+            st.conv_id.clone()
+        } else {
+            dir.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_string()
+        };
+        out.push(ConvEntry {
+            conv_id,
+            dir,
+            state: st,
+            mtime_ms,
+        });
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.mtime_ms));
+    out
+}
+
+/// Resolve target conversation `(raw_conv_id, conv_dir)` from `--conv`, `ANTIGRAVITY_CONVERSATION_ID`,
+/// or `--latest` (DESIGN.md §13).
+fn resolve_conversation(
+    data_dir: &Path,
+    target: &ConvTarget,
+) -> Result<(String, PathBuf), String> {
+    if let Some(ref prefix) = target.conv {
+        let p = prefix.trim();
+        let exact_dir = conversation_dir(data_dir, p);
+        if exact_dir.join("state.json").exists() {
+            return Ok((p.to_string(), exact_dir));
+        }
+        let all = list_all_conversations(data_dir);
+        let matches: Vec<&ConvEntry> = all
+            .iter()
+            .filter(|c| {
+                c.conv_id.starts_with(p)
+                    || c.dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.starts_with(p))
+            })
+            .collect();
+        return match matches.len() {
+            1 => Ok((matches[0].conv_id.clone(), matches[0].dir.clone())),
+            0 => Err(format!(
+                "no conversation matching '{p}' under {}",
+                data_dir.join("conversations").display()
+            )),
+            n => Err(format!(
+                "ambiguous conversation prefix '{p}' matched {n} conversations; specify more characters"
+            )),
+        };
+    }
+
+    if !target.latest
+        && let Ok(env_id) = env::var("ANTIGRAVITY_CONVERSATION_ID")
+        && !env_id.trim().is_empty()
+    {
+        let cid = env_id.trim().to_string();
+        let dir = conversation_dir(data_dir, &cid);
+        return Ok((cid, dir));
+    }
+
+    if target.latest {
+        let all = list_all_conversations(data_dir);
+        if let Some(first) = all.into_iter().next() {
+            return Ok((first.conv_id, first.dir));
+        }
+        return Err(format!(
+            "no conversations found under {}",
+            data_dir.join("conversations").display()
+        ));
+    }
+
+    Err(
+        "no conversation target specified: set ANTIGRAVITY_CONVERSATION_ID, pass --conv <id>, or pass --latest"
+            .to_string(),
+    )
+}
+
+fn current_workspace_for_state(st: Option<&State>) -> PathBuf {
+    st.filter(|s| !s.workspace_root.is_empty())
+        .map(|s| PathBuf::from(&s.workspace_root))
+        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+pub fn run_ctl(target: ConvTarget, action: Option<CtlCommand>) -> Result<(), String> {
+    let data_dir = resolve_data_dir(target.data_dir.as_deref());
+    let cmd = action.unwrap_or(CtlCommand::Status);
+
+    match cmd {
+        CtlCommand::List { limit } => cmd_list(&data_dir, limit),
+        CtlCommand::Gc { days } => cmd_gc(&data_dir, days),
+        CtlCommand::On => cmd_toggle(&data_dir, &target, true),
+        CtlCommand::Off => cmd_toggle(&data_dir, &target, false),
+        CtlCommand::Status => cmd_status(&data_dir, &target),
+        CtlCommand::Logs { limit, run, follow } => cmd_logs(&data_dir, &target, limit, run, follow),
+        CtlCommand::Models => cmd_models(&data_dir, &target),
+        CtlCommand::Model {
+            slug,
+            allow_unlisted,
+            workspace,
+            global,
+        } => cmd_set_model(&data_dir, &target, &slug, allow_unlisted, workspace, global),
+        CtlCommand::Effort {
+            level,
+            workspace,
+            global,
+        } => cmd_set_effort(&data_dir, &target, &level, workspace, global),
+        CtlCommand::Backend {
+            id,
+            workspace,
+            global,
+        } => cmd_set_backend(&data_dir, &target, &id, workspace, global),
+        CtlCommand::Dump { mode, raw, limit } => {
+            let show_raw = match mode.as_deref() {
+                None => raw,
+                Some("raw") => true,
+                Some(other) => {
+                    return Err(format!(
+                        "unknown dump mode '{other}' (expected 'raw' or omit)"
+                    ));
+                }
+            };
+            cmd_dump(&data_dir, &target, show_raw, limit)
+        }
+        CtlCommand::Diag { out } => cmd_diag(&data_dir, &target, out),
+        CtlCommand::Ask { focus } => cmd_ask(&data_dir, &target, focus),
+        CtlCommand::Reset => cmd_reset(&data_dir, &target),
+    }
+}
+
+fn cmd_list(data_dir: &Path, limit: usize) -> Result<(), String> {
+    let all = list_all_conversations(data_dir);
+    if all.is_empty() {
+        println!("No advisor conversations recorded under {}.", data_dir.display());
+        return Ok(());
+    }
+    let loaded_global = Config::load(data_dir, None);
+    println!(
+        "{:<38} {:<8} {:<10} {:<7} {:<24}",
+        "CONVERSATION", "ENABLED", "HEALTH", "REVIEWS", "WORKSPACE"
+    );
+    for entry in all.into_iter().take(limit) {
+        let en = if entry.state.effective_enabled(&loaded_global.config) {
+            "on"
+        } else {
+            "off"
+        };
+        let health = match &entry.state.health.status {
+            HealthStatus::Healthy => "healthy",
+            HealthStatus::Paused { .. } => "paused",
+            HealthStatus::Halted { .. } => "halted",
+        };
+        let ws_short = safety::truncate_utf8(&entry.state.workspace_root, 48);
+        println!(
+            "{:<38} {:<8} {:<10} {:<7} {}",
+            safety::truncate_utf8(&entry.conv_id, 38),
+            en,
+            health,
+            entry.state.usage.total_reviews,
+            ws_short
+        );
+    }
+    Ok(())
+}
+
+fn cmd_toggle(data_dir: &Path, target: &ConvTarget, enable: bool) -> Result<(), String> {
+    let (conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
+    let proc_to_kill = {
+        let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
+        let mut st = load_state(&conv_dir)?.unwrap_or_else(|| State {
+            conv_id: conv_id.clone(),
+            workspace_root: env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .to_string_lossy()
+                .to_string(),
+            ..State::default()
+        });
+        st.enabled_override = Some(enable);
+        let mut kill_proc = None;
+        if enable {
+            if !st.transcript_path.is_empty() {
+                let tr = PathBuf::from(&st.transcript_path);
+                let _ = transcript::seed_state_from_tail(&mut st, &tr);
+            }
+            st.needs_context_digest = true;
+        } else {
+            st.generation = st.generation.saturating_add(1);
+            let new_gen = st.generation;
+            let _ = write_generation_file(&conv_dir, new_gen);
+            kill_proc = st.backend_proc.take();
+        }
+        persist_state(&conv_dir, &mut st)?;
+        kill_proc
+    };
+
+    if let Some(p) = proc_to_kill {
+        let _ = safe_kill_proc_group(p);
+    }
+
+    println!(
+        "Advisor turned {} for conversation {}.",
+        if enable { "ON" } else { "OFF" },
+        conv_id
+    );
+    Ok(())
+}
+
+fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
+    let (conv_id, conv_dir) = match resolve_conversation(data_dir, target) {
+        Ok(v) => v,
+        Err(_) => {
+            // Fall back to global status when called outside any active session
+            let ws = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let loaded = Config::load(data_dir, Some(&ws));
+            let cfg = &loaded.config;
+            let backend = create_backend(&cfg.backend)?;
+            let env_ctx = HostEnv {
+                data_dir: data_dir.to_path_buf(),
+                workspace_root: ws,
+                cfg: cfg.clone(),
+            };
+            let resolved = model::resolve_for_backend(backend.as_ref(), &env_ctx, &loaded, &State::default());
+            println!("agy-advisor (no active conversation matched; showing global/workspace defaults)");
+            println!("  enabled : {}", cfg.enabled);
+            println!("  backend : {}", cfg.backend);
+            println!(
+                "  model   : {} [{}]",
+                resolved.model.as_deref().unwrap_or("(default)"),
+                resolved.model_source
+            );
+            println!(
+                "  effort  : {} [{}]",
+                resolved.effort.as_deref().unwrap_or("(default)"),
+                resolved.effort_source
+            );
+            println!("  tip     : run `agy-advisor ctl list` or pass `--latest`");
+            return Ok(());
+        }
+    };
+
+    let st = load_state(&conv_dir)?.unwrap_or_else(|| State {
+        conv_id: conv_id.clone(),
+        ..State::default()
+    });
+    let ws = current_workspace_for_state(Some(&st));
+    let loaded = Config::load(data_dir, Some(&ws));
+    let cfg = &loaded.config;
+    let active_bid = st.active_backend_id(cfg);
+    let backend = create_backend(active_bid)?;
+    let env_ctx = HostEnv {
+        data_dir: data_dir.to_path_buf(),
+        workspace_root: ws,
+        cfg: cfg.clone(),
+    };
+    let resolved = model::resolve_for_backend(backend.as_ref(), &env_ctx, &loaded, &st);
+    let ob = Outbox::new(&conv_dir);
+    let pending_cnt = ob.list_pending(st.generation).len();
+    let cards = ob.list_cards();
+    let delivered = ob.list_delivered();
+
+    let health_str = match &st.health.status {
+        HealthStatus::Healthy => "healthy".to_string(),
+        HealthStatus::Paused { until_ms, reason } => {
+            let rem_s = until_ms.saturating_sub(now_ms()) / 1000;
+            format!("paused ({rem_s}s left): {reason}")
+        }
+        HealthStatus::Halted { reason } => format!("halted: {reason}"),
+    };
+
+    let effort_str = match (&resolved.effort, &resolved.effort_clamped_from) {
+        (Some(eff), Some(from)) => format!("{eff} (clamped from {from}) [{}]", resolved.effort_source),
+        (Some(eff), None) => format!("{eff} [{}]", resolved.effort_source),
+        (None, _) => format!("(default) [{}]", resolved.effort_source),
+    };
+
+    println!("agy-advisor status ({conv_id})");
+    println!(
+        "  enabled       : {} (reviewer running: {})",
+        if st.effective_enabled(cfg) { "on" } else { "off" },
+        is_reviewer_running(&conv_dir)
+    );
+    println!("  health        : {health_str}");
+    if let Some(ref err) = st.health.last_error {
+        println!("  last_error    : {}", safety::truncate_utf8(err, 160));
+    }
+    println!("  backend       : {active_bid}");
+    println!(
+        "  model         : {} [{}]",
+        resolved.model.as_deref().unwrap_or("(default)"),
+        resolved.model_source
+    );
+    if let Some(ref fb_note) = resolved.model_fallback_note {
+        println!("  model_notice  : {fb_note}");
+    }
+    println!("  effort        : {effort_str}");
+    println!(
+        "  reviews       : {} total (turn #{}, cont {}/{}, gen {})",
+        st.usage.total_reviews,
+        st.human_turn_seq,
+        st.continuations_this_turn,
+        cfg.max_continuations,
+        st.generation
+    );
+    println!(
+        "  tokens        : {} in ({} cached) / {} out",
+        st.usage.input_tokens, st.usage.cached_tokens, st.usage.output_tokens
+    );
+    println!(
+        "  outbox        : {} pending, {} cards queued, {} delivered",
+        pending_cnt,
+        cards.len(),
+        delivered.len()
+    );
+
+    let mut recent: Vec<_> = cards.into_iter().chain(delivered).collect();
+    recent.sort_by_key(|a| std::cmp::Reverse(a.note.created_at_ms));
+    if !recent.is_empty() {
+        println!("  recent_notes  :");
+        for item in recent.into_iter().take(3) {
+            println!(
+                "    - [{}] (step {}) {}",
+                item.note.severity.as_str(),
+                item.note.source_step,
+                safety::truncate_utf8(&item.note.note, 140)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_logs(
+    data_dir: &Path,
+    target: &ConvTarget,
+    limit: usize,
+    run_selector: Option<String>,
+    follow: bool,
+) -> Result<(), String> {
+    let (_conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
+    if let Some(sel) = run_selector {
+        let detail = obs::render_run_detail(&conv_dir, &sel)?;
+        println!("{detail}");
+        return Ok(());
+    }
+
+    let global_err = data_dir.join("global-error.jsonl");
+    let mut last_rendered = obs::render_timeline(&conv_dir, &global_err, limit);
+    println!("{last_rendered}");
+
+    if follow {
+        loop {
+            thread::sleep(Duration::from_millis(500));
+            let cur = obs::render_timeline(&conv_dir, &global_err, limit);
+            if cur != last_rendered {
+                // Print newly appended lines
+                let old_lines: Vec<&str> = last_rendered.lines().collect();
+                let new_lines: Vec<&str> = cur.lines().collect();
+                let common = old_lines
+                    .iter()
+                    .zip(new_lines.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                for line in &new_lines[common..] {
+                    println!("{line}");
+                }
+                last_rendered = cur;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_models(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
+    let st_opt = resolve_conversation(data_dir, target)
+        .ok()
+        .and_then(|(_, d)| load_state(&d).ok().flatten());
+    let ws = current_workspace_for_state(st_opt.as_ref());
+    let loaded = Config::load(data_dir, Some(&ws));
+    let cfg = &loaded.config;
+    let st = st_opt.unwrap_or_default();
+    let bid = st.active_backend_id(cfg);
+    let backend = create_backend(bid)?;
+    let env_ctx = HostEnv {
+        data_dir: data_dir.to_path_buf(),
+        workspace_root: ws,
+        cfg: cfg.clone(),
+    };
+    let resolved = model::resolve_for_backend(backend.as_ref(), &env_ctx, &loaded, &st);
+    let models = backend.list_models(&env_ctx)?;
+
+    println!("Available models for backend '{bid}':");
+    for m in models {
+        let active = resolved.model.as_deref() == Some(m.slug.as_str());
+        let marker = if active { "*" } else { " " };
+        let efforts = if m.efforts.is_empty() {
+            "-".to_string()
+        } else {
+            m.efforts.join(", ")
+        };
+        println!(" {marker} {:<32} efforts=[{efforts}]", m.slug);
+    }
+    println!(
+        "\nActive: model={} [{}], effort={} [{}]",
+        resolved.model.as_deref().unwrap_or("(default)"),
+        resolved.model_source,
+        resolved.effort.as_deref().unwrap_or("(default)"),
+        resolved.effort_source
+    );
+    Ok(())
+}
+
+fn cmd_set_model(
+    data_dir: &Path,
+    target: &ConvTarget,
+    slug: &str,
+    allow_unlisted: bool,
+    workspace: bool,
+    global: bool,
+) -> Result<(), String> {
+    let st_opt = resolve_conversation(data_dir, target)
+        .ok()
+        .and_then(|(_, d)| load_state(&d).ok().flatten());
+    let ws = current_workspace_for_state(st_opt.as_ref());
+    let loaded = Config::load(data_dir, Some(&ws));
+    let cfg = &loaded.config;
+    let bid = st_opt
+        .as_ref()
+        .map(|s| s.active_backend_id(cfg))
+        .unwrap_or(cfg.backend.as_str())
+        .to_string();
+
+    if !slug.eq_ignore_ascii_case("inherit") && !allow_unlisted {
+        let backend = create_backend(&bid)?;
+        let env_ctx = HostEnv {
+            data_dir: data_dir.to_path_buf(),
+            workspace_root: ws.clone(),
+            cfg: cfg.clone(),
+        };
+        if let Ok(catalog) = backend.list_models(&env_ctx)
+            && !catalog.is_empty()
+            && !catalog.iter().any(|m| m.slug == slug)
+        {
+            return Err(format!(
+                "model '{slug}' is not in '{bid}' catalog (run `/advisor models` to list, or pass --allow-unlisted)"
+            ));
+        }
+    }
+
+    if global {
+        let path = data_dir.join("advisor.toml");
+        upsert_toml_value(
+            &path,
+            &["backends", &bid, "model"],
+            toml::Value::String(slug.to_string()),
+            true,
+        )?;
+        if allow_unlisted {
+            upsert_toml_value(
+                &path,
+                &["backends", &bid, "allow_unlisted_model"],
+                toml::Value::Boolean(true),
+                true,
+            )?;
+        }
+        println!("Set global [{bid}] model = {slug} ({})", path.display());
+        return Ok(());
+    }
+
+    if workspace {
+        let path = ws.join(".agents/advisor.toml");
+        upsert_toml_value(
+            &path,
+            &["backends", &bid, "model"],
+            toml::Value::String(slug.to_string()),
+            false,
+        )?;
+        if allow_unlisted {
+            upsert_toml_value(
+                &path,
+                &["backends", &bid, "allow_unlisted_model"],
+                toml::Value::Boolean(true),
+                false,
+            )?;
+        }
+        println!("Set workspace [{bid}] model = {slug} ({})", path.display());
+        return Ok(());
+    }
+
+    let (conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
+    let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
+    let mut st = load_state(&conv_dir)?.unwrap_or_else(|| State {
+        conv_id: conv_id.clone(),
+        workspace_root: ws.to_string_lossy().to_string(),
+        ..State::default()
+    });
+    let entry = st
+        .model_overrides
+        .entry(bid.clone())
+        .or_insert_with(ModelPref::default);
+    entry.model = Some(slug.to_string());
+    entry.allow_unlisted = allow_unlisted;
+    persist_state(&conv_dir, &mut st)?;
+    println!("Set session [{bid}] model = {slug} for {conv_id}.");
+    Ok(())
+}
+
+fn cmd_set_effort(
+    data_dir: &Path,
+    target: &ConvTarget,
+    level: &str,
+    workspace: bool,
+    global: bool,
+) -> Result<(), String> {
+    let st_opt = resolve_conversation(data_dir, target)
+        .ok()
+        .and_then(|(_, d)| load_state(&d).ok().flatten());
+    let ws = current_workspace_for_state(st_opt.as_ref());
+    let loaded = Config::load(data_dir, Some(&ws));
+    let cfg = &loaded.config;
+    let bid = st_opt
+        .as_ref()
+        .map(|s| s.active_backend_id(cfg))
+        .unwrap_or(cfg.backend.as_str())
+        .to_string();
+
+    if global {
+        let path = data_dir.join("advisor.toml");
+        upsert_toml_value(
+            &path,
+            &["backends", &bid, "effort"],
+            toml::Value::String(level.to_string()),
+            true,
+        )?;
+        println!("Set global [{bid}] effort = {level} ({})", path.display());
+        return Ok(());
+    }
+
+    if workspace {
+        let path = ws.join(".agents/advisor.toml");
+        upsert_toml_value(
+            &path,
+            &["backends", &bid, "effort"],
+            toml::Value::String(level.to_string()),
+            false,
+        )?;
+        println!("Set workspace [{bid}] effort = {level} ({})", path.display());
+        return Ok(());
+    }
+
+    let (conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
+    let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
+    let mut st = load_state(&conv_dir)?.unwrap_or_else(|| State {
+        conv_id: conv_id.clone(),
+        workspace_root: ws.to_string_lossy().to_string(),
+        ..State::default()
+    });
+    let entry = st
+        .model_overrides
+        .entry(bid.clone())
+        .or_insert_with(ModelPref::default);
+    entry.effort = Some(level.to_string());
+    persist_state(&conv_dir, &mut st)?;
+    println!("Set session [{bid}] effort = {level} for {conv_id}.");
+    Ok(())
+}
+
+fn cmd_set_backend(
+    data_dir: &Path,
+    target: &ConvTarget,
+    backend_id: &str,
+    workspace: bool,
+    global: bool,
+) -> Result<(), String> {
+    let backend = create_backend(backend_id)?;
+    let st_opt = resolve_conversation(data_dir, target)
+        .ok()
+        .and_then(|(_, d)| load_state(&d).ok().flatten());
+    let ws = current_workspace_for_state(st_opt.as_ref());
+    let loaded = Config::load(data_dir, Some(&ws));
+    let env_ctx = HostEnv {
+        data_dir: data_dir.to_path_buf(),
+        workspace_root: ws.clone(),
+        cfg: loaded.config.clone(),
+    };
+    let install = backend.detect(&env_ctx)?;
+
+    if global {
+        let path = data_dir.join("advisor.toml");
+        upsert_toml_value(
+            &path,
+            &["backend"],
+            toml::Value::String(backend_id.to_string()),
+            true,
+        )?;
+        println!(
+            "Switched global backend = {backend_id} ({}, {})",
+            install.version,
+            path.display()
+        );
+        return Ok(());
+    }
+
+    if workspace {
+        let path = ws.join(".agents/advisor.toml");
+        upsert_toml_value(
+            &path,
+            &["backend"],
+            toml::Value::String(backend_id.to_string()),
+            false,
+        )?;
+        println!(
+            "Switched workspace backend = {backend_id} ({}, {})",
+            install.version,
+            path.display()
+        );
+        return Ok(());
+    }
+
+    let (conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
+    let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
+    let mut st = load_state(&conv_dir)?.unwrap_or_else(|| State {
+        conv_id: conv_id.clone(),
+        workspace_root: ws.to_string_lossy().to_string(),
+        ..State::default()
+    });
+    st.backend_override = Some(backend_id.to_string());
+    persist_state(&conv_dir, &mut st)?;
+    println!(
+        "Switched session backend = {backend_id} ({}) for {conv_id}.",
+        install.version
+    );
+    Ok(())
+}
+
+fn cmd_dump(data_dir: &Path, target: &ConvTarget, show_raw: bool, limit: usize) -> Result<(), String> {
+    let (conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
+    let audit_path = conv_dir.join("advisor.jsonl");
+    if !audit_path.exists() {
+        println!("No advisor audit records yet for {conv_id}.");
+        return Ok(());
+    }
+    let text = fs::read_to_string(&audit_path)
+        .map_err(|e| format!("read {}: {e}", audit_path.display()))?;
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(limit);
+    println!("=== advisor.jsonl (last {} of {}) ===", lines.len() - start, lines.len());
+    for line in &lines[start..] {
+        println!("{}", safety::scrub(line));
+    }
+
+    if show_raw {
+        let run_dir = conv_dir.join("run");
+        if let Ok(entries) = fs::read_dir(&run_dir) {
+            let mut prefixes: BTreeMap<(u64, String), Vec<PathBuf>> = BTreeMap::new();
+            for e in entries.flatten() {
+                if let Some(name) = e.file_name().to_str()
+                    && let Some((pref, _)) = name.split_once('.')
+                {
+                    let seq = pref
+                        .split_once('-')
+                        .and_then(|(s, _)| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    prefixes
+                        .entry((seq, pref.to_string()))
+                        .or_default()
+                        .push(e.path());
+                }
+            }
+            let recent: Vec<_> = prefixes.into_iter().rev().take(5).collect();
+            println!("\n=== Recent raw backend runs (up to 5) ===");
+            for ((seq, pref), _) in recent.into_iter().rev() {
+                if let Ok(detail) = obs::render_run_detail(&conv_dir, &pref) {
+                    println!("--- #{seq:06} ---\n{detail}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_scrubbed(src: &Path, dst: &Path) -> Result<(), String> {
+    if !src.is_file() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+    let scrubbed = safety::scrub(&raw);
+    let mut f = create_private_file(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+    f.write_all(scrubbed.as_bytes())
+        .map_err(|e| format!("write {}: {e}", dst.display()))?;
+    Ok(())
+}
+
+fn cmd_diag(data_dir: &Path, target: &ConvTarget, out_opt: Option<PathBuf>) -> Result<(), String> {
+    let (conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
+    let out_dir = out_opt.unwrap_or_else(|| {
+        data_dir
+            .join("diag")
+            .join(format!("diag-{}-{}", sanitize_conv_id(&conv_id), now_ms()))
+    });
+    ensure_private_dir(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+
+    let st_opt = load_state(&conv_dir)?;
+    let ws = current_workspace_for_state(st_opt.as_ref());
+
+    // 1. Doctor report (fast offline checks)
+    let doc = collect_doctor_report(None, Some(data_dir), &ws, true);
+    let doc_text = safety::scrub(&format_doctor_report(&doc));
+    create_private_file(&out_dir.join("doctor.txt"))
+        .and_then(|mut f| f.write_all(doc_text.as_bytes()))
+        .map_err(|e| format!("write doctor.txt: {e}"))?;
+
+    // 2. Effective merged config summary
+    let loaded = Config::load(data_dir, Some(&ws));
+    let cfg_toml = toml::to_string_pretty(&loaded.config).unwrap_or_default();
+    let cfg_scrubbed = safety::scrub(&cfg_toml);
+    create_private_file(&out_dir.join("effective_config.toml"))
+        .and_then(|mut f| f.write_all(cfg_scrubbed.as_bytes()))
+        .map_err(|e| format!("write effective_config.toml: {e}"))?;
+
+    // 3. Scrubbed state, guard, and all 4 JSONL streams
+    copy_scrubbed(&data_dir.join("global-error.jsonl"), &out_dir.join("global-error.jsonl"))?;
+    for fname in ["state.json", "guard.json", "hook.jsonl", "reviewer.jsonl", "advisor.jsonl"] {
+        copy_scrubbed(&conv_dir.join(fname), &out_dir.join(fname))?;
+    }
+
+    // 4. Up to 3 latest normal runs + 3 latest fault (.err.) runs, all scrubbed!
+    let src_run = conv_dir.join("run");
+    if let Ok(entries) = fs::read_dir(&src_run) {
+        let mut normal: BTreeMap<(u64, String), Vec<PathBuf>> = BTreeMap::new();
+        let mut faults: BTreeMap<(u64, String), Vec<PathBuf>> = BTreeMap::new();
+        for e in entries.flatten() {
+            if let Some(name) = e.file_name().to_str()
+                && let Some((pref, rest)) = name.split_once('.')
+            {
+                let seq = pref
+                    .split_once('-')
+                    .and_then(|(s, _)| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if rest.starts_with("err.") {
+                    faults
+                        .entry((seq, pref.to_string()))
+                        .or_default()
+                        .push(e.path());
+                } else {
+                    normal
+                        .entry((seq, pref.to_string()))
+                        .or_default()
+                        .push(e.path());
+                }
+            }
+        }
+        let dst_run = out_dir.join("run");
+        ensure_private_dir(&dst_run).map_err(|e| format!("create {}: {e}", dst_run.display()))?;
+        for (_, paths) in normal.into_iter().rev().take(3).chain(faults.into_iter().rev().take(3)) {
+            for p in paths {
+                if let Some(fname) = p.file_name() {
+                    copy_scrubbed(&p, &dst_run.join(fname))?;
+                }
+            }
+        }
+    }
+
+    println!("Exported scrubbed diagnostic bundle to: {}", out_dir.display());
+    Ok(())
+}
+
+fn cmd_ask(data_dir: &Path, target: &ConvTarget, focus: Option<String>) -> Result<(), String> {
+    let (conv_id, _conv_dir) = resolve_conversation(data_dir, target)?;
+    let audit = reviewer::run_on_demand_review(data_dir, &conv_id, focus.as_deref())?;
+    println!(
+        "On-demand review completed ({}, {:.1}s, model={}, effort={}):",
+        audit.outcome,
+        audit.elapsed_ms as f64 / 1000.0,
+        audit.model,
+        audit.effort
+    );
+    if let Some(err) = audit.error {
+        println!("  error: {err}");
+    }
+    if audit.raw_notes.is_empty() {
+        println!("  (no issues reported)");
+    } else {
+        for n in audit.raw_notes {
+            println!(
+                "  - [{}] {:?}: {}",
+                n.severity.as_str(),
+                n.disposition,
+                n.note_preview
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_reset(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
+    let (conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
+    let (ws, sessions_to_clean) = {
+        let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
+        let mut st = load_state(&conv_dir)?.ok_or_else(|| {
+            format!("no advisor state exists yet for conversation '{conv_id}'")
+        })?;
+        let mut to_clean = Vec::new();
+        if let Some(s) = st.backend_session.take() {
+            to_clean.push(s);
+        }
+        if let Some(s) = st.session_to_cleanup.take() {
+            to_clean.push(s);
+        }
+        st.health.reset();
+        st.consecutive_quarantines = 0;
+        st.reconcile_note = None;
+        st.needs_context_digest = true;
+        st.needs_guard_reset = false;
+        let ws = current_workspace_for_state(Some(&st));
+        let mut g = AdvisorEmissionGuard::load(&conv_dir);
+        g.reset();
+        g.save(&conv_dir)?;
+        persist_state(&conv_dir, &mut st)?;
+        (ws, to_clean)
+    };
+
+    let loaded = Config::load(data_dir, Some(&ws));
+    let env_ctx = HostEnv {
+        data_dir: data_dir.to_path_buf(),
+        workspace_root: ws,
+        cfg: loaded.config,
+    };
+    for sess in sessions_to_clean {
+        if let Ok(be) = create_backend(&sess.backend) {
+            be.end_session(&env_ctx, &sess);
+        }
+    }
+
+    println!("Reset backend session, emission guard, and health state for {conv_id}.");
+    Ok(())
+}
+
+fn cmd_gc(data_dir: &Path, days: u64) -> Result<(), String> {
+    let cutoff_ms = now_ms().saturating_sub(days.saturating_mul(86_400_000));
+    let all = list_all_conversations(data_dir);
+    let mut removed = 0usize;
+
+    for entry in all {
+        if entry.mtime_ms >= cutoff_ms || is_reviewer_running(&entry.dir) {
+            continue;
+        }
+        let ws = current_workspace_for_state(Some(&entry.state));
+        let loaded = Config::load(data_dir, Some(&ws));
+        let env_ctx = HostEnv {
+            data_dir: data_dir.to_path_buf(),
+            workspace_root: ws,
+            cfg: loaded.config,
+        };
+        if let Some(sess) = entry.state.backend_session
+            && let Ok(be) = create_backend(&sess.backend)
+        {
+            be.end_session(&env_ctx, &sess);
+        }
+        if let Some(sess) = entry.state.session_to_cleanup
+            && let Ok(be) = create_backend(&sess.backend)
+        {
+            be.end_session(&env_ctx, &sess);
+        }
+        if fs::remove_dir_all(&entry.dir).is_ok() {
+            removed += 1;
+        }
+    }
+
+    println!("GC complete: removed {removed} conversation(s) inactive for >{days} days.");
+    Ok(())
+}

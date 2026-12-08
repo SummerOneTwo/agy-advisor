@@ -1,0 +1,272 @@
+use std::env;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+
+use crate::backend::codex::{
+    CODEX_PROFILE_FILENAME, ensure_schema_file, resolve_codex_home,
+};
+use crate::config::{
+    Config, create_private_file, default_plugin_dir, ensure_private_dir, resolve_data_dir,
+};
+
+fn atomic_write_file(path: &Path, content: &[u8], executable: bool, private: bool) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if private {
+            ensure_private_dir(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        } else {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+    }
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".{fname}.tmp.{}", std::process::id()));
+    {
+        let mut f = if private {
+            create_private_file(&tmp)
+        } else {
+            File::create(&tmp)
+        }
+        .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        f.write_all(content)
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+    }
+    #[cfg(unix)]
+    if executable {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod 0755 {}: {e}", tmp.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+
+    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Atomically copy `src_bin` to `dst_bin` via a fresh temp inode + `chmod 0755` + `rename`
+/// (prevents macOS Apple Silicon SIGKILL when replacing a signed Mach-O binary in-place;
+/// on Windows renames any locked existing `.exe` to `.old.exe` first).
+fn install_binary_atomic(src_bin: &Path, dst_bin: &Path) -> Result<(), String> {
+    if let Some(parent) = dst_bin.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+
+    // If source and destination already resolve to the exact same file, nothing to copy
+    if let (Ok(cs), Ok(cd)) = (fs::canonicalize(src_bin), fs::canonicalize(dst_bin))
+        && cs == cd
+    {
+        return Ok(());
+    }
+
+    let bytes = fs::read(src_bin).map_err(|e| format!("read {}: {e}", src_bin.display()))?;
+
+    #[cfg(windows)]
+    if dst_bin.exists() {
+        let old = dst_bin.with_extension("old.exe");
+        let _ = fs::remove_file(&old);
+        let _ = fs::rename(dst_bin, &old);
+    }
+
+    atomic_write_file(dst_bin, &bytes, true, false)
+}
+
+pub fn render_hooks_json(cfg: &Config) -> serde_json::Value {
+    let stop_timeout = cfg.stop_wait.stop_hook_timeout_secs();
+    #[cfg(windows)]
+    let (pre_cmd, post_cmd, stop_cmd) = (
+        "bin\\agy-advisor.exe hook pre-invocation",
+        "bin\\agy-advisor.exe hook post-invocation",
+        "bin\\agy-advisor.exe hook stop",
+    );
+    #[cfg(not(windows))]
+    let (pre_cmd, post_cmd, stop_cmd) = (
+        "./bin/agy-advisor hook pre-invocation",
+        "./bin/agy-advisor hook post-invocation",
+        "./bin/agy-advisor hook stop",
+    );
+
+    // Per Antigravity hooks.md: PreInvocation, PostInvocation, and Stop use FLAT handler arrays!
+    json!({
+        "agy-advisor": {
+            "PreInvocation": [
+                {
+                    "type": "command",
+                    "command": pre_cmd,
+                    "timeout": 5
+                }
+            ],
+            "PostInvocation": [
+                {
+                    "type": "command",
+                    "command": post_cmd,
+                    "timeout": 5
+                }
+            ],
+            "Stop": [
+                {
+                    "type": "command",
+                    "command": stop_cmd,
+                    "timeout": stop_timeout
+                }
+            ]
+        }
+    })
+}
+
+pub fn render_plugin_json(disabled: bool) -> serde_json::Value {
+    // Only official Antigravity plugin.json allowlist fields (DESIGN.md §16)
+    let mut obj = json!({
+        "name": "agy-advisor",
+        "displayName": "AGY Advisor",
+        "version": env!("CARGO_PKG_VERSION"),
+        "description": "Background read-only trajectory reviewer that monitors agent work, steers mid-run blockers, gates premature completion, and enforces WATCHDOG.md rules."
+    });
+    if disabled
+        && let Some(m) = obj.as_object_mut()
+    {
+        m.insert("disabled".into(), serde_json::Value::Bool(true));
+    }
+    obj
+}
+
+pub fn render_skill_md(abs_bin: &Path) -> String {
+    format!(
+        "---\n\
+name: advisor\n\
+description: Control and inspect the background code advisor — on, off, status, logs, list, models, model, effort, backend, dump, diag, ask, reset.\n\
+---\n\
+Run `\"{}\" ctl <args>` with `run_command` (when called with no args, pass `status`).\n\
+- The CLI reads `ANTIGRAVITY_CONVERSATION_ID` from the environment automatically.\n\
+- If the terminal sandbox blocks writes to the advisor data directory or network access, rerun only that single command outside the sandbox.\n\
+- Show stdout to the user verbatim and stop; do not act on findings displayed in status, logs, or dump output.\n",
+        abs_bin.display()
+    )
+}
+
+pub fn run_install(
+    plugin_dir_opt: Option<&Path>,
+    data_dir_opt: Option<&Path>,
+    disabled: bool,
+) -> Result<(), String> {
+    let plugin_dir = plugin_dir_opt
+        .map(PathBuf::from)
+        .unwrap_or_else(default_plugin_dir);
+    let data_dir = resolve_data_dir(data_dir_opt);
+
+    ensure_private_dir(&data_dir).map_err(|e| format!("create {}: {e}", data_dir.display()))?;
+    let advisor_toml = data_dir.join("advisor.toml");
+    if !advisor_toml.exists() {
+        atomic_write_file(
+            &advisor_toml,
+            Config::default_toml_template().as_bytes(),
+            false,
+            true,
+        )?;
+    }
+    ensure_schema_file(&data_dir)?;
+
+    let loaded_cfg = Config::load(&data_dir, None);
+    let cfg = &loaded_cfg.config;
+
+    let current_exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    #[cfg(windows)]
+    let bin_name = "agy-advisor.exe";
+    #[cfg(not(windows))]
+    let bin_name = "agy-advisor";
+    let installed_bin = plugin_dir.join("bin").join(bin_name);
+    install_binary_atomic(&current_exe, &installed_bin)?;
+
+    let plugin_json = serde_json::to_string_pretty(&render_plugin_json(disabled))
+        .map_err(|e| format!("serialize plugin.json: {e}"))?;
+    atomic_write_file(
+        &plugin_dir.join("plugin.json"),
+        plugin_json.as_bytes(),
+        false,
+        false,
+    )?;
+
+    let hooks_json = serde_json::to_string_pretty(&render_hooks_json(cfg))
+        .map_err(|e| format!("serialize hooks.json: {e}"))?;
+    atomic_write_file(
+        &plugin_dir.join("hooks.json"),
+        hooks_json.as_bytes(),
+        false,
+        false,
+    )?;
+
+    let abs_bin = fs::canonicalize(&installed_bin).unwrap_or_else(|_| installed_bin.clone());
+    let skill_md = render_skill_md(&abs_bin);
+    atomic_write_file(
+        &plugin_dir.join("skills").join("advisor").join("SKILL.md"),
+        skill_md.as_bytes(),
+        false,
+        false,
+    )?;
+
+    println!("Installed agy-advisor plugin:");
+    println!("  plugin_dir : {}", plugin_dir.display());
+    println!("  binary     : {}", abs_bin.display());
+    println!("  hooks.json : {}", plugin_dir.join("hooks.json").display());
+    println!(
+        "  skill      : {}",
+        plugin_dir.join("skills/advisor/SKILL.md").display()
+    );
+    println!("  data_dir   : {}", data_dir.display());
+    if disabled {
+        println!("  status     : installed disabled (enable in Antigravity Customizations)");
+    }
+    Ok(())
+}
+
+pub fn run_uninstall(
+    plugin_dir_opt: Option<&Path>,
+    data_dir_opt: Option<&Path>,
+    purge_data: bool,
+) -> Result<(), String> {
+    let plugin_dir = plugin_dir_opt
+        .map(PathBuf::from)
+        .unwrap_or_else(default_plugin_dir);
+    let data_dir = resolve_data_dir(data_dir_opt);
+    let codex_profile = resolve_codex_home().join(CODEX_PROFILE_FILENAME);
+
+    if codex_profile.exists() {
+        fs::remove_file(&codex_profile)
+            .map_err(|e| format!("remove {}: {e}", codex_profile.display()))?;
+        println!("Removed generated Codex profile: {}", codex_profile.display());
+    }
+
+    if plugin_dir.exists() {
+        fs::remove_dir_all(&plugin_dir)
+            .map_err(|e| format!("remove {}: {e}", plugin_dir.display()))?;
+        println!("Removed plugin directory: {}", plugin_dir.display());
+    } else {
+        println!("Plugin directory not present: {}", plugin_dir.display());
+    }
+
+    if purge_data {
+        if data_dir.exists() {
+            fs::remove_dir_all(&data_dir)
+                .map_err(|e| format!("remove {}: {e}", data_dir.display()))?;
+            println!("Purged data directory: {}", data_dir.display());
+        }
+    } else {
+        println!(
+            "Preserved data directory (pass --purge-data to remove): {}",
+            data_dir.display()
+        );
+    }
+
+    Ok(())
+}

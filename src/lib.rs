@@ -1,14 +1,19 @@
 pub mod backend;
 pub mod config;
 pub mod context;
+pub mod ctl;
 pub mod delivery;
+pub mod doctor;
 pub mod guard;
 pub mod hook;
+pub mod install;
 pub mod model;
 pub mod obs;
 pub mod outbox;
+pub mod probe;
 pub mod prompt;
 pub mod render;
+pub mod replay;
 pub mod reviewer;
 pub mod safety;
 pub mod state;
@@ -199,6 +204,37 @@ pub fn run(cli: Cli) -> Result<(), String> {
             let dir = config::resolve_data_dir(data_dir.as_deref());
             reviewer::run_reviewer_daemon(&dir, &conv_id)
         }
-        _ => Ok(()),
+        Commands::Ctl { target, action } => ctl::run_ctl(target, action),
+        Commands::Install {
+            plugin_dir,
+            data_dir,
+            disabled,
+        } => install::run_install(plugin_dir.as_deref(), data_dir.as_deref(), disabled),
+        Commands::Uninstall {
+            plugin_dir,
+            data_dir,
+            purge_data,
+        } => install::run_uninstall(plugin_dir.as_deref(), data_dir.as_deref(), purge_data),
+        Commands::Doctor {
+            plugin_dir,
+            data_dir,
+            skip_live_canary,
+        } => doctor::run_doctor(plugin_dir.as_deref(), data_dir.as_deref(), skip_live_canary),
+        Commands::Probe { data_dir } => probe::run_probe(data_dir.as_deref()),
+        Commands::Replay {
+            transcript,
+            scan_all_local,
+            dry_render,
+            backend,
+            model,
+            effort,
+        } => replay::run_replay(
+            transcript.as_deref(),
+            scan_all_local,
+            dry_render,
+            backend.as_deref(),
+            model.as_deref(),
+            effort.as_deref(),
+        ),
     }
 }
