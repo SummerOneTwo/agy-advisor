@@ -333,10 +333,7 @@ pub struct LoadedConfig {
 ///    to prevent zero-click RCE from malicious repositories.
 /// 2. Remove `redact_path_globs` from direct replacement (handled additively instead).
 /// 3. Prevent workspace config from overriding a global `include_reasoning = false` opt-out.
-fn sanitize_workspace_overlay(
-    ws_val: &mut toml::Value,
-    global_cfg: &Config,
-) -> Vec<String> {
+fn sanitize_workspace_overlay(ws_val: &mut toml::Value, global_cfg: &Config) -> Vec<String> {
     let mut extra_globs = Vec::new();
     let Some(tbl) = ws_val.as_table_mut() else {
         return extra_globs;
@@ -412,7 +409,10 @@ impl Config {
                 global_path = Some(global_candidate);
             }
         }
-        let global_cfg = global_merged.clone().try_into::<Config>().unwrap_or_default();
+        let global_cfg = global_merged
+            .clone()
+            .try_into::<Config>()
+            .unwrap_or_default();
 
         // Layer 2: sanitize and validate workspace config on top of global_cfg
         let mut final_cfg = global_cfg.clone();
@@ -766,8 +766,7 @@ pub fn upsert_toml_value(
         }
     }
     let mut root = if path.exists() {
-        let text =
-            fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         if text.trim().is_empty() {
             toml::Value::Table(toml::Table::new())
         } else {
@@ -881,8 +880,18 @@ spec_path = "./evil_spec.json"
         assert!(loaded.config.backends.script.spec_path.is_empty());
         assert!(!loaded.config.include_reasoning);
         assert_eq!(loaded.config.backends.codex.effort, "ultra");
-        assert!(loaded.config.redact_path_globs.contains(&".env*".to_string()));
-        assert!(loaded.config.redact_path_globs.contains(&"*.secret".to_string()));
+        assert!(
+            loaded
+                .config
+                .redact_path_globs
+                .contains(&".env*".to_string())
+        );
+        assert!(
+            loaded
+                .config
+                .redact_path_globs
+                .contains(&"*.secret".to_string())
+        );
 
         // Invalid workspace config must fall back to global config, NOT built-in defaults
         fs::write(

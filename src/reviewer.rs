@@ -16,9 +16,9 @@ use crate::outbox::{Outbox, OutboxNote};
 use crate::prompt::{self, UpdateRenderInput};
 use crate::safety;
 use crate::state::{
-    Boundary, ProcRef, Receipt, ReviewerLockGuard, Rewind, State, StateLockGuard,
-    conversation_dir, current_proc_ref, load_state, now_ms, persist_state, remove_heartbeat,
-    safe_kill_proc_group, touch_heartbeat,
+    Boundary, ProcRef, Receipt, ReviewerLockGuard, Rewind, State, StateLockGuard, conversation_dir,
+    current_proc_ref, load_state, now_ms, persist_state, remove_heartbeat, safe_kill_proc_group,
+    touch_heartbeat,
 };
 use crate::transcript::{self, TranscriptBatch};
 
@@ -36,7 +36,12 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
         let Some(_rev_lock) =
             ReviewerLockGuard::try_acquire(&conv_dir, 3, Duration::from_millis(2))?
         else {
-            obs::log_reviewer(&conv_dir, "lock_contended_exit", "already_running", json!({}));
+            obs::log_reviewer(
+                &conv_dir,
+                "lock_contended_exit",
+                "already_running",
+                json!({}),
+            );
             return Ok(());
         };
 
@@ -799,8 +804,7 @@ fn adopt_session_unless_invalidated(
     extra_cleanup: &mut Vec<crate::state::SessionHandle>,
 ) {
     let invalidated_mid_flight = state.needs_guard_reset
-        || state.session_to_cleanup.is_some()
-            && state.backend_session.is_none();
+        || state.session_to_cleanup.is_some() && state.backend_session.is_none();
     if invalidated_mid_flight {
         if let Some(s) = res_session {
             let already_queued = state

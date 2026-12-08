@@ -261,7 +261,8 @@ fn end_to_end_detached_reviewer_stop_continue_and_ui_card_delivery() {
 
     // Verify timeline logs contain both reviewer audit and Stop continuation reason
     let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
-    let timeline = agy_advisor::obs::render_timeline(&conv_dir, &data.join("global-error.jsonl"), 50);
+    let timeline =
+        agy_advisor::obs::render_timeline(&conv_dir, &data.join("global-error.jsonl"), 50);
     assert!(timeline.contains("continued_on_notes"));
     assert!(timeline.contains("QueuedPending"));
 
@@ -345,13 +346,18 @@ fn stop_timeout_blocks_unverified_concern_and_delivers_late_card_on_next_human_t
     let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
     let dl = Instant::now() + Duration::from_secs(4);
     while Instant::now() < dl {
-        if !agy_advisor::outbox::Outbox::new(&conv_dir).list_cards().is_empty() {
+        if !agy_advisor::outbox::Outbox::new(&conv_dir)
+            .list_cards()
+            .is_empty()
+        {
             break;
         }
         thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(
-        agy_advisor::outbox::Outbox::new(&conv_dir).list_cards().len(),
+        agy_advisor::outbox::Outbox::new(&conv_dir)
+            .list_cards()
+            .len(),
         1,
         "late review should land in outbox/cards/ after Stop settled"
     );
@@ -462,7 +468,10 @@ fn generation_bump_preempts_in_flight_review_and_marks_fault_run() {
         }
         thread::sleep(Duration::from_millis(40));
     }
-    assert!(saw_preempted, "in-flight review should have been preempted by generation bump");
+    assert!(
+        saw_preempted,
+        "in-flight review should have been preempted by generation bump"
+    );
 
     // Verify fault `.err.` files were marked in run/
     let run_files: Vec<String> = fs::read_dir(conv_dir.join("run"))
@@ -886,7 +895,14 @@ fn ctl_reset_preempts_active_reviewer_without_lock_timeout() {
     thread::sleep(Duration::from_millis(250));
     let t0 = Instant::now();
     let out = Command::new(bin_path())
-        .args(["ctl", "--data-dir", data.to_str().unwrap(), "--conv", conv_id, "reset"])
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "reset",
+        ])
         .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
         .env_remove("AGY_ADVISOR_CHILD")
         .output()

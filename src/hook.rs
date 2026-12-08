@@ -110,7 +110,11 @@ fn push_log(
     });
 }
 
-fn push_rewind_logs(logs: &mut Vec<PendingHookLog>, state: &State, report: &transcript::SyncReport) {
+fn push_rewind_logs(
+    logs: &mut Vec<PendingHookLog>,
+    state: &State,
+    report: &transcript::SyncReport,
+) {
     for rw in &report.rewinds {
         push_log(
             logs,
@@ -180,9 +184,7 @@ pub fn spawn_detached_reviewer(data_dir: &Path, conv_id: &str) -> Result<u32, St
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        cmd.creation_flags(
-            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
-        );
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
         if let Ok(child) = cmd.spawn() {
             return Ok(child.id());
         }
@@ -324,12 +326,24 @@ pub fn handle_hook_input(
         HookStage::PreInvocation => {
             handle_pre_invocation(input, &conv_dir, &ws_root, &transcript_path, cfg, t0)
         }
-        HookStage::PostInvocation => {
-            handle_post_invocation(input, data_dir, &conv_dir, &ws_root, &transcript_path, cfg, t0)
-        }
-        HookStage::Stop => {
-            handle_stop(input, data_dir, &conv_dir, &ws_root, &transcript_path, cfg, t0)
-        }
+        HookStage::PostInvocation => handle_post_invocation(
+            input,
+            data_dir,
+            &conv_dir,
+            &ws_root,
+            &transcript_path,
+            cfg,
+            t0,
+        ),
+        HookStage::Stop => handle_stop(
+            input,
+            data_dir,
+            &conv_dir,
+            &ws_root,
+            &transcript_path,
+            cfg,
+            t0,
+        ),
     }
 }
 
@@ -618,7 +632,8 @@ fn handle_pre_invocation(
                     state.last_boundary_guidance_loop = state.loop_seq;
                 }
 
-                let selected_ids: Vec<String> = selected.iter().map(|s| s.note.id.clone()).collect();
+                let selected_ids: Vec<String> =
+                    selected.iter().map(|s| s.note.id.clone()).collect();
                 for s in &selected {
                     state.record_receipt(
                         s.note.id.clone(),
@@ -848,11 +863,23 @@ fn handle_stop(
 
         if state.is_subagent == Some(true) && !cfg.subagents {
             persist_state(conv_dir, &mut state)?;
-            push_log(&mut enter_logs, &state, "allow", "skip_subagent", Value::Null);
+            push_log(
+                &mut enter_logs,
+                &state,
+                "allow",
+                "skip_subagent",
+                Value::Null,
+            );
             StopPhase1::EarlyReturn
         } else if !state.effective_enabled(cfg) {
             persist_state(conv_dir, &mut state)?;
-            push_log(&mut enter_logs, &state, "allow", "skip_disabled", Value::Null);
+            push_log(
+                &mut enter_logs,
+                &state,
+                "allow",
+                "skip_disabled",
+                Value::Null,
+            );
             StopPhase1::EarlyReturn
         } else {
             let report = transcript::sync_transcript(&mut state, &outbox, transcript_path)?;
@@ -1021,9 +1048,7 @@ fn handle_stop(
     }
 
     let wait_start = Instant::now();
-    if need_wait
-        && let Some(dl) = deadline
-    {
+    if need_wait && let Some(dl) = deadline {
         while Instant::now() < dl {
             thread::sleep(Duration::from_millis(80));
             if let Ok(Some(snap)) = load_state(conv_dir)
@@ -1113,12 +1138,7 @@ fn handle_stop(
                     );
                 }
                 for c in hold_for_cards.iter().chain(overflow.iter()) {
-                    state.record_receipt(
-                        c.note.id.clone(),
-                        "carded",
-                        state.branch_max_step,
-                        None,
-                    );
+                    state.record_receipt(c.note.id.clone(), "carded", state.branch_max_step, None);
                 }
 
                 // Invariant 5: persist_state first, then write generation barrier & move outbox files!
@@ -1163,12 +1183,7 @@ fn handle_stop(
                 all_to_card.extend(hold_for_cards);
                 state.turn_settled = true;
                 for c in &all_to_card {
-                    state.record_receipt(
-                        c.note.id.clone(),
-                        "carded",
-                        state.branch_max_step,
-                        None,
-                    );
+                    state.record_receipt(c.note.id.clone(), "carded", state.branch_max_step, None);
                 }
                 // Invariant 5: only mutate outbox if persist_state succeeded!
                 let persisted = persist_state(conv_dir, &mut state).is_ok();

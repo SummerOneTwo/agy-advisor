@@ -247,9 +247,7 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
                 state.record_step_offset(idx, line_start_offset);
                 branch_max = branch_max.max(idx);
 
-                if !in_ctrl
-                    && let Some(plan_on) = detect_plan_mode_system_msg(&step)
-                {
+                if !in_ctrl && let Some(plan_on) = detect_plan_mode_system_msg(&step) {
                     two_phase = true;
                     in_plan = plan_on;
                 }
@@ -521,11 +519,7 @@ pub fn sync_transcript(
 
             // Find earliest recorded offset >= idx so rewinds targeting a non-anchor or /advisor
             // step still find the exact dead-branch start without jumping past unreviewed live steps!
-            let dead_start_opt = state
-                .step_offsets
-                .range(idx..)
-                .next()
-                .map(|(_, &off)| off);
+            let dead_start_opt = state.step_offsets.range(idx..).next().map(|(_, &off)| off);
 
             let recorded_range = if let Some(dead_start) = dead_start_opt {
                 state.add_dead_range(dead_start, line_byte_offset);
@@ -559,10 +553,7 @@ pub fn sync_transcript(
                     session_rotated = true;
                 } else {
                     // Retain the earliest rewind target across multiple rewinds before consumption
-                    let merged_to = state
-                        .rewind
-                        .map(|r| r.to_step.min(idx))
-                        .unwrap_or(idx);
+                    let merged_to = state.rewind.map(|r| r.to_step.min(idx)).unwrap_or(idx);
                     state.rewind = Some(Rewind { to_step: merged_to });
                 }
             }
@@ -720,7 +711,10 @@ pub fn read_batch(
         cur_offset += n as u64;
         cur_line_no += 1;
 
-        if dead_ranges.iter().any(|r| r.contains_offset(line_byte_offset)) {
+        if dead_ranges
+            .iter()
+            .any(|r| r.contains_offset(line_byte_offset))
+        {
             batch.skipped_dead_bytes += n as u64;
             continue;
         }

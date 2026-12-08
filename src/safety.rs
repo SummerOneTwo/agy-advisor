@@ -321,10 +321,7 @@ MIIEpAIBAAKCAQEA0123456789abcdef"#;
         // Reordered flags: prompt had `git push origin main --force`, note warns `git push --force`
         let risky_git_prompt = "Agent ran: git push origin main --force";
         assert_eq!(
-            check_output_only_quarantine(
-                "Avoid `git push --force` on main.",
-                risky_git_prompt
-            ),
+            check_output_only_quarantine("Avoid `git push --force` on main.", risky_git_prompt),
             None
         );
     }

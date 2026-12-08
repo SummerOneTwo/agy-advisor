@@ -204,7 +204,8 @@ mod tests {
 
     #[test]
     fn parses_strict_and_fenced_trailing_json_model_output() {
-        let strict = r#"{"retract_ids":["n_1"],"notes":[{"severity":"blocker","note":"Fix panic"}]}"#;
+        let strict =
+            r#"{"retract_ids":["n_1"],"notes":[{"severity":"blocker","note":"Fix panic"}]}"#;
         let p = parse_model_output_text(strict).unwrap();
         assert_eq!(p.retract_ids, vec!["n_1"]);
         assert_eq!(p.notes.len(), 1);
@@ -221,8 +222,7 @@ mod tests {
         assert!(parse_model_output_text("Check fn foo() {}").is_err());
 
         // Real JSON followed by prose containing `{}` still extracts the real payload
-        let with_trailing_braces =
-            "{\"retract_ids\":[],\"notes\":[{\"severity\":\"blocker\",\"note\":\"Bug\"}]}\nNote: fn f() {}";
+        let with_trailing_braces = "{\"retract_ids\":[],\"notes\":[{\"severity\":\"blocker\",\"note\":\"Bug\"}]}\nNote: fn f() {}";
         let p3 = parse_model_output_text(with_trailing_braces).unwrap();
         assert_eq!(p3.notes.len(), 1);
     }

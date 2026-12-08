@@ -428,7 +428,14 @@ mod tests {
         assert_eq!(ob.list_delivered().len(), 2);
 
         // prune_cards MUST evict Nit cards before older Blocker/Concern cards!
-        let old_blocker = Outbox::make_note(&mut st, 0, 1, Severity::Blocker, "keep blocker".into(), true);
+        let old_blocker = Outbox::make_note(
+            &mut st,
+            0,
+            1,
+            Severity::Blocker,
+            "keep blocker".into(),
+            true,
+        );
         let new_nit1 = Outbox::make_note(&mut st, 0, 2, Severity::Nit, "drop nit 1".into(), true);
         let new_nit2 = Outbox::make_note(&mut st, 0, 3, Severity::Nit, "drop nit 2".into(), true);
         ob.enqueue_card(&old_blocker).unwrap();

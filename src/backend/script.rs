@@ -82,7 +82,12 @@ impl AdvisorBackend for ScriptBackend {
             slug: "script/mock-v1".into(),
             display_name: "Script Mock v1".into(),
             default_effort: Some("high".into()),
-            efforts: vec!["no_think".into(), "low".into(), "high".into(), "ultra".into()],
+            efforts: vec![
+                "no_think".into(),
+                "low".into(),
+                "high".into(),
+                "ultra".into(),
+            ],
             context_window: Some(128_000),
         }])
     }
@@ -118,7 +123,8 @@ impl AdvisorBackend for ScriptBackend {
             }
         };
 
-        let idx = (req.run_seq.saturating_sub(1) as usize).min(spec.responses.len().saturating_sub(1));
+        let idx =
+            (req.run_seq.saturating_sub(1) as usize).min(spec.responses.len().saturating_sub(1));
         let step = spec.responses.get(idx).cloned().unwrap_or_default();
 
         // Simulate realistic work while polling generation barrier and timeout every 20ms
@@ -146,7 +152,9 @@ impl AdvisorBackend for ScriptBackend {
         }
 
         if let Some(err_msg) = step.fail {
-            if let Ok(mut f) = create_private_file(&run_dir.join(format!("{run_prefix}.stderr.log"))) {
+            if let Ok(mut f) =
+                create_private_file(&run_dir.join(format!("{run_prefix}.stderr.log")))
+            {
                 let _ = f.write_all(err_msg.as_bytes());
             }
             obs::mark_run_as_fault(&run_dir, &run_prefix);

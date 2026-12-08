@@ -24,17 +24,12 @@ fn atomic_write_file(
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if private {
-            ensure_private_dir(parent)
-                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            ensure_private_dir(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         } else {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
     }
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let tmp = path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -213,7 +208,12 @@ pub fn run_install(
     }
     if disabled {
         // Keep plugin.json strictly to its 4-field allowlist; record disabled state in advisor.toml!
-        upsert_toml_value(&advisor_toml, &["enabled"], toml::Value::Boolean(false), true)?;
+        upsert_toml_value(
+            &advisor_toml,
+            &["enabled"],
+            toml::Value::Boolean(false),
+            true,
+        )?;
     }
     ensure_schema_file(&data_dir)?;
 
@@ -295,8 +295,8 @@ fn verify_is_advisor_plugin_dir(plugin_dir: &Path) -> Result<(), String> {
 }
 
 fn verify_is_advisor_data_dir(data_dir: &Path) -> Result<(), String> {
-    let canon = fs::canonicalize(data_dir)
-        .map_err(|e| format!("resolve {}: {e}", data_dir.display()))?;
+    let canon =
+        fs::canonicalize(data_dir).map_err(|e| format!("resolve {}: {e}", data_dir.display()))?;
     if canon.parent().is_none() {
         return Err("refusing to purge filesystem root".to_string());
     }
@@ -325,7 +325,10 @@ fn best_effort_cleanup_all_sessions(data_dir: &Path) {
     };
     let loaded = Config::load(data_dir, None);
     for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|ft| ft.is_dir() && !ft.is_symlink()) {
+        if !entry
+            .file_type()
+            .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+        {
             continue;
         }
         if let Ok(Some(st)) = load_state(&entry.path()) {
@@ -389,7 +392,10 @@ pub fn run_uninstall(
     if codex_profile.exists() {
         fs::remove_file(&codex_profile)
             .map_err(|e| format!("remove {}: {e}", codex_profile.display()))?;
-        println!("Removed generated Codex profile: {}", codex_profile.display());
+        println!(
+            "Removed generated Codex profile: {}",
+            codex_profile.display()
+        );
     }
 
     if plugin_dir.exists() {

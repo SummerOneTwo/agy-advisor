@@ -140,8 +140,7 @@ pub fn collect_doctor_report(
         ),
     };
 
-    let overall_ok =
-        host_checks.iter().all(|c| c.ok) && backend_checks.iter().all(|c| c.ok);
+    let overall_ok = host_checks.iter().all(|c| c.ok) && backend_checks.iter().all(|c| c.ok);
 
     FullDoctorReport {
         overall_ok,

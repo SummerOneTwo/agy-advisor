@@ -382,12 +382,10 @@ fn render_edit_or_write_tool(tc: &RawToolCall, redact_globs: &GlobSet) -> Option
         .or_else(|| decode_arg_string(&tc.args, "AbsolutePath"))
         .unwrap_or_else(|| "<unknown>".to_string());
 
-    if safety::is_sensitive_path(&path, redact_globs) || tool_targets_sensitive_path(tc, redact_globs)
+    if safety::is_sensitive_path(&path, redact_globs)
+        || tool_targets_sensitive_path(tc, redact_globs)
     {
-        return Some(format!(
-            "  → {} Path=[redacted: sensitive path]\n",
-            tc.name
-        ));
+        return Some(format!("  → {} Path=[redacted: sensitive path]\n", tc.name));
     }
 
     let safe_path = safety::scrub(&path);
@@ -428,7 +426,10 @@ fn render_edit_or_write_tool(tc: &RawToolCall, redact_globs: &GlobSet) -> Option
                 }
             } else {
                 let scrubbed = safety::scrub(&decoded.to_string());
-                body.push_str(&format!("    edits={}\n", safety::truncate_utf8(&scrubbed, 1024)));
+                body.push_str(&format!(
+                    "    edits={}\n",
+                    safety::truncate_utf8(&scrubbed, 1024)
+                ));
             }
         } else {
             let target = safety::scrub(
@@ -600,7 +601,9 @@ pub fn render_step(
             }
 
             let all_render_meta = !effective_calls.is_empty()
-                && effective_calls.iter().all(|tc| is_render_meta_tool(&tc.name))
+                && effective_calls
+                    .iter()
+                    .all(|tc| is_render_meta_tool(&tc.name))
                 && step.content.trim().is_empty();
             if all_render_meta {
                 let names: Vec<&str> = effective_calls.iter().map(|t| t.name.as_str()).collect();
@@ -673,7 +676,11 @@ pub fn render_step(
             let raw_err = step.error_text();
             let status_tag = if !raw_err.is_empty() {
                 let scrubbed_err = safety::scrub(&raw_err);
-                format!("{}: {}", step.status, safety::truncate_utf8(&scrubbed_err, 200))
+                format!(
+                    "{}: {}",
+                    step.status,
+                    safety::truncate_utf8(&scrubbed_err, 200)
+                )
             } else {
                 step.status.clone()
             };
@@ -793,7 +800,10 @@ mod tests {
         )
         .unwrap();
         let r5 = render_step(&gen5, 3, &mut pairing, &mut full_reader, &cfg, &globs);
-        assert!(r5.text.contains("backgrounded — final output arrives later"));
+        assert!(
+            r5.text
+                .contains("backgrounded — final output arrives later")
+        );
     }
 
     #[test]
@@ -849,9 +859,13 @@ mod tests {
     #[test]
     fn extract_user_request_handles_quoted_closing_tag_and_leading_metadata() {
         let quoted = "<USER_REQUEST>\nFix tag </USER_REQUEST> handling\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>";
-        assert_eq!(extract_user_request(quoted), "Fix tag </USER_REQUEST> handling");
+        assert_eq!(
+            extract_user_request(quoted),
+            "Fix tag </USER_REQUEST> handling"
+        );
 
-        let leading_meta = "<USER_SETTINGS_CHANGE>Model changed</USER_SETTINGS_CHANGE>\nFix the crash";
+        let leading_meta =
+            "<USER_SETTINGS_CHANGE>Model changed</USER_SETTINGS_CHANGE>\nFix the crash";
         assert_eq!(extract_user_request(leading_meta), "Fix the crash");
     }
 
@@ -876,7 +890,14 @@ mod tests {
             r#"{"step_index":11,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"<advisor-feedback source=\"agy-advisor\">hello</advisor-feedback>"}"#,
         )
         .unwrap();
-        let out2 = render_step(&self_injected, 2, &mut pairing, &mut full_reader, &cfg, &globs);
+        let out2 = render_step(
+            &self_injected,
+            2,
+            &mut pairing,
+            &mut full_reader,
+            &cfg,
+            &globs,
+        );
         assert!(!out2.meaningful);
         assert!(out2.text.is_empty());
     }

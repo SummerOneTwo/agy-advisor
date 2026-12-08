@@ -91,10 +91,7 @@ fn list_all_conversations(data_dir: &Path) -> Vec<ConvEntry> {
 
 /// Resolve target conversation `(raw_conv_id, conv_dir)` from `--conv`, `ANTIGRAVITY_CONVERSATION_ID`,
 /// or `--latest` (DESIGN.md §13).
-fn resolve_conversation(
-    data_dir: &Path,
-    target: &ConvTarget,
-) -> Result<(String, PathBuf), String> {
+fn resolve_conversation(data_dir: &Path, target: &ConvTarget) -> Result<(String, PathBuf), String> {
     if let Some(ref prefix) = target.conv {
         let p = prefix.trim();
         if p.is_empty() {
@@ -208,7 +205,10 @@ pub fn run_ctl(target: ConvTarget, action: Option<CtlCommand>) -> Result<(), Str
 fn cmd_list(data_dir: &Path, limit: usize) -> Result<(), String> {
     let all = list_all_conversations(data_dir);
     if all.is_empty() {
-        println!("No advisor conversations recorded under {}.", data_dir.display());
+        println!(
+            "No advisor conversations recorded under {}.",
+            data_dir.display()
+        );
         return Ok(());
     }
     let loaded_global = Config::load(data_dir, None);
@@ -301,8 +301,11 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
                 workspace_root: ws,
                 cfg: cfg.clone(),
             };
-            let resolved = model::resolve_for_backend(backend.as_ref(), &env_ctx, &loaded, &State::default());
-            println!("agy-advisor (no active conversation matched; showing global/workspace defaults)");
+            let resolved =
+                model::resolve_for_backend(backend.as_ref(), &env_ctx, &loaded, &State::default());
+            println!(
+                "agy-advisor (no active conversation matched; showing global/workspace defaults)"
+            );
             println!("  enabled : {}", cfg.enabled);
             println!("  backend : {}", cfg.backend);
             println!(
@@ -350,7 +353,9 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
     };
 
     let effort_str = match (&resolved.effort, &resolved.effort_clamped_from) {
-        (Some(eff), Some(from)) => format!("{eff} (clamped from {from}) [{}]", resolved.effort_source),
+        (Some(eff), Some(from)) => {
+            format!("{eff} (clamped from {from}) [{}]", resolved.effort_source)
+        }
         (Some(eff), None) => format!("{eff} [{}]", resolved.effort_source),
         (None, _) => format!("(default) [{}]", resolved.effort_source),
     };
@@ -358,7 +363,11 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
     println!("agy-advisor status ({conv_id})");
     println!(
         "  enabled       : {} (reviewer running: {})",
-        if st.effective_enabled(cfg) { "on" } else { "off" },
+        if st.effective_enabled(cfg) {
+            "on"
+        } else {
+            "off"
+        },
         is_reviewer_running(&conv_dir)
     );
     println!("  health        : {health_str}");
@@ -621,7 +630,10 @@ fn cmd_set_effort(
             toml::Value::String(level.to_string()),
             false,
         )?;
-        println!("Set workspace [{bid}] effort = {level} ({})", path.display());
+        println!(
+            "Set workspace [{bid}] effort = {level} ({})",
+            path.display()
+        );
         return Ok(());
     }
 
@@ -710,7 +722,12 @@ fn cmd_set_backend(
     Ok(())
 }
 
-fn cmd_dump(data_dir: &Path, target: &ConvTarget, show_raw: bool, limit: usize) -> Result<(), String> {
+fn cmd_dump(
+    data_dir: &Path,
+    target: &ConvTarget,
+    show_raw: bool,
+    limit: usize,
+) -> Result<(), String> {
     let (conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
     let audit_path = conv_dir.join("advisor.jsonl");
     if audit_path.exists() {
@@ -849,7 +866,13 @@ fn cmd_diag(data_dir: &Path, target: &ConvTarget, out_opt: Option<PathBuf>) -> R
         &out_dir.join("global-error.jsonl"),
         &conv_id,
     )?;
-    for fname in ["state.json", "guard.json", "hook.jsonl", "reviewer.jsonl", "advisor.jsonl"] {
+    for fname in [
+        "state.json",
+        "guard.json",
+        "hook.jsonl",
+        "reviewer.jsonl",
+        "advisor.jsonl",
+    ] {
         copy_scrubbed(&conv_dir.join(fname), &out_dir.join(fname))?;
     }
 
@@ -881,7 +904,12 @@ fn cmd_diag(data_dir: &Path, target: &ConvTarget, out_opt: Option<PathBuf>) -> R
         }
         let dst_run = out_dir.join("run");
         ensure_private_dir(&dst_run).map_err(|e| format!("create {}: {e}", dst_run.display()))?;
-        for (_, paths) in normal.into_iter().rev().take(3).chain(faults.into_iter().rev().take(3)) {
+        for (_, paths) in normal
+            .into_iter()
+            .rev()
+            .take(3)
+            .chain(faults.into_iter().rev().take(3))
+        {
             for p in paths {
                 if let Some(fname) = p.file_name() {
                     copy_scrubbed(&p, &dst_run.join(fname))?;
@@ -890,7 +918,10 @@ fn cmd_diag(data_dir: &Path, target: &ConvTarget, out_opt: Option<PathBuf>) -> R
         }
     }
 
-    println!("Exported scrubbed diagnostic bundle to: {}", out_dir.display());
+    println!(
+        "Exported scrubbed diagnostic bundle to: {}",
+        out_dir.display()
+    );
     Ok(())
 }
 
@@ -928,9 +959,8 @@ fn cmd_reset(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
     // Phase 1: preempt any in-flight backend review immediately (bump generation & kill proc)
     let proc_to_kill = {
         let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
-        let mut st = load_state(&conv_dir)?.ok_or_else(|| {
-            format!("no advisor state exists yet for conversation '{conv_id}'")
-        })?;
+        let mut st = load_state(&conv_dir)?
+            .ok_or_else(|| format!("no advisor state exists yet for conversation '{conv_id}'"))?;
         st.generation = st.generation.saturating_add(1);
         let new_gen = st.generation;
         let kill_proc = st.backend_proc.take();
@@ -947,9 +977,8 @@ fn cmd_reset(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
     let (ws, sessions_to_clean) = {
         let _rev_lock = ReviewerLockGuard::acquire_blocking(&conv_dir, Duration::from_secs(10))?;
         let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
-        let mut st = load_state(&conv_dir)?.ok_or_else(|| {
-            format!("no advisor state exists yet for conversation '{conv_id}'")
-        })?;
+        let mut st = load_state(&conv_dir)?
+            .ok_or_else(|| format!("no advisor state exists yet for conversation '{conv_id}'"))?;
         let mut to_clean = Vec::new();
         if let Some(s) = st.backend_session.take() {
             to_clean.push(s);
@@ -1018,7 +1047,8 @@ pub fn perform_gc(
         (fs::canonicalize(&trash_root), fs::read_dir(&trash_root))
     {
         for e in entries.flatten() {
-            if e.file_type().is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+            if e.file_type()
+                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
                 && fs::canonicalize(e.path())
                     .ok()
                     .and_then(|c| c.parent().map(Path::to_path_buf))
@@ -1034,11 +1064,7 @@ pub fn perform_gc(
         if entry.mtime_ms >= cutoff_ms {
             continue;
         }
-        let dir_name = entry
-            .dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
+        let dir_name = entry.dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let is_active = [active_env_conv.as_deref(), active_conv_override]
             .into_iter()
             .flatten()
@@ -1078,7 +1104,8 @@ pub fn perform_gc(
             if ensure_private_dir(&trash_root).is_err() {
                 continue;
             }
-            let trash_dir = trash_root.join(format!("{dir_name}-{}-{}", std::process::id(), now_ms()));
+            let trash_dir =
+                trash_root.join(format!("{dir_name}-{}-{}", std::process::id(), now_ms()));
             #[cfg(unix)]
             let renamed_ok = fs::rename(&entry.dir, &trash_dir).is_ok();
             #[cfg(not(unix))]
@@ -1119,7 +1146,8 @@ pub fn perform_gc(
 
     // Also prune expired diagnostic bundles under `<data_dir>/diag/`
     let diag_root = data_dir.join("diag");
-    if let (Ok(canon_diag), Ok(entries)) = (fs::canonicalize(&diag_root), fs::read_dir(&diag_root)) {
+    if let (Ok(canon_diag), Ok(entries)) = (fs::canonicalize(&diag_root), fs::read_dir(&diag_root))
+    {
         for entry in entries.flatten() {
             if !entry
                 .file_type()

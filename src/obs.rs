@@ -58,14 +58,28 @@ pub struct ReviewerEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NoteDisposition {
-    QueuedPending { note_id: String },
-    QueuedCardsLate { note_id: String },
+    QueuedPending {
+        note_id: String,
+    },
+    QueuedCardsLate {
+        note_id: String,
+    },
     DroppedEmptyOrPlatitude,
-    DroppedDuplicate { prev_severity: Severity },
+    DroppedDuplicate {
+        prev_severity: Severity,
+    },
     DroppedBudgetOverflow,
-    QuarantinedOutputOnly { rule: String },
-    DiscardedStaleGeneration { expected_gen: u64, current_gen: u64 },
-    DiscardedDeadBranchOverlap { expected_epoch: u64, current_epoch: u64 },
+    QuarantinedOutputOnly {
+        rule: String,
+    },
+    DiscardedStaleGeneration {
+        expected_gen: u64,
+        current_gen: u64,
+    },
+    DiscardedDeadBranchOverlap {
+        expected_epoch: u64,
+        current_epoch: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -498,14 +512,11 @@ pub fn render_run_detail(conv_dir: &Path, selector: &str) -> Result<String, Stri
         if is_err { "FAULT" } else { "OK" }
     );
     for ext in ["last.json", "stderr.log", "stdout.jsonl", "prompt.md"] {
-        if let Some(p) = files
-            .iter()
-            .find(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.ends_with(ext))
-            })
-        {
+        if let Some(p) = files.iter().find(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.ends_with(ext))
+        }) {
             let raw_bytes = fs::read(p).unwrap_or_default();
             let content = String::from_utf8_lossy(&raw_bytes);
             let scrubbed = safety::scrub(&content);
@@ -569,8 +580,22 @@ mod tests {
         let conv = tmp.path().join(sanitize_conv_id(raw_id));
         fs::create_dir_all(&conv).unwrap();
 
-        log_global_error(tmp.path(), "review", "panic", Some(raw_id), "our boom", vec![]);
-        log_global_error(tmp.path(), "review", "panic", Some("1"), "unrelated boom", vec![]);
+        log_global_error(
+            tmp.path(),
+            "review",
+            "panic",
+            Some(raw_id),
+            "our boom",
+            vec![],
+        );
+        log_global_error(
+            tmp.path(),
+            "review",
+            "panic",
+            Some("1"),
+            "unrelated boom",
+            vec![],
+        );
         log_hook(
             &conv,
             &HookEvent {

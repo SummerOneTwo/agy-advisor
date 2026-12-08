@@ -136,7 +136,11 @@ fn expand_watchdog_content(
 /// Load standing project instructions (`AGENTS.md`, `GEMINI.md`, `.agents/rules/*.md`)
 /// and layered `WATCHDOG.md` (global `$PLUGIN_DATA/WATCHDOG.md` + workspace `WATCHDOG.md`).
 /// All workspace files are canonicalized and confined strictly within `workspace_root`.
-pub fn load_context(data_dir: &Path, workspace_root: &Path, redact_globs: &GlobSet) -> LoadedContext {
+pub fn load_context(
+    data_dir: &Path,
+    workspace_root: &Path,
+    redact_globs: &GlobSet,
+) -> LoadedContext {
     let canon_ws = fs::canonicalize(workspace_root).ok();
 
     let mut project_parts: Vec<String> = Vec::new();

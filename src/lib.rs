@@ -24,7 +24,11 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Debug, Parser)]
-#[command(name = "agy-advisor", version, about = "Background read-only trajectory advisor for Antigravity")]
+#[command(
+    name = "agy-advisor",
+    version,
+    about = "Background read-only trajectory advisor for Antigravity"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
@@ -185,9 +189,7 @@ pub enum CtlCommand {
         out: Option<PathBuf>,
     },
     /// Trigger an on-demand synchronous review
-    Ask {
-        focus: Option<String>,
-    },
+    Ask { focus: Option<String> },
     /// Reset backend session, emission guard, and health circuit breaker
     Reset,
     /// Garbage-collect conversations and diag bundles inactive for >14 days

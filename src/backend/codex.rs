@@ -281,7 +281,8 @@ pub fn is_codex_project_trusted(codex_home: &Path, dir: &Path) -> Result<bool, S
     for (proj_path, entry) in projects {
         let raw_p = Path::new(proj_path);
         let cand = fs::canonicalize(raw_p).unwrap_or_else(|_| raw_p.to_path_buf());
-        let matched = cand == target || target.starts_with(&cand) || cand == dir || dir.starts_with(&cand);
+        let matched =
+            cand == target || target.starts_with(&cand) || cand == dir || dir.starts_with(&cand);
         if matched {
             let spec = (cand.components().count(), cand.as_os_str().len());
             let trusted = entry
@@ -310,7 +311,8 @@ pub fn collect_all_mcp_keys_to_disable(
     let mut keys = BTreeSet::new();
     collect_mcp_keys_from_toml(&codex_home.join("config.toml"), &mut keys)?;
 
-    let canon_ws = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let canon_ws =
+        fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let mut cur = Some(canon_ws.as_path());
     while let Some(dir) = cur {
         let cfg_path = dir.join(".codex/config.toml");
@@ -613,7 +615,9 @@ fn compute_codex_turn_usage_and_session(
         && raw_usage.input_tokens >= prev.raw_cum_input_tokens
     {
         (
-            raw_usage.input_tokens.saturating_sub(prev.raw_cum_input_tokens),
+            raw_usage
+                .input_tokens
+                .saturating_sub(prev.raw_cum_input_tokens),
             raw_usage
                 .cached_tokens
                 .saturating_sub(prev.raw_cum_cached_tokens),
@@ -631,7 +635,8 @@ fn compute_codex_turn_usage_and_session(
 
     // Estimate single-call context occupancy using observed API roundtrips (`api_turns >= 1`),
     // avoiding undercounting when multiple parallel tool calls occur in one API turn.
-    let divisor = (api_turns.max(1) as u64).min((raw_usage.readonly_tools as u64).saturating_add(1));
+    let divisor =
+        (api_turns.max(1) as u64).min((raw_usage.readonly_tools as u64).saturating_add(1));
     let est_context_tokens = delta_in / divisor;
 
     let turn_usage = ReviewUsage {
@@ -892,7 +897,10 @@ impl AdvisorBackend for CodexBackend {
         let val: toml::Value = text
             .parse()
             .map_err(|e| format!("parse {}: {e}", config_path.display()))?;
-        let model = val.get("model").and_then(|v| v.as_str()).map(str::to_string);
+        let model = val
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         let effort = val
             .get("model_reasoning_effort")
             .and_then(|v| v.as_str())
@@ -932,8 +940,8 @@ impl AdvisorBackend for CodexBackend {
         let stderr_path = run_dir.join(format!("{run_prefix}.stderr.log"));
         let last_path = run_dir.join(format!("{run_prefix}.last.json"));
 
-        if let Err(e) = create_private_file(&prompt_path)
-            .and_then(|mut f| f.write_all(req.prompt.as_bytes()))
+        if let Err(e) =
+            create_private_file(&prompt_path).and_then(|mut f| f.write_all(req.prompt.as_bytes()))
         {
             return ReviewOutcome::Failed(ReviewError {
                 run_id: run_prefix,
@@ -1118,10 +1126,7 @@ impl AdvisorBackend for CodexBackend {
                         return ReviewOutcome::Failed(ReviewError {
                             run_id: run_prefix,
                             kind: ReviewErrorKind::Timeout,
-                            message: format!(
-                                "codex timed out after {}s",
-                                req.timeout.as_secs()
-                            ),
+                            message: format!("codex timed out after {}s", req.timeout.as_secs()),
                             elapsed_ms: t0.elapsed().as_millis() as u64,
                         });
                     }
@@ -1357,8 +1362,7 @@ fn run_codex_live_canary(
     let mcp_last = canary_root.join("mcp_last.json");
 
     let run_mcp_canary = || -> Result<DoctorCheck, String> {
-        ensure_private_dir(&mcp_home)
-            .map_err(|e| format!("create temp mcp_codex_home: {e}"))?;
+        ensure_private_dir(&mcp_home).map_err(|e| format!("create temp mcp_codex_home: {e}"))?;
 
         let make_canary_mcp = || {
             let mut tbl = toml::Table::new();
@@ -1519,7 +1523,10 @@ fn run_codex_live_canary(
             checks.push(DoctorCheck {
                 name: "codex_strict_config_and_schema".into(),
                 ok: false,
-                detail: format!("failed to read MCP keys from CODEX_HOME: {}", safety::scrub(&e)),
+                detail: format!(
+                    "failed to read MCP keys from CODEX_HOME: {}",
+                    safety::scrub(&e)
+                ),
             });
             return checks;
         }

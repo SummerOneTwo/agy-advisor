@@ -7,10 +7,7 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
-use crate::backend::{
-    AdvisorBackend, HostEnv, ReviewOutcome, ReviewRequest,
-    codex::CodexBackend,
-};
+use crate::backend::{AdvisorBackend, HostEnv, ReviewOutcome, ReviewRequest, codex::CodexBackend};
 use crate::config::{Config, SessionMode, ensure_private_dir, resolve_data_dir, user_home_dir};
 use crate::safety;
 use crate::state::proc_start_time_secs;
@@ -97,9 +94,8 @@ fn probe_detached_setsid_survival() -> Result<String, String> {
 /// Phase 0 Probe 2: Live Codex persistent-session roundtrip (`exec` -> `resume` -> `delete --force`)
 /// in an isolated RAII TempDir, respecting user `advisor.toml` settings (`backends.codex.bin`).
 fn probe_codex_persistent_roundtrip(data_dir: &Path) -> Result<String, String> {
-    let probe_root = TempDirGuard(
-        env::temp_dir().join(format!("agy-probe-codex-{}", Uuid::new_v4().simple())),
-    );
+    let probe_root =
+        TempDirGuard(env::temp_dir().join(format!("agy-probe-codex-{}", Uuid::new_v4().simple())));
     let ws = probe_root.0.join("ws");
     let conv_dir = probe_root.0.join("conv");
     ensure_private_dir(&ws).map_err(|e| format!("create ws: {e}"))?;
@@ -164,7 +160,10 @@ fn probe_codex_persistent_roundtrip(data_dir: &Path) -> Result<String, String> {
             r2.elapsed_ms,
             safety::truncate_utf8(&sess1.session_id, 8)
         )),
-        ReviewOutcome::Failed(e) => Err(format!("Turn 2 resume failed ({:?}): {}", e.kind, e.message)),
+        ReviewOutcome::Failed(e) => Err(format!(
+            "Turn 2 resume failed ({:?}): {}",
+            e.kind, e.message
+        )),
         ReviewOutcome::Preempted { .. } => Err("Turn 2 resume unexpectedly preempted".into()),
     }
 }

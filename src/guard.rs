@@ -109,8 +109,8 @@ impl AdvisorEmissionGuard {
         let bytes =
             serde_json::to_vec_pretty(self).map_err(|e| format!("serialize guard.json: {e}"))?;
         {
-            let mut f = create_private_file(&tmp)
-                .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+            let mut f =
+                create_private_file(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
             f.write_all(&bytes)
                 .map_err(|e| format!("write {}: {e}", tmp.display()))?;
             f.sync_all()

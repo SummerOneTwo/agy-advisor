@@ -36,10 +36,7 @@ pub fn match_or_clamp_effort(requested: &str, supported: &[String]) -> (String, 
         return (req_trim.to_string(), None);
     }
 
-    if let Some(exact) = supported
-        .iter()
-        .find(|s| s.eq_ignore_ascii_case(req_trim))
-    {
+    if let Some(exact) = supported.iter().find(|s| s.eq_ignore_ascii_case(req_trim)) {
         return (exact.clone(), None);
     }
 
@@ -133,22 +130,26 @@ pub fn resolve_for_backend(
                 "session".to_string(),
                 sess_pref.is_some_and(|p| p.allow_unlisted),
             ),
-            TierSetting::ExplicitInherit => (defaults.model.clone(), "inherit (session)".to_string(), true),
+            TierSetting::ExplicitInherit => (
+                defaults.model.clone(),
+                "inherit (session)".to_string(),
+                true,
+            ),
             TierSetting::Unset => match parse_tier_setting(ws_model.as_ref()) {
                 TierSetting::Value(m) => (
                     Some(m),
                     "workspace".to_string(),
                     ws_unlisted.unwrap_or(false),
                 ),
-                TierSetting::ExplicitInherit => {
-                    (defaults.model.clone(), "inherit (workspace)".to_string(), true)
-                }
+                TierSetting::ExplicitInherit => (
+                    defaults.model.clone(),
+                    "inherit (workspace)".to_string(),
+                    true,
+                ),
                 TierSetting::Unset => match parse_tier_setting(gl_model.as_ref()) {
-                    TierSetting::Value(m) => (
-                        Some(m),
-                        "global".to_string(),
-                        gl_unlisted.unwrap_or(false),
-                    ),
+                    TierSetting::Value(m) => {
+                        (Some(m), "global".to_string(), gl_unlisted.unwrap_or(false))
+                    }
                     TierSetting::ExplicitInherit | TierSetting::Unset => {
                         (defaults.model.clone(), "inherit".to_string(), true)
                     }

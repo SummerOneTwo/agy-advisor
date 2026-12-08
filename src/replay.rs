@@ -116,8 +116,8 @@ pub fn run_replay(
         return Ok(());
     }
 
-    let tr_path = transcript_opt
-        .ok_or_else(|| "pass --transcript <path> or --scan-all-local".to_string())?;
+    let tr_path =
+        transcript_opt.ok_or_else(|| "pass --transcript <path> or --scan-all-local".to_string())?;
     if !tr_path.is_file() {
         return Err(format!("transcript not found: {}", tr_path.display()));
     }

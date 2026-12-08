@@ -30,7 +30,11 @@ fn install_and_uninstall_in_isolated_tempdir_writes_valid_flat_hooks_and_manifes
     let data_dir = tmp.path().join("data");
     let codex_home = tmp.path().join("codex_home");
     fs::create_dir_all(&codex_home).unwrap();
-    fs::write(codex_home.join("agy-advisor.config.toml"), "sandbox_mode = \"read-only\"\n").unwrap();
+    fs::write(
+        codex_home.join("agy-advisor.config.toml"),
+        "sandbox_mode = \"read-only\"\n",
+    )
+    .unwrap();
 
     let (ok, stdout, stderr) = run_cmd(
         &[
@@ -56,7 +60,9 @@ fn install_and_uninstall_in_isolated_tempdir_writes_valid_flat_hooks_and_manifes
     let hj: Value =
         serde_json::from_str(&fs::read_to_string(plugin_dir.join("hooks.json")).unwrap()).unwrap();
     for ev in ["PreInvocation", "PostInvocation", "Stop"] {
-        let arr = hj["agy-advisor"][ev].as_array().expect("flat array expected");
+        let arr = hj["agy-advisor"][ev]
+            .as_array()
+            .expect("flat array expected");
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["type"], "command");
         assert!(arr[0].get("matcher").is_none());
@@ -147,7 +153,15 @@ fn ctl_lifecycle_logs_dump_raw_and_scrubbed_diag_bundle() {
     assert!(out.contains("pure_chat_zero_wait"));
 
     let (ok, out, err) = run_cmd(
-        &["ctl", "--data-dir", data_str, "--latest", "logs", "--run", "last-err"],
+        &[
+            "ctl",
+            "--data-dir",
+            data_str,
+            "--latest",
+            "logs",
+            "--run",
+            "last-err",
+        ],
         &[],
     );
     assert!(ok, "ctl logs --run last-err failed: {err}");
@@ -156,7 +170,14 @@ fn ctl_lifecycle_logs_dump_raw_and_scrubbed_diag_bundle() {
 
     // `ctl --latest model` & `effort` & `dump raw`
     let (ok, _, err) = run_cmd(
-        &["ctl", "--data-dir", data_str, "--latest", "model", "script/mock-v1"],
+        &[
+            "ctl",
+            "--data-dir",
+            data_str,
+            "--latest",
+            "model",
+            "script/mock-v1",
+        ],
         &[],
     );
     assert!(ok, "ctl model failed: {err}");
@@ -186,8 +207,7 @@ fn ctl_lifecycle_logs_dump_raw_and_scrubbed_diag_bundle() {
         &[],
     );
     assert!(ok, "ctl diag failed: {err}");
-    let exported_err =
-        fs::read_to_string(diag_out.join("run/000001-999.err.stderr.log")).unwrap();
+    let exported_err = fs::read_to_string(diag_out.join("run/000001-999.err.stderr.log")).unwrap();
     assert!(!exported_err.contains("sk-proj-99998888"));
     assert!(exported_err.contains("[REDACTED:"));
 
@@ -215,7 +235,12 @@ fn replay_dry_render_succeeds_on_fixture_transcript() {
     )
     .unwrap();
     let (ok, out, err) = run_cmd(
-        &["replay", "--transcript", tr.to_str().unwrap(), "--dry-render"],
+        &[
+            "replay",
+            "--transcript",
+            tr.to_str().unwrap(),
+            "--dry-render",
+        ],
         &[],
     );
     assert!(ok, "replay --dry-render failed: {err}");
@@ -267,7 +292,11 @@ fn cli_help_version_install_disabled_uninstall_guard_and_empty_conv() {
     // Uninstall MUST refuse a directory that lacks a valid agy-advisor plugin.json marker
     let foreign_dir = tmp.path().join("not_advisor_plugin");
     fs::create_dir_all(&foreign_dir).unwrap();
-    fs::write(foreign_dir.join("plugin.json"), r#"{"name":"other-plugin"}"#).unwrap();
+    fs::write(
+        foreign_dir.join("plugin.json"),
+        r#"{"name":"other-plugin"}"#,
+    )
+    .unwrap();
     let (ok_u, _, _) = run_cmd(
         &[
             "uninstall",
@@ -283,7 +312,14 @@ fn cli_help_version_install_disabled_uninstall_guard_and_empty_conv() {
 
     // Empty `--conv ""` must be rejected cleanly
     let (ok_c, _, _) = run_cmd(
-        &["ctl", "--data-dir", data_dir.to_str().unwrap(), "--conv", "   ", "status"],
+        &[
+            "ctl",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--conv",
+            "   ",
+            "status",
+        ],
         &[],
     );
     assert!(!ok_c, "empty --conv must fail");
@@ -334,7 +370,15 @@ fn ctl_diag_scrubs_env_jwt_binary_filters_global_errors_and_dump_raw_works_witho
 
     // `ctl dump raw` MUST still display run/ files even though advisor.jsonl does not exist yet
     let (ok_dump, out_dump, err_dump) = run_cmd(
-        &["ctl", "--data-dir", data_str, "--conv", conv_id, "dump", "raw"],
+        &[
+            "ctl",
+            "--data-dir",
+            data_str,
+            "--conv",
+            conv_id,
+            "dump",
+            "raw",
+        ],
         &[],
     );
     assert!(ok_dump, "ctl dump raw failed: {err_dump}");
@@ -412,7 +456,14 @@ fn ctl_gc_respects_active_env_conv_skips_symlinks_and_removes_expired_dirs() {
     std::thread::sleep(std::time::Duration::from_millis(25));
 
     let (ok, out, err) = run_cmd(
-        &["ctl", "--data-dir", data.to_str().unwrap(), "gc", "--days", "0"],
+        &[
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "gc",
+            "--days",
+            "0",
+        ],
         &[("ANTIGRAVITY_CONVERSATION_ID", active_id)],
     );
     assert!(ok, "ctl gc failed: {err}");
@@ -420,17 +471,29 @@ fn ctl_gc_respects_active_env_conv_skips_symlinks_and_removes_expired_dirs() {
         out.contains("removed 1 conversation(s) and 1 diag bundle(s)"),
         "unexpected gc out: {out}"
     );
-    assert!(active_dir.exists(), "active env conversation must be spared");
-    assert!(!expired_dir.exists(), "expired inactive conversation should be removed");
+    assert!(
+        active_dir.exists(),
+        "active env conversation must be spared"
+    );
+    assert!(
+        !expired_dir.exists(),
+        "expired inactive conversation should be removed"
+    );
     assert!(!old_diag.exists(), "expired diag bundle should be removed");
-    assert!(victim_dir.exists(), "symlink target must NEVER be touched or deleted");
+    assert!(
+        victim_dir.exists(),
+        "symlink target must NEVER be touched or deleted"
+    );
 
     // Verify throttled auto-GC runs once, writes .last_gc_ms, and skips immediate second invocation
     let first = agy_advisor::ctl::maybe_run_auto_gc(&data, 14, active_id);
     assert!(first.is_some());
     assert!(data.join(".last_gc_ms").is_file());
     let second = agy_advisor::ctl::maybe_run_auto_gc(&data, 14, active_id);
-    assert!(second.is_none(), "auto-GC must throttle within 12h interval");
+    assert!(
+        second.is_none(),
+        "auto-GC must throttle within 12h interval"
+    );
 }
 
 #[test]

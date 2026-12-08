@@ -316,7 +316,9 @@ mod tests {
             return;
         }
         // Create 1,200 untracked files with long names (~90 KiB of porcelain output > OS pipe buffer)
-        let dir = tmp.path().join("many_files_dir_with_a_reasonably_long_prefix_name");
+        let dir = tmp
+            .path()
+            .join("many_files_dir_with_a_reasonably_long_prefix_name");
         fs::create_dir_all(&dir).unwrap();
         for i in 0..1200 {
             let fname = format!("file_{i:04}_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt");

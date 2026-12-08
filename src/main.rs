@@ -99,9 +99,7 @@ fn main() -> ExitCode {
                 println!("{{}}");
                 ExitCode::SUCCESS
             } else {
-                if review_mode
-                    && let Some(cid) = conv_id_arg.as_deref()
-                {
+                if review_mode && let Some(cid) = conv_id_arg.as_deref() {
                     let conv_dir = state::conversation_dir(&data_dir, cid);
                     obs::log_reviewer(
                         &conv_dir,
@@ -137,9 +135,7 @@ fn main() -> ExitCode {
                 &msg,
                 Vec::new(),
             );
-            if review_mode
-                && let Some(cid) = conv_id_arg.as_deref()
-            {
+            if review_mode && let Some(cid) = conv_id_arg.as_deref() {
                 let conv_dir = state::conversation_dir(&data_dir, cid);
                 obs::log_reviewer(
                     &conv_dir,
