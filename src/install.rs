@@ -356,10 +356,34 @@ pub fn run_uninstall(
     data_dir_opt: Option<&Path>,
     purge_data: bool,
 ) -> Result<(), String> {
+    let custom_plugin_dir = plugin_dir_opt.is_some();
     let plugin_dir = plugin_dir_opt
         .map(PathBuf::from)
         .unwrap_or_else(default_plugin_dir);
-    let data_dir = resolve_data_dir(data_dir_opt);
+
+    // Resolve data_dir BEFORE deleting plugin_dir (so we can read `<plugin_dir>/.data_dir`!).
+    // When `--plugin-dir` is custom and `--data-dir` was omitted, NEVER fall through to the
+    // global default live data_dir on `--purge-data`.
+    let resolved_data_dir: Option<PathBuf> = if let Some(d) = data_dir_opt {
+        Some(d.to_path_buf())
+    } else if custom_plugin_dir {
+        fs::read_to_string(plugin_dir.join(".data_dir"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\0'))
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    } else {
+        Some(resolve_data_dir(None))
+    };
+
+    if purge_data && resolved_data_dir.is_none() {
+        return Err(format!(
+            "refusing to --purge-data for custom --plugin-dir {}: pass --data-dir explicitly (no valid .data_dir pointer found)",
+            plugin_dir.display()
+        ));
+    }
+
     let codex_profile = resolve_codex_home().join(CODEX_PROFILE_FILENAME);
 
     if codex_profile.exists() {
@@ -378,14 +402,16 @@ pub fn run_uninstall(
     }
 
     if purge_data {
-        if data_dir.exists() {
+        if let Some(data_dir) = resolved_data_dir
+            && data_dir.exists()
+        {
             verify_is_advisor_data_dir(&data_dir)?;
             best_effort_cleanup_all_sessions(&data_dir);
             fs::remove_dir_all(&data_dir)
                 .map_err(|e| format!("remove {}: {e}", data_dir.display()))?;
             println!("Purged data directory: {}", data_dir.display());
         }
-    } else {
+    } else if let Some(data_dir) = resolved_data_dir {
         println!(
             "Preserved data directory (pass --purge-data to remove): {}",
             data_dir.display()

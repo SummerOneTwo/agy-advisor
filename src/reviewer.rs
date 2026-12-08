@@ -215,6 +215,10 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
             }
 
             if !is_final && !final_needed {
+                if snap.in_plan_mode {
+                    exit_reason = "in_plan_mode";
+                    break;
+                }
                 if !cfg.review_pure_chat && snap.turn_substantive_tools == 0 {
                     exit_reason = "pure_chat_skipped";
                     break;
@@ -255,7 +259,7 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                 }),
             );
 
-            let failed = execute_single_review(
+            let outcome_kind = execute_single_review(
                 &conv_dir,
                 &outbox,
                 &host_env,
@@ -269,7 +273,12 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                 None,
             )?;
 
-            if failed {
+            if outcome_kind == "preempted" {
+                // Immediately release reviewer.lock so `ctl reset` / `ctl off` / Stop continuation
+                // never blocks waiting for a preempted daemon to start another backend call.
+                exit_reason = "preempted";
+                break;
+            } else if outcome_kind == "failed" {
                 transient_failures += 1;
                 thread::sleep(Duration::from_millis(if transient_failures == 1 {
                     1000
@@ -287,7 +296,10 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
 
         let never_reenter = matches!(
             exit_reason,
-            "disabled_or_unhealthy" | "missing_state" | "unfulfillable_final_boundary"
+            "disabled_or_unhealthy"
+                | "missing_state"
+                | "unfulfillable_final_boundary"
+                | "preempted"
         );
         let has_more_work = if never_reenter {
             false
@@ -312,9 +324,13 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                     && new_bytes_or_rewind
                     && matches!(
                         exit_reason,
-                        "idle_timeout" | "min_batch_steps_not_met" | "pure_chat_skipped"
+                        "idle_timeout"
+                            | "min_batch_steps_not_met"
+                            | "pure_chat_skipped"
+                            | "in_plan_mode"
                     );
                 let new_turn_work = cfg.review_mode == ReviewMode::Turn
+                    && !st.in_plan_mode
                     && allow_turn_reenter
                     && st.meta.byte_offset > st.review_cursor.byte_offset
                     && st.reviews_this_turn < cfg.max_reviews_per_turn
@@ -425,7 +441,7 @@ fn execute_single_review(
     is_final: bool,
     force_cards: bool,
     focus: Option<&str>,
-) -> Result<bool, String> {
+) -> Result<String, String> {
     let audit = execute_single_review_returning_audit(
         conv_dir,
         outbox,
@@ -439,7 +455,7 @@ fn execute_single_review(
         force_cards,
         focus,
     )?;
-    Ok(audit.outcome == "failed")
+    Ok(audit.outcome)
 }
 
 struct PreparedTurn {
@@ -710,6 +726,9 @@ fn execute_single_review_returning_audit(
         }
         for n in &plan.cards_to_enqueue {
             let _ = outbox.enqueue_card(n);
+        }
+        if !plan.cards_to_enqueue.is_empty() {
+            outbox.prune_cards(50);
         }
         if !plan.retract_ids_to_unlink.is_empty() {
             let _ = outbox.retract_by_ids(prep.expected_gen, &plan.retract_ids_to_unlink);

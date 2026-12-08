@@ -1012,6 +1012,24 @@ pub fn perform_gc(
     let all = list_all_conversations(data_dir);
     let mut stats = GcStats::default();
 
+    // Sweep any leftover `.gc-trash/` directories from previous interrupted GC runs
+    let trash_root = data_dir.join(".gc-trash");
+    if let (Ok(canon_trash), Ok(entries)) =
+        (fs::canonicalize(&trash_root), fs::read_dir(&trash_root))
+    {
+        for e in entries.flatten() {
+            if e.file_type().is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+                && fs::canonicalize(e.path())
+                    .ok()
+                    .and_then(|c| c.parent().map(Path::to_path_buf))
+                    .as_ref()
+                    == Some(&canon_trash)
+            {
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
+    }
+
     for entry in all {
         if entry.mtime_ms >= cutoff_ms {
             continue;
@@ -1036,7 +1054,10 @@ pub fn perform_gc(
             continue;
         };
 
-        let to_cleanup = {
+        // Atomically rename the expired conversation directory into `.gc-trash/` BEFORE releasing
+        // locks or running slow `end_session()` calls, so a concurrent Hook resuming the same
+        // conversation creates a fresh directory cleanly and is NEVER wiped by `remove_dir_all`!
+        let staged = {
             let Ok(_slock) = StateLockGuard::acquire(&entry.dir, Duration::from_millis(200)) else {
                 continue;
             };
@@ -1046,7 +1067,7 @@ pub fn perform_gc(
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
+                .unwrap_or(u64::MAX);
             if fresh_mtime >= cutoff_ms {
                 continue;
             }
@@ -1054,14 +1075,32 @@ pub fn perform_gc(
                 Ok(Some(s)) => s,
                 _ => continue,
             };
-            let _ = fs::remove_file(&state_path);
+            if ensure_private_dir(&trash_root).is_err() {
+                continue;
+            }
+            let trash_dir = trash_root.join(format!("{dir_name}-{}-{}", std::process::id(), now_ms()));
+            #[cfg(unix)]
+            let renamed_ok = fs::rename(&entry.dir, &trash_dir).is_ok();
+            #[cfg(not(unix))]
+            let renamed_ok = false;
+
             (
+                renamed_ok,
+                trash_dir,
                 current_workspace_for_state(Some(&st)),
                 [st.backend_session, st.session_to_cleanup],
             )
         };
 
-        let (ws, sessions) = to_cleanup;
+        let (renamed_ok, trash_dir, ws, sessions) = staged;
+        drop(rev_lock);
+
+        #[cfg(not(unix))]
+        let renamed_ok = renamed_ok || fs::rename(&entry.dir, &trash_dir).is_ok();
+        if !renamed_ok {
+            continue;
+        }
+
         let loaded = Config::load(data_dir, Some(&ws));
         let env_ctx = HostEnv {
             data_dir: data_dir.to_path_buf(),
@@ -1073,8 +1112,7 @@ pub fn perform_gc(
                 be.end_session(&env_ctx, &sess);
             }
         }
-        drop(rev_lock);
-        if fs::remove_dir_all(&entry.dir).is_ok() {
+        if fs::remove_dir_all(&trash_dir).is_ok() {
             stats.removed_convs += 1;
         }
     }

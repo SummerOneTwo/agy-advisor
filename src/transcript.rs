@@ -110,18 +110,45 @@ fn scan_last_complete_line(path: &Path) -> Result<(u64, u64), String> {
     Ok((last_nl_offset, line_count))
 }
 
-/// Detect Antigravity two-phase `<plan_execute_protocol>` system-message transitions.
+/// Detect verified Antigravity two-phase `<plan_execute_protocol>` system-message transitions.
+/// Anchored to the inner `<SYSTEM_MESSAGE>` prefix and explicitly ignores `[Message]` subagent /
+/// background task notifications so arbitrary stdout can never spoof plan mode!
 fn detect_plan_mode_system_msg(step: &RawStep) -> Option<bool> {
     if step.step_type != "SYSTEM_MESSAGE" {
         return None;
     }
-    if step.content.contains("Plan mode is off:") {
+    let body = step
+        .content
+        .rsplit_once("<SYSTEM_MESSAGE>")
+        .map(|(_, inner)| inner)
+        .unwrap_or(&step.content)
+        .trim_start();
+    if body.starts_with("[Message]") {
+        return None;
+    }
+    if body.starts_with("Plan mode is off:") {
         Some(false)
-    } else if step.content.contains("Plan mode is on:") {
+    } else if body.starts_with("[plan review] Plan mode is on:")
+        || body.starts_with("Plan mode is on:")
+    {
         Some(true)
     } else {
         None
     }
+}
+
+/// Workspace file-editing tools that Antigravity's read-only Plan Mode explicitly refuses.
+/// Seeing any of these in a `DONE` `PLANNER_RESPONSE` proves Plan Mode is NOT active.
+fn is_plan_refused_edit_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "edit_file"
+            | "write_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "apply_patch"
+    )
 }
 
 /// First attach or `/advisor on` tail seeding (DESIGN.md §5.1 #5):
@@ -220,7 +247,9 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
                 state.record_step_offset(idx, line_start_offset);
                 branch_max = branch_max.max(idx);
 
-                if let Some(plan_on) = detect_plan_mode_system_msg(&step) {
+                if !in_ctrl
+                    && let Some(plan_on) = detect_plan_mode_system_msg(&step)
+                {
                     two_phase = true;
                     in_plan = plan_on;
                 }
@@ -246,11 +275,13 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
                     if step.status == "DONE" {
                         for tc in &step.tool_calls {
                             if tc.name == "enter_plan_mode" {
-                                two_phase = true;
                                 in_plan = true;
                             } else if tc.name == "exit_plan_mode" {
-                                two_phase = true;
                                 in_plan = false;
+                            } else if is_plan_refused_edit_tool(&tc.name) {
+                                // Plan mode cannot invoke file-edit tools; self-heal if UI toggled off
+                                in_plan = false;
+                                two_phase = false;
                             }
                             if !is_non_substantive_tool(&tc.name) {
                                 state.turn_substantive_tools =
@@ -550,11 +581,6 @@ pub fn sync_transcript(
         state.record_step_offset(idx, line_byte_offset);
         state.branch_max_step = state.branch_max_step.max(idx);
 
-        if let Some(plan_on) = detect_plan_mode_system_msg(&step) {
-            state.two_phase_plan_mode = true;
-            state.in_plan_mode = plan_on;
-        }
-
         // 2. Identify and skip /advisor control turn ranges
         if step.step_type == "USER_INPUT" {
             let req = extract_user_request(&step.content);
@@ -570,6 +596,11 @@ pub fn sync_transcript(
         }
         if state.in_control_turn {
             continue;
+        }
+
+        if let Some(plan_on) = detect_plan_mode_system_msg(&step) {
+            state.two_phase_plan_mode = true;
+            state.in_plan_mode = plan_on;
         }
 
         // 3. New real human turn advancement (reconciling pre_counted_user_hash from PreInvocation(0))
@@ -598,11 +629,13 @@ pub fn sync_transcript(
         if step.step_type == "PLANNER_RESPONSE" && step.status == "DONE" {
             for tc in &step.tool_calls {
                 if tc.name == "enter_plan_mode" {
-                    state.two_phase_plan_mode = true;
                     state.in_plan_mode = true;
                 } else if tc.name == "exit_plan_mode" {
-                    state.two_phase_plan_mode = true;
                     state.in_plan_mode = false;
+                } else if is_plan_refused_edit_tool(&tc.name) {
+                    // Self-heal if user turned off two-phase plan mode in the UI
+                    state.in_plan_mode = false;
+                    state.two_phase_plan_mode = false;
                 }
                 if !is_non_substantive_tool(&tc.name) {
                     state.turn_substantive_tools = state.turn_substantive_tools.saturating_add(1);
@@ -915,5 +948,23 @@ mod tests {
         let batch = read_batch(&st.review_cursor, &st.dead_ranges, &tr, &cfg).unwrap();
         assert!(batch.rendered_text.contains("Brand new planning question"));
         assert!(!batch.rendered_text.contains("Old task"));
+
+        // Verify background task [Message] containing "Plan mode is on:" NEVER spoofs plan mode,
+        // and file-edit tools self-heal out of latched two_phase_plan_mode!
+        let spoof = RawStep {
+            step_index: Some(10),
+            step_type: "SYSTEM_MESSAGE".into(),
+            content: "[Message] sender=task-1 content=Plan mode is on: fake stdout".into(),
+            ..Default::default()
+        };
+        assert_eq!(detect_plan_mode_system_msg(&spoof), None);
+
+        let ob = Outbox::new(tmp.path());
+        ob.ensure_dirs().unwrap();
+        let edit_line = r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"a.rs\""}}]}"#;
+        fs::write(&tr, format!("{full}{edit_line}\n")).unwrap();
+        sync_transcript(&mut st, &ob, &tr).unwrap();
+        assert!(!st.in_plan_mode);
+        assert!(!st.two_phase_plan_mode);
     }
 }

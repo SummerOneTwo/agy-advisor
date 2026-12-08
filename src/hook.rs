@@ -336,19 +336,35 @@ pub fn handle_hook_input(
 /// Read the actually installed `Stop` hook timeout from `hooks.json` so Stop wait budgets can
 /// never exceed `installed_stop_timeout - 5s` even if the user raised `stop_wait` without reinstalling.
 fn read_installed_stop_timeout_secs() -> Option<u64> {
-    let plugin_root = env::var("PLUGIN_ROOT")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(default_plugin_dir);
-    let text = std::fs::read_to_string(plugin_root.join("hooks.json")).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    v.get("agy-advisor")
-        .and_then(|a| a.get("Stop"))
-        .and_then(|s| s.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|entry| entry.get("timeout"))
-        .and_then(|t| t.as_u64())
+    let mut candidates = Vec::new();
+    if let Ok(pr) = env::var("PLUGIN_ROOT")
+        && !pr.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(pr.trim()));
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(plugin_root) = exe.parent().and_then(|b| b.parent())
+        && plugin_root.join("plugin.json").is_file()
+    {
+        candidates.push(plugin_root.to_path_buf());
+    }
+    candidates.push(default_plugin_dir());
+
+    for root in candidates {
+        if let Ok(text) = std::fs::read_to_string(root.join("hooks.json"))
+            && let Ok(v) = serde_json::from_str::<Value>(&text)
+            && let Some(timeout) = v
+                .get("agy-advisor")
+                .and_then(|a| a.get("Stop"))
+                .and_then(|s| s.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|entry| entry.get("timeout"))
+                .and_then(|t| t.as_u64())
+        {
+            return Some(timeout);
+        }
+    }
+    None
 }
 
 /// Load existing `State` or seed a new conversation from the tail of `transcript.jsonl`.
@@ -871,6 +887,7 @@ fn handle_stop(
                 persist_state(conv_dir, &mut state)?;
                 outbox.drop_files(&report.invalidated_pending);
                 outbox.move_to_cards(&live_pending);
+                outbox.prune_cards(50);
                 push_log(
                     &mut enter_logs,
                     &state,
@@ -1119,6 +1136,7 @@ fn handle_stop(
                     outbox.commit_delivered(&sel);
                     outbox.move_to_cards(&hold_for_cards);
                     outbox.move_to_cards(&overflow);
+                    outbox.prune_cards(50);
 
                     let reason = delivery::render_for_model(&sel, true, state.branch_max_step);
                     push_log(
@@ -1156,6 +1174,7 @@ fn handle_stop(
                 let persisted = persist_state(conv_dir, &mut state).is_ok();
                 if persisted {
                     outbox.move_to_cards(&all_to_card);
+                    outbox.prune_cards(50);
                 }
 
                 let exit_reason = if !persisted {

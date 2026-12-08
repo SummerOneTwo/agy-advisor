@@ -282,8 +282,25 @@ impl Outbox {
         Self::prune_json_dir_by_mtime(&self.delivered_dir, keep_max);
     }
 
+    /// Cap `cards/` under `state.lock` while strictly preserving higher-severity notes:
+    /// evicts lowest-severity / oldest cards (`severity ASC, created_at_ms ASC, seq ASC`)
+    /// so `Nit`s can NEVER evict undelivered `Concern` or `Blocker` cards!
     pub fn prune_cards(&self, keep_max: usize) {
-        Self::prune_json_dir_by_mtime(&self.cards_dir, keep_max);
+        let mut cards = self.list_cards();
+        if cards.len() <= keep_max {
+            return;
+        }
+        cards.sort_by(|a, b| {
+            a.note
+                .severity
+                .cmp(&b.note.severity)
+                .then_with(|| a.note.created_at_ms.cmp(&b.note.created_at_ms))
+                .then_with(|| a.note.seq.cmp(&b.note.seq))
+        });
+        let to_remove = cards.len() - keep_max;
+        for item in cards.into_iter().take(to_remove) {
+            let _ = fs::remove_file(&item.path);
+        }
     }
 
     fn prune_json_dir_by_mtime(dir: &Path, keep_max: usize) {
@@ -409,5 +426,17 @@ mod tests {
         ob.commit_delivered(&fresh);
         assert!(ob.list_cards().is_empty());
         assert_eq!(ob.list_delivered().len(), 2);
+
+        // prune_cards MUST evict Nit cards before older Blocker/Concern cards!
+        let old_blocker = Outbox::make_note(&mut st, 0, 1, Severity::Blocker, "keep blocker".into(), true);
+        let new_nit1 = Outbox::make_note(&mut st, 0, 2, Severity::Nit, "drop nit 1".into(), true);
+        let new_nit2 = Outbox::make_note(&mut st, 0, 3, Severity::Nit, "drop nit 2".into(), true);
+        ob.enqueue_card(&old_blocker).unwrap();
+        ob.enqueue_card(&new_nit1).unwrap();
+        ob.enqueue_card(&new_nit2).unwrap();
+        ob.prune_cards(1);
+        let remaining = ob.list_cards();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].note.id, old_blocker.id);
     }
 }

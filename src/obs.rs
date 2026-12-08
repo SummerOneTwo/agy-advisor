@@ -273,9 +273,7 @@ pub fn prune_runs_and_delivered(
         }
     }
 
-    let ob = Outbox::new(conv_dir);
-    ob.prune_delivered(keep_delivered);
-    ob.prune_cards(50);
+    Outbox::new(conv_dir).prune_delivered(keep_delivered);
 }
 
 #[derive(Debug)]

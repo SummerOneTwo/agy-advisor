@@ -374,6 +374,9 @@ fn sanitize_workspace_overlay(
         }
     }
 
+    // Prevent untrusted workspace config from controlling global data GC retention
+    tbl.remove("gc_days");
+
     if let Some(backends) = tbl.get_mut("backends").and_then(|v| v.as_table_mut()) {
         for (_name, bval) in backends.iter_mut() {
             if let Some(btbl) = bval.as_table_mut() {
@@ -595,9 +598,9 @@ pub fn resolve_data_dir_with(
     for ptr in pointer_files {
         if let Ok(raw) = fs::read_to_string(ptr) {
             let trimmed = raw.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && !trimmed.contains('\n') && !trimmed.contains('\0') {
                 let p = PathBuf::from(trimmed);
-                if p.is_dir() || p.parent().is_some_and(|par| par.is_dir()) {
+                if p.is_absolute() && (p.is_dir() || p.parent().is_some_and(|par| par.is_dir())) {
                     return p;
                 }
             }
@@ -639,14 +642,27 @@ pub fn resolve_data_dir(override_dir: Option<&Path>) -> PathBuf {
     )
 }
 
-/// Record the active `data_dir` path inside `<plugin_dir>/.data_dir` so external CLI invocations
-/// outside Antigravity's hook / `run_command` environment resolve the exact same `PLUGIN_DATA`.
+/// Record the active `data_dir` path inside `<plugin_dir>/.data_dir` (always absolutized and
+/// control-char checked) so external CLI invocations outside Antigravity's hook / `run_command`
+/// environment resolve the exact same `PLUGIN_DATA`.
 pub fn record_plugin_data_pointer(plugin_dir: &Path, data_dir: &Path) {
     if !plugin_dir.join("plugin.json").is_file() {
         return;
     }
+    let abs = if data_dir.is_absolute() {
+        data_dir.to_path_buf()
+    } else {
+        match env::current_dir() {
+            Ok(cwd) => cwd.join(data_dir),
+            Err(_) => return,
+        }
+    };
+    let abs_str = abs.to_string_lossy();
+    if abs_str.contains('\n') || abs_str.contains('\r') || abs_str.contains('\0') {
+        return;
+    }
     let ptr_path = plugin_dir.join(".data_dir");
-    let desired = format!("{}\n", data_dir.to_string_lossy());
+    let desired = format!("{abs_str}\n");
     if fs::read_to_string(&ptr_path).ok().as_deref() == Some(desired.as_str()) {
         return;
     }

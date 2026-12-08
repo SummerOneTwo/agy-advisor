@@ -190,9 +190,9 @@ pub enum CtlCommand {
     },
     /// Reset backend session, emission guard, and health circuit breaker
     Reset,
-    /// Garbage-collect conversations inactive for >30 days
+    /// Garbage-collect conversations and diag bundles inactive for >14 days
     Gc {
-        #[arg(long, default_value_t = 30)]
+        #[arg(long, default_value_t = 14)]
         days: u64,
     },
 }

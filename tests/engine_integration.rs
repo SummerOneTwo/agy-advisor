@@ -826,3 +826,80 @@ fn two_phase_plan_mode_skips_wip_spawn_and_returns_zero_wait_on_stop() {
     assert!(hook_log.contains("plan_mode_zero_wait"));
     assert!(!conv_dir.join("advisor.jsonl").exists());
 }
+
+#[test]
+fn ctl_reset_preempts_active_reviewer_without_lock_timeout() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        "backend = \"script\"\nreview_interval = 1\nmin_batch_steps = 1\n",
+    )
+    .unwrap();
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        r#"{"responses":[{"delay_ms":6000,"notes":[{"severity":"nit","note":"slow"}]}]}"#,
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    let conv_id = "conv-ctl-reset-preempt";
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Run reset test"
+        }),
+    );
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nRun reset test\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"a.rs\""}}]}"#,
+        ],
+    );
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "post-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 1,
+            "lastUserInput": "Run reset test"
+        }),
+    );
+
+    // Wait briefly so reviewer enters the 6s scripted review, then run `ctl reset`!
+    thread::sleep(Duration::from_millis(250));
+    let t0 = Instant::now();
+    let out = Command::new(bin_path())
+        .args(["ctl", "--data-dir", data.to_str().unwrap(), "--conv", conv_id, "reset"])
+        .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ctl reset failed during active review: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "ctl reset should preempt promptly, took {:?}",
+        t0.elapsed()
+    );
+    wait_until_reviewer_idle(&data, conv_id, Duration::from_secs(4));
+}

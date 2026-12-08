@@ -251,18 +251,16 @@ fn collect_mcp_keys_from_toml(path: &Path, keys: &mut BTreeSet<String>) -> Resul
         .map_err(|e| format!("parse {} for MCP isolation: {e}", path.display()))?;
     if let Some(mcp_tbl) = val.get("mcp_servers").and_then(|v| v.as_table()) {
         for k in mcp_tbl.keys() {
-            if !k.is_empty() {
-                keys.insert(k.clone());
-            }
+            keys.insert(k.clone());
         }
     }
     Ok(())
 }
 
 /// Check whether `dir` (or its canonicalized path) is trusted under `[projects.<path>]`
-/// in `$CODEX_HOME/config.toml`, using the MOST-SPECIFIC matching path so a child
-/// `trust_level = "untrusted"` overrides a parent `trust_level = "trusted"`.
-/// Fails CLOSED (`Err`) if an existing `$CODEX_HOME/config.toml` cannot be read or parsed.
+/// in `$CODEX_HOME/config.toml`, using the MOST-SPECIFIC matching path in a unified canonical
+/// coordinate space so macOS `/var` <-> `/private/var` never mis-ranks child `"untrusted"` vs
+/// parent `"trusted"`. Fails CLOSED (`Err`) on unreadable/malformed `config.toml`.
 pub fn is_codex_project_trusted(codex_home: &Path, dir: &Path) -> Result<bool, String> {
     let cfg_path = codex_home.join("config.toml");
     if !cfg_path.is_file() {
@@ -282,17 +280,10 @@ pub fn is_codex_project_trusted(codex_home: &Path, dir: &Path) -> Result<bool, S
 
     for (proj_path, entry) in projects {
         let raw_p = Path::new(proj_path);
-        let specificity = if dir == raw_p || dir.starts_with(raw_p) {
-            Some((raw_p.components().count(), proj_path.len()))
-        } else if let Ok(canon_p) = fs::canonicalize(raw_p)
-            && (canon_p == target || target.starts_with(&canon_p))
-        {
-            Some((canon_p.components().count(), canon_p.as_os_str().len()))
-        } else {
-            None
-        };
-
-        if let Some(spec) = specificity {
+        let cand = fs::canonicalize(raw_p).unwrap_or_else(|_| raw_p.to_path_buf());
+        let matched = cand == target || target.starts_with(&cand) || cand == dir || dir.starts_with(&cand);
+        if matched {
+            let spec = (cand.components().count(), cand.as_os_str().len());
             let trusted = entry
                 .get("trust_level")
                 .and_then(|v| v.as_str())
@@ -306,7 +297,7 @@ pub fn is_codex_project_trusted(codex_home: &Path, dir: &Path) -> Result<bool, S
     Ok(best.is_some_and(|(_, trusted)| trusted))
 }
 
-/// Collect ALL MCP server keys (bare, dotted, scoped, spaced, etc.) to disable via a single
+/// Collect ALL MCP server keys (bare, dotted, scoped, spaced, empty, etc.) to disable via a single
 /// inline-table override `-c mcp_servers={"k1"={enabled=false},"k2"={enabled=false}}`:
 /// 1. Global `$CODEX_HOME/config.toml` `[mcp_servers]`
 /// 2. Trusted canonical workspace ancestor `<dir>/.codex/config.toml` `[mcp_servers]`
@@ -329,26 +320,21 @@ pub fn collect_all_mcp_keys_to_disable(
         cur = dir.parent();
     }
 
-    keys.retain(|k| !k.is_empty());
     Ok(keys)
 }
 
 /// Format all collected MCP keys into ONE valid single-line TOML inline-table `-c` override:
 /// `mcp_servers={"bare"={enabled=false},"com.example.db"={enabled=false},"@scope/pkg"={enabled=false}}`.
 /// Empirically verified on `codex-cli 0.174.0 --strict-config` to disable BOTH bare and
-/// non-bare (dotted/scoped/spaced) MCP keys simultaneously without profile-file validation errors.
+/// non-bare (dotted/scoped/spaced/empty) MCP keys simultaneously without profile-file validation errors.
 pub fn format_mcp_disable_inline_table(keys: &BTreeSet<String>) -> Option<String> {
     if keys.is_empty() {
         return None;
     }
     let parts: Vec<String> = keys
         .iter()
-        .filter(|k| !k.is_empty())
         .map(|k| format!("{}={{enabled=false}}", quote_toml_key(k)))
         .collect();
-    if parts.is_empty() {
-        return None;
-    }
     Some(format!("mcp_servers={{{}}}", parts.join(",")))
 }
 
@@ -373,11 +359,12 @@ pub fn detect_active_custom_provider(codex_home: &Path) -> Option<String> {
     }
 }
 
-/// Safely format a single-line TOML basic-string key (`"..."`) escaping `\`, `"`, `\n`, `\r`, `\t`,
-/// and all control characters (unlike `toml::Value::String::to_string()`, which emits multi-line
-/// `"""..."""` strings that are illegal in TOML table headers!).
+/// Safely format a single-line TOML 1.0 basic-string key (`"..."`) escaping `\`, `"`, `\n`, `\r`,
+/// `\t`, `U+007F` (DEL), and all control characters.
 fn quote_toml_key(key: &str) -> String {
-    serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string())
+    serde_json::to_string(key)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace('\u{007f}', "\\u007f")
 }
 
 /// Dynamically maintain minimal `$CODEX_HOME/agy-advisor.config.toml` (`0600`) with read-only sandbox,
@@ -508,6 +495,7 @@ fn parse_codex_debug_models(json_str: &str) -> Result<Vec<ModelInfo>, String> {
 struct StdoutStreamSummary {
     thread_id: Option<String>,
     usage: ReviewUsage,
+    api_turns: u32,
     last_agent_message: Option<String>,
     stream_error: Option<String>,
 }
@@ -551,7 +539,9 @@ fn parse_codex_stdout_jsonl(path: &Path) -> StdoutStreamSummary {
                         if let Some(txt) = item.get("text").and_then(|t| t.as_str()) {
                             sum.last_agent_message = Some(txt.to_string());
                         }
-                    } else if itype != "reasoning" && !itype.is_empty() {
+                    } else if itype == "reasoning" {
+                        sum.api_turns = sum.api_turns.saturating_add(1);
+                    } else if !itype.is_empty() {
                         sum.usage.readonly_tools = sum.usage.readonly_tools.saturating_add(1);
                     }
                 }
@@ -597,22 +587,31 @@ fn classify_codex_error(msg: &str) -> ReviewErrorKind {
 /// Convert raw thread-cumulative usage into exact per-invocation delta usage and estimate single-call
 /// context window occupancy for rotation checks so resumed threads never double-count tokens or
 /// rotate prematurely after 3 reviews.
+#[allow(clippy::too_many_arguments)]
 fn compute_codex_turn_usage_and_session(
     session_mode: SessionMode,
     prev_session: Option<SessionHandle>,
     resumed_tid: Option<&str>,
     observed_tid: Option<String>,
     raw_usage: ReviewUsage,
+    api_turns: u32,
     model: Option<String>,
     effort: Option<String>,
 ) -> (ReviewUsage, Option<SessionHandle>) {
+    let usage_present =
+        raw_usage.input_tokens > 0 || raw_usage.output_tokens > 0 || raw_usage.cached_tokens > 0;
     let matched_prev = resumed_tid.and_then(|rtid| {
-        prev_session
-            .as_ref()
-            .filter(|s| s.session_id == rtid && raw_usage.input_tokens >= s.raw_cum_input_tokens)
+        if observed_tid.as_deref().is_some_and(|o| o != rtid) {
+            return None;
+        }
+        prev_session.as_ref().filter(|s| s.session_id == rtid)
     });
 
-    let (delta_in, delta_cached, delta_out) = if let Some(prev) = matched_prev {
+    let (delta_in, delta_cached, delta_out) = if !usage_present {
+        (0, 0, 0)
+    } else if let Some(prev) = matched_prev
+        && raw_usage.input_tokens >= prev.raw_cum_input_tokens
+    {
         (
             raw_usage.input_tokens.saturating_sub(prev.raw_cum_input_tokens),
             raw_usage
@@ -630,8 +629,10 @@ fn compute_codex_turn_usage_and_session(
         )
     };
 
-    let api_calls = (raw_usage.readonly_tools as u64).saturating_add(1);
-    let est_context_tokens = delta_in / api_calls;
+    // Estimate single-call context occupancy using observed API roundtrips (`api_turns >= 1`),
+    // avoiding undercounting when multiple parallel tool calls occur in one API turn.
+    let divisor = (api_turns.max(1) as u64).min((raw_usage.readonly_tools as u64).saturating_add(1));
+    let est_context_tokens = delta_in / divisor;
 
     let turn_usage = ReviewUsage {
         input_tokens: delta_in,
@@ -645,26 +646,30 @@ fn compute_codex_turn_usage_and_session(
     } else {
         let tid = observed_tid.or_else(|| prev_session.as_ref().map(|s| s.session_id.clone()));
         tid.filter(|id| Uuid::parse_str(id).is_ok()).map(|id| {
-            let mut h = prev_session.unwrap_or_else(|| SessionHandle {
-                backend: "codex".into(),
-                session_id: id.clone(),
-                model: model.clone(),
-                effort: effort.clone(),
-                created_at_ms: now_ms(),
-                reviews: 0,
-                last_input_tokens: 0,
-                raw_cum_input_tokens: 0,
-                raw_cum_cached_tokens: 0,
-                raw_cum_output_tokens: 0,
-            });
+            let mut h = prev_session
+                .filter(|p| p.session_id == id)
+                .unwrap_or_else(|| SessionHandle {
+                    backend: "codex".into(),
+                    session_id: id.clone(),
+                    model: model.clone(),
+                    effort: effort.clone(),
+                    created_at_ms: now_ms(),
+                    reviews: 0,
+                    last_input_tokens: 0,
+                    raw_cum_input_tokens: 0,
+                    raw_cum_cached_tokens: 0,
+                    raw_cum_output_tokens: 0,
+                });
             h.session_id = id;
             h.model = model;
             h.effort = effort;
             h.reviews = h.reviews.saturating_add(1);
-            h.last_input_tokens = est_context_tokens;
-            h.raw_cum_input_tokens = raw_usage.input_tokens;
-            h.raw_cum_cached_tokens = raw_usage.cached_tokens;
-            h.raw_cum_output_tokens = raw_usage.output_tokens;
+            if usage_present {
+                h.last_input_tokens = est_context_tokens;
+                h.raw_cum_input_tokens = raw_usage.input_tokens;
+                h.raw_cum_cached_tokens = raw_usage.cached_tokens;
+                h.raw_cum_output_tokens = raw_usage.output_tokens;
+            }
             h
         })
     };
@@ -1218,6 +1223,7 @@ impl AdvisorBackend for CodexBackend {
             resumed_tid_owned.as_deref(),
             stream.thread_id,
             stream.usage,
+            stream.api_turns,
             req.model,
             req.effort,
         );
@@ -1450,11 +1456,13 @@ fn run_codex_live_canary(
             start_time_secs: proc_start_time_secs(ch.id()).unwrap_or(0),
         };
         let dl = Instant::now() + Duration::from_secs(15);
+        let mut timed_out = false;
         loop {
             match ch.try_wait() {
                 Ok(Some(_)) => break,
                 Ok(None) if Instant::now() < dl => thread::sleep(Duration::from_millis(50)),
                 _ => {
+                    timed_out = true;
                     if !safe_kill_proc_group(pr) {
                         let _ = ch.kill();
                     }
@@ -1468,12 +1476,14 @@ fn run_codex_live_canary(
         let rejected = stderr_txt.contains("Error loading config.toml")
             || stderr_txt.contains("unexpected argument")
             || stderr_txt.contains("invalid value");
-        let mcp_blocked = !mcp_marker.exists() && !rejected;
+        let mcp_blocked = !timed_out && !mcp_marker.exists() && !rejected;
         Ok(DoctorCheck {
             name: "codex_mcp_suppression_canary".into(),
             ok: mcp_blocked,
             detail: if mcp_marker.exists() {
                 "FAILURE: canary MCP server (bare or dotted key) was spawned!".into()
+            } else if timed_out {
+                "FAILURE: codex MCP canary timed out after 15s".into()
             } else if rejected {
                 format!(
                     "FAILURE: inline MCP override rejected under --strict-config: {}",
@@ -1828,6 +1838,7 @@ mod tests {
                 output_tokens: 1_127,
                 readonly_tools: 0,
             },
+            1,
             Some("acme/model-x".into()),
             Some("high".into()),
         );
@@ -1850,6 +1861,7 @@ mod tests {
                 output_tokens: 1_838,
                 readonly_tools: 0,
             },
+            1,
             Some("acme/model-x".into()),
             Some("high".into()),
         );
@@ -1860,8 +1872,8 @@ mod tests {
         assert_eq!(s2.last_input_tokens, 21_324);
         assert_eq!(s2.raw_cum_input_tokens, 40_035);
 
-        // Turn 3 (resumed with 1 read-only tool call => 2 internal API requests):
-        // cumulative 86671 in (+46636 delta across 2 API calls => ~23318 est context occupancy!)
+        // Turn 3 (resumed with 2 parallel read-only tools across 2 API turns):
+        // cumulative 86671 in (+46636 delta across 2 API turns => ~23318 est context occupancy!)
         let (u3, s3) = compute_codex_turn_usage_and_session(
             SessionMode::Persistent,
             Some(s2),
@@ -1871,8 +1883,9 @@ mod tests {
                 input_tokens: 86_671,
                 cached_tokens: 60_000,
                 output_tokens: 3_000,
-                readonly_tools: 1,
+                readonly_tools: 2,
             },
+            2,
             Some("acme/model-x".into()),
             Some("high".into()),
         );
@@ -1880,5 +1893,21 @@ mod tests {
         assert_eq!(u3.input_tokens, 46_636);
         assert_eq!(s3.last_input_tokens, 23_318);
         assert_eq!(s3.reviews, 3);
+
+        // Turn 4 (omitted usage payload): MUST preserve prior cumulative watermark!
+        let (u4, s4) = compute_codex_turn_usage_and_session(
+            SessionMode::Persistent,
+            Some(s3),
+            Some(tid),
+            Some(tid.into()),
+            ReviewUsage::default(),
+            1,
+            Some("acme/model-x".into()),
+            Some("high".into()),
+        );
+        let s4 = s4.unwrap();
+        assert_eq!(u4.input_tokens, 0);
+        assert_eq!(s4.raw_cum_input_tokens, 86_671);
+        assert_eq!(s4.last_input_tokens, 23_318);
     }
 }
