@@ -1,11 +1,15 @@
+pub mod backend;
 pub mod config;
 pub mod context;
 pub mod delivery;
 pub mod guard;
+pub mod hook;
+pub mod model;
 pub mod obs;
 pub mod outbox;
 pub mod prompt;
 pub mod render;
+pub mod reviewer;
 pub mod safety;
 pub mod state;
 pub mod transcript;
@@ -190,9 +194,10 @@ pub enum CtlCommand {
 
 pub fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Hook { .. } => {
-            println!("{{}}");
-            Ok(())
+        Commands::Hook { stage } => hook::run_hook(stage),
+        Commands::Review { conv_id, data_dir } => {
+            let dir = config::resolve_data_dir(data_dir.as_deref());
+            reviewer::run_reviewer_daemon(&dir, &conv_id)
         }
         _ => Ok(()),
     }

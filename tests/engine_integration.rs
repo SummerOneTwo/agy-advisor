@@ -1,0 +1,455 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_agy-advisor")
+}
+
+fn append_lines(path: &Path, lines: &[&str]) {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    for l in lines {
+        writeln!(f, "{l}").unwrap();
+    }
+}
+
+fn run_hook_bin(
+    data_dir: &Path,
+    script_spec: &Path,
+    stage: &str,
+    payload: &Value,
+) -> (Value, Duration) {
+    let t0 = Instant::now();
+    let mut child = Command::new(bin_path())
+        .args(["hook", stage])
+        .env("PLUGIN_DATA", data_dir)
+        .env("AGY_ADVISOR_SCRIPT_SPEC", script_spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "hook {stage} failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("invalid JSON from hook {stage}: '{stdout}' ({e})"));
+    (parsed, t0.elapsed())
+}
+
+fn wait_until_reviewer_idle(data_dir: &Path, conv_id: &str, timeout: Duration) {
+    let conv_dir = agy_advisor::state::conversation_dir(data_dir, conv_id);
+    let dl = Instant::now() + timeout;
+    while Instant::now() < dl {
+        if !agy_advisor::state::is_reviewer_running(&conv_dir) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+#[test]
+fn pure_chat_zero_tool_turn_stop_returns_immediately_with_zero_wait() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        "backend = \"script\"\nstop_wait = \"20s\"\nstop_wait_on = \"tools\"\nreview_pure_chat = false\n",
+    )
+    .unwrap();
+    let spec = tmp.path().join("spec.json");
+    fs::write(&spec, r#"{"responses":[{"delay_ms":2000,"notes":[]}]}"#).unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    let conv_id = "conv-pure-chat";
+
+    // PreInvocation(0) on empty/new transcript
+    let pre = json!({
+        "conversationId": conv_id,
+        "workspacePaths": [ws],
+        "transcriptPath": tr,
+        "cwd": ws,
+        "invocationNum": 0,
+        "lastUserInput": "What is Rust's ownership model?"
+    });
+    let (pre_out, _) = run_hook_bin(&data, &spec, "pre-invocation", &pre);
+    assert_eq!(pre_out, json!({}));
+
+    // Pure text chat turn (0 tool calls)
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nWhat is Rust's ownership model?\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Ownership ensures memory safety."}"#,
+        ],
+    );
+
+    let stop = json!({
+        "conversationId": conv_id,
+        "workspacePaths": [ws],
+        "transcriptPath": tr,
+        "cwd": ws,
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true
+    });
+    let (stop_out, elapsed) = run_hook_bin(&data, &spec, "stop", &stop);
+    assert_eq!(stop_out, json!({}));
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "pure chat Stop took too long: {elapsed:?}"
+    );
+
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let hook_log = fs::read_to_string(conv_dir.join("hook.jsonl")).unwrap();
+    assert!(hook_log.contains("pure_chat_zero_wait"));
+}
+
+#[test]
+fn end_to_end_detached_reviewer_stop_continue_and_ui_card_delivery() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        "backend = \"script\"\nstop_wait = \"5s\"\nmin_batch_steps = 1\n",
+    )
+    .unwrap();
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        r#"{
+  "responses": [
+    {
+      "delay_ms": 80,
+      "input_tokens": 1200,
+      "output_tokens": 90,
+      "readonly_tools": 1,
+      "notes": [
+        {"severity": "concern", "note": "Verify error path in src/lib.rs:42 before claiming done."}
+      ]
+    },
+    {
+      "delay_ms": 50,
+      "input_tokens": 1500,
+      "output_tokens": 30,
+      "notes": []
+    }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    let conv_id = "conv-e2e-continue";
+
+    // Start conversation (PreInvocation seeds empty file)
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Refactor parser"
+        }),
+    );
+
+    // Agent does real edit_file tool work + yields
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nRefactor parser\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/lib.rs\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Edited src/lib.rs"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done refactoring."}"#,
+        ],
+    );
+
+    // Stop spawns detached reviewer, waits for final review (~80ms), and returns decision=continue!
+    let (stop_out, _) = run_hook_bin(
+        &data,
+        &spec,
+        "stop",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }),
+    );
+    assert_eq!(stop_out["decision"], "continue");
+    assert!(
+        stop_out["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Verify error path in src/lib.rs:42")
+    );
+
+    // Continuation's first PreInvocation MUST deliver the ui_only user_markdown card!
+    let (cont_pre, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Refactor parser"
+        }),
+    );
+    let injected = &cont_pre["injectSteps"][0]["systemMessage"];
+    assert_eq!(injected["systemMessage"], "");
+    assert!(
+        injected["metadata"]["user_markdown"]
+            .as_str()
+            .unwrap()
+            .contains("**[CONCERN]**")
+    );
+
+    // Verify timeline logs contain both reviewer audit and Stop continuation reason
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let timeline = agy_advisor::obs::render_timeline(&conv_dir, &data.join("global-error.jsonl"), 50);
+    assert!(timeline.contains("continued_on_notes"));
+    assert!(timeline.contains("QueuedPending"));
+
+    wait_until_reviewer_idle(&data, conv_id, Duration::from_secs(4));
+}
+
+#[test]
+fn stop_timeout_blocks_unverified_concern_and_delivers_late_card_on_next_human_turn() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    // 1s stop_wait, while backend takes 1600ms -> Stop times out and lets user go;
+    // late review completes after Stop settles and writes into outbox/cards/!
+    fs::write(
+        data.join("advisor.toml"),
+        "backend = \"script\"\nstop_wait = \"1s\"\nmin_batch_steps = 1\n",
+    )
+    .unwrap();
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        r#"{
+  "responses": [
+    {
+      "delay_ms": 1600,
+      "notes": [
+        {"severity": "concern", "note": "Late arriving concern for next turn card."}
+      ]
+    }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    let conv_id = "conv-late-card";
+
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Check auth"
+        }),
+    );
+
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nCheck auth\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"src/auth.rs\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"auth code"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Checked auth."}"#,
+        ],
+    );
+
+    // Stop times out at 1s and allows turn to settle
+    let (stop_out, _) = run_hook_bin(
+        &data,
+        &spec,
+        "stop",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }),
+    );
+    assert_eq!(stop_out, json!({}));
+
+    // Wait for background reviewer to finish (~700ms more) and enqueue late note into cards/
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let dl = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < dl {
+        if !agy_advisor::outbox::Outbox::new(&conv_dir).list_cards().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        agy_advisor::outbox::Outbox::new(&conv_dir).list_cards().len(),
+        1,
+        "late review should land in outbox/cards/ after Stop settled"
+    );
+
+    // Next fresh human turn PreInvocation(0) flushes the card cleanly (even before USER_INPUT hits disk!)
+    let (next_pre, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Now add tests"
+        }),
+    );
+    let injected = &next_pre["injectSteps"][0]["systemMessage"];
+    assert!(
+        injected["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("Late arriving concern for next turn card.")
+    );
+    assert!(
+        injected["metadata"]["user_markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Late arriving concern for next turn card.")
+    );
+
+    wait_until_reviewer_idle(&data, conv_id, Duration::from_secs(4));
+}
+
+#[test]
+fn generation_bump_preempts_in_flight_review_and_marks_fault_run() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        "backend = \"script\"\nmin_batch_steps = 1\n",
+    )
+    .unwrap();
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        r#"{"responses":[{"delay_ms":4000,"notes":[{"severity":"nit","note":"slow"}]}]}"#,
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    let conv_id = "conv-preempt";
+
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Do work"
+        }),
+    );
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nDo work\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"a.rs\""}}]}"#,
+        ],
+    );
+
+    // PostInvocation spawns detached reviewer running the 4s scripted review
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "post-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 1,
+            "lastUserInput": "Do work"
+        }),
+    );
+
+    // Wait briefly for reviewer to enter backend.review(), then bump generation barrier!
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    thread::sleep(Duration::from_millis(250));
+    agy_advisor::state::write_generation_file(&conv_dir, 1).unwrap();
+
+    // Wait for preempted audit record to appear (well under the 4s delay!)
+    let dl = Instant::now() + Duration::from_secs(2);
+    let mut saw_preempted = false;
+    while Instant::now() < dl {
+        if let Ok(audit) = fs::read_to_string(conv_dir.join("advisor.jsonl"))
+            && audit.contains("\"outcome\":\"preempted\"")
+        {
+            saw_preempted = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    assert!(saw_preempted, "in-flight review should have been preempted by generation bump");
+
+    // Disable so reviewer exits promptly
+    if let Ok(_sl) = agy_advisor::state::StateLockGuard::acquire(&conv_dir, Duration::from_secs(1))
+        && let Ok(Some(mut st)) = agy_advisor::state::load_state(&conv_dir)
+    {
+        st.enabled_override = Some(false);
+        let _ = agy_advisor::state::persist_state(&conv_dir, &mut st);
+    }
+    wait_until_reviewer_idle(&data, conv_id, Duration::from_secs(4));
+}
