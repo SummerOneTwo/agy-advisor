@@ -705,7 +705,37 @@ pub fn proc_start_time_secs(pid: u32) -> Option<u64> {
         let start_ticks: u64 = fields.nth(18)?.parse().ok()?;
         (start_ticks > 0).then_some(start_ticks)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut exit_code: u32 = 0;
+            let alive =
+                GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code == STILL_ACTIVE as u32;
+            let zero_ft = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let (mut creation, mut exit, mut kernel, mut user) =
+                (zero_ft, zero_ft, zero_ft, zero_ft);
+            let got_times = alive
+                && GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0;
+            CloseHandle(handle);
+            if !got_times {
+                return None;
+            }
+            let ticks = ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+            (ticks > 0).then_some(ticks)
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }
