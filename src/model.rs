@@ -27,7 +27,7 @@ fn effort_rung(raw: &str) -> Option<i32> {
     }
 }
 
-/// Match or clamp `requested` against a model's published `supported` efforts list (DESIGN.md §8.2):
+/// Match or clamp `requested` against a model's published `supported` efforts list (docs/backends.md):
 /// 1. Exact case-insensitive match or `off`/`none`/`no_think` equivalence (no clamping).
 /// 2. Nearest rung on the 8-rung ladder (`0..=7`), breaking ties toward the higher rung.
 pub fn match_or_clamp_effort(requested: &str, supported: &[String]) -> (String, Option<String>) {
@@ -94,7 +94,7 @@ fn parse_tier_setting(opt: Option<&String>) -> TierSetting {
 }
 
 /// Resolve effective `(model, effort)` for `backend` across the 4-tier per-backend hierarchy
-/// (`session -> workspace -> global -> inherit`) per DESIGN.md §8.1–§8.2.
+/// (`session -> workspace -> global -> inherit`) per docs/backends.md.
 ///
 /// Explicitly setting `"inherit"` in a higher tier (e.g. `/advisor model inherit` at session tier)
 /// overrides lower tiers and resolves directly to `backend.current_defaults()`!

@@ -3,7 +3,7 @@ use crate::outbox::SelectedNote;
 use crate::safety;
 
 /// Render selected notes for the primary model wrapped in `<advisor-feedback trust="untrusted-review">`.
-/// All note text is XML-escaped (DESIGN.md §10.4).
+/// All note text is XML-escaped (docs/security.md).
 pub fn render_for_model(
     selected: &[SelectedNote],
     long_guidance: bool,

@@ -125,7 +125,7 @@ pub fn render_hooks_json(cfg: &Config) -> serde_json::Value {
     })
 }
 
-/// Render `plugin.json` using strictly the 4 official allowlist fields (DESIGN.md §16).
+/// Render `plugin.json` using strictly the 4 official allowlist fields (docs/development.md).
 pub fn render_plugin_json() -> serde_json::Value {
     json!({
         "name": "agy-advisor",

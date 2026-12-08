@@ -132,7 +132,7 @@ fn push_rewind_logs(
     }
 }
 
-/// Flush buffered `hook.jsonl` entries strictly AFTER `state.lock` has been released (DESIGN.md §5.1 #8).
+/// Flush buffered `hook.jsonl` entries strictly AFTER `state.lock` has been released (docs/lifecycle.md).
 fn flush_hook_logs(conv_dir: &Path, hook: &str, t0: Instant, logs: Vec<PendingHookLog>) {
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     let pid = std::process::id();
@@ -330,7 +330,7 @@ pub fn handle_hook_input(
     let loaded_cfg = Config::load(data_dir, Some(&ws_root));
     let cfg = &loaded_cfg.config;
 
-    // 1. `/advisor` command self-immunity short-circuit across all 3 hooks (DESIGN.md §5.1 #3)
+    // 1. `/advisor` command self-immunity short-circuit across all 3 hooks (docs/lifecycle.md)
     if is_control_command(&input.last_user_input) {
         if conv_dir.exists() {
             let st = load_state(&conv_dir).ok().flatten().unwrap_or_default();

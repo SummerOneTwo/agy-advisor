@@ -72,7 +72,7 @@ Antigravity Host
                         AdvisorEmissionGuard + Outbox
 ```
 
-For full architectural details, see [docs/DESIGN.md](docs/DESIGN.md).
+For architecture, operations, and troubleshooting, see [docs/](docs/README.md).
 
 ---
 

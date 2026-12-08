@@ -26,7 +26,7 @@ const STATE_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_IDLE_TICKS: u32 = 8;
 
-/// Main detached reviewer daemon loop implementing DESIGN.md §6.1–§6.2.
+/// Main detached reviewer daemon loop implementing docs/reviewer.md.
 pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String> {
     let conv_dir = conversation_dir(data_dir, conv_id);
     let outbox = Outbox::new(&conv_dir);
@@ -365,7 +365,7 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
 }
 
 /// On-demand synchronous review triggered by `/advisor ask [focus]`.
-/// Always delivers notes into `outbox/cards/` per DESIGN.md §13.
+/// Always delivers notes into `outbox/cards/` per docs/operations.md.
 pub fn run_on_demand_review(
     data_dir: &Path,
     conv_id: &str,
@@ -1004,7 +1004,7 @@ fn apply_outcome(
                 return plan;
             }
 
-            // Case 3: Output-only quarantine check across all returned notes (DESIGN.md §10.3)
+            // Case 3: Output-only quarantine check across all returned notes (docs/security.md)
             if let Some((_bad_note, rule)) = res.output.notes.iter().find_map(|n| {
                 safety::check_output_only_quarantine(&n.note, prompt_text).map(|r| (n, r))
             }) {
@@ -1138,7 +1138,7 @@ fn apply_outcome(
                 });
             }
 
-            // Proactive session rotation check (DESIGN.md §7.4)
+            // Proactive session rotation check (docs/reviewer.md)
             let rotate_info = state.backend_session.as_ref().and_then(|sess| {
                 let ctx_cap = prep
                     .resolved_model

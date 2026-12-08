@@ -204,7 +204,7 @@ fn quarantine_rules() -> &'static [QuarantineRule] {
     })
 }
 
-/// Output-only quarantine check (DESIGN.md §10.3):
+/// Output-only quarantine check (docs/security.md):
 /// - Destructive commands trigger ONLY when the rule matches reviewer output AND does NOT match
 ///   the reviewed input prompt (preventing false positives on backticked warnings or reordered flags).
 /// - Prompt-hijack instructions always quarantine if emitted in reviewer output.

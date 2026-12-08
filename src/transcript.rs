@@ -49,7 +49,7 @@ pub struct TranscriptBatch {
     pub next_cursor: ReviewCursor,
 }
 
-/// Detect whether `transcript_path` belongs to an agent-spawned subagent (DESIGN.md §4.6).
+/// Detect whether `transcript_path` belongs to an agent-spawned subagent (see docs/host-integration.md).
 pub fn detect_subagent(transcript_path: &Path) -> Option<bool> {
     let file = File::open(transcript_path).ok()?;
     let mut reader = BufReader::new(file);
@@ -151,7 +151,7 @@ fn is_plan_refused_edit_tool(name: &str) -> bool {
     )
 }
 
-/// First attach or `/advisor on` tail seeding (DESIGN.md §5.1 #5):
+/// First attach or `/advisor on` tail seeding (docs/lifecycle.md):
 /// Positions `meta` at the last complete `\n` in `transcript.jsonl`, replays trailing lines
 /// (expanding window up to 1 MiB if the final line exceeds 64 KiB) to accurately restore
 /// `branch_max_step`, `in_plan_mode`, `two_phase_plan_mode`, `in_control_turn`,
@@ -422,7 +422,7 @@ pub fn build_tail_digest(
     safety::truncate_utf8_head_tail(&joined, max_bytes / 2, max_bytes / 2)
 }
 
-/// Hook-side incremental transcript scan implementing DESIGN.md §5.2.
+/// Hook-side incremental transcript scan implementing docs/lifecycle.md.
 /// Never deletes outbox files directly: returns `report.invalidated_pending` so caller can
 /// `persist_state(&state)` first and then unlink files (Invariant 5).
 pub fn sync_transcript(

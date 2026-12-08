@@ -41,7 +41,7 @@ pub fn discover_local_transcripts() -> Vec<PathBuf> {
     paths
 }
 
-/// Phase 0 Probe 1: Verify a `setsid()` detached child process survives parent exit on this OS.
+/// Probe: Verify a `setsid()` detached child process survives parent exit on this OS.
 fn probe_detached_setsid_survival() -> Result<String, String> {
     #[cfg(unix)]
     {
@@ -92,7 +92,7 @@ fn probe_detached_setsid_survival() -> Result<String, String> {
     }
 }
 
-/// Phase 0 Probe 2: Live Codex persistent-session roundtrip (`exec` -> `resume` -> `delete --force`)
+/// Probe: Live Codex persistent-session roundtrip (`exec` -> `resume` -> `delete --force`)
 /// in an isolated RAII TempDir, respecting user `advisor.toml` settings (`backends.codex.bin`).
 fn probe_codex_persistent_roundtrip(data_dir: &Path) -> Result<String, String> {
     let probe_root =
@@ -173,7 +173,7 @@ pub fn run_probe(data_dir_opt: Option<&Path>) -> Result<(), String> {
     let data_dir = resolve_data_dir(data_dir_opt);
     ensure_private_dir(&data_dir).map_err(|e| format!("create {}: {e}", data_dir.display()))?;
 
-    println!("=== agy-advisor Phase 0 Empirical Probes ===\n");
+    println!("=== agy-advisor host & backend probes ===\n");
     let mut all_ok = true;
 
     let self_pid = std::process::id();
@@ -186,9 +186,9 @@ pub fn run_probe(data_dir_opt: Option<&Path>) -> Result<(), String> {
     all_ok &= start_ok;
 
     match probe_detached_setsid_survival() {
-        Ok(msg) => println!("[OK  ] P0-4 detached setsid survival: {msg}"),
+        Ok(msg) => println!("[OK  ] detached reviewer survival: {msg}"),
         Err(e) => {
-            println!("[FAIL] P0-4 detached setsid survival: {e}");
+            println!("[FAIL] detached reviewer survival: {e}");
             all_ok = false;
         }
     }
@@ -200,17 +200,17 @@ pub fn run_probe(data_dir_opt: Option<&Path>) -> Result<(), String> {
     );
 
     match probe_codex_persistent_roundtrip(&data_dir) {
-        Ok(msg) => println!("[OK  ] P0-10/P0-14 Codex exec -> resume -> delete: {msg}"),
+        Ok(msg) => println!("[OK  ] Codex exec -> resume -> delete: {msg}"),
         Err(e) => {
-            println!("[FAIL] P0-10/P0-14 Codex exec -> resume -> delete: {e}");
+            println!("[FAIL] Codex exec -> resume -> delete: {e}");
             all_ok = false;
         }
     }
 
     if all_ok {
-        println!("\nAll Phase 0 probes PASSED.");
+        println!("\nAll probes PASSED.");
         Ok(())
     } else {
-        Err("one or more Phase 0 probes failed".to_string())
+        Err("one or more probes failed".to_string())
     }
 }

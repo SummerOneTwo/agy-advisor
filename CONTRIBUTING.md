@@ -19,7 +19,8 @@ Thank you for your interest in contributing to `agy-advisor`!
 
 ## Guidelines
 
-- **Design alignment**: Review [docs/DESIGN.md](docs/DESIGN.md) and [AGENTS.md](AGENTS.md) before making architectural changes.
+- **Design alignment**: Review [docs/architecture.md](docs/architecture.md), the relevant topic doc in [docs/](docs/README.md), and [AGENTS.md](AGENTS.md) before making architectural changes. Record non-obvious decisions as an ADR in [docs/adr/](docs/adr/README.md).
+- **Documentation**: Update the matching doc and the `Unreleased` section of [CHANGELOG.md](CHANGELOG.md) with behavior changes; follow the [documentation conventions](docs/README.md#documentation-conventions).
 - **Formatting & lints**: All PRs must pass `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
 - **Security & privacy**:
   - Maintain workspace config sanitization in `src/config.rs` and secret scrubbing in `src/safety.rs`.

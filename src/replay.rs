@@ -139,7 +139,7 @@ pub fn run_replay(
         return Ok(());
     }
 
-    // Live `--transcript-only` offline evaluation inside an isolated RAII empty TempDir (DESIGN.md §18.4)
+    // Live `--transcript-only` offline evaluation inside an isolated RAII empty TempDir (docs/development.md)
     let eval_root =
         TempDirGuard(env::temp_dir().join(format!("agy-eval-{}", Uuid::new_v4().simple())));
     let empty_ws = eval_root.0.join("empty_ws");

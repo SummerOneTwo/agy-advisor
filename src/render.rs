@@ -31,12 +31,12 @@ pub const PATH_ARG_KEYS: &[&str] = &[
     "SearchPath",
 ];
 
-/// Tools folded/hidden from transcript rendering (DESIGN.md §6.3).
+/// Tools folded/hidden from transcript rendering (docs/reviewer.md).
 /// Intentionally excludes `ask_question`, `enter_plan_mode`, `exit_plan_mode` so user Q&A
 /// answers remain visible to the reviewer!
 pub const RENDER_META_TOOLS: &[&str] = &["update_focus", "update_steps"];
 
-/// Tools excluded from `turn_substantive_tools` counting (DESIGN.md §5.2).
+/// Tools excluded from `turn_substantive_tools` counting (docs/lifecycle.md).
 pub const NON_SUBSTANTIVE_TOOLS: &[&str] = &[
     "update_focus",
     "update_steps",
@@ -521,7 +521,7 @@ pub struct RenderedStep {
     pub is_yield_response: bool,
 }
 
-/// Render a single transcript step according to DESIGN.md §6.3, updating `pairing` on `PLANNER_RESPONSE`.
+/// Render a single transcript step according to docs/reviewer.md, updating `pairing` on `PLANNER_RESPONSE`.
 pub fn render_step(
     step: &RawStep,
     line_no: u64,

@@ -5,7 +5,7 @@ Repository guidance for AI coding agents working in `agy-advisor`.
 ## 1. Project Overview
 
 `agy-advisor` is a Rust (2024 edition) background read-only trajectory advisor plugin for Antigravity.
-Full design specification lives in [docs/DESIGN.md](docs/DESIGN.md).
+Design and operations docs live in [docs/](docs/README.md); start with [docs/architecture.md](docs/architecture.md).
 
 ### Module Map
 
@@ -49,3 +49,12 @@ cargo test
 
 - Never commit work/internal email addresses, real API tokens, credentials, or personal local filesystem paths in code, tests, fixtures, or documentation.
 - Check repository-local git identity (`git config user.name && git config user.email`) before committing.
+
+## 5. Documentation
+
+Follow the conventions in [docs/README.md](docs/README.md#documentation-conventions). In short:
+
+- Update the matching topic doc in `docs/` in the same change as the behavior; record non-obvious decisions as a new ADR in `docs/adr/`; add user-visible changes to the `Unreleased` section of `CHANGELOG.md`.
+- Never paste prompts, schemas, config templates, defaults, or CLI argument lists into docs — link the source file.
+- Code comments reference docs by file (e.g. `see docs/lifecycle.md`), never by section number.
+- Docs and fixtures must not contain internal gateway/provider/model names, local machine statistics, conversation ids, or ports; use placeholders (`gateway`, `acme/model-x`, `<conv-id>`).

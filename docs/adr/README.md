@@ -1,0 +1,35 @@
+# Architecture Decision Records
+
+Short records of decisions that are not obvious from the code: the context, what was decided, and what it costs. Topic docs describe *how* things work now; ADRs explain *why*.
+
+| ADR | Title | Status |
+|---|---|---|
+| [0001](./0001-pluggable-reviewer-backends.md) | Pluggable reviewer backends | Accepted |
+| [0002](./0002-dead-ranges-for-history-rewind.md) | Dead byte ranges for history rewind | Accepted |
+| [0003](./0003-bounded-stop-wait.md) | Bounded Stop wait decoupled from review timeout | Accepted |
+| [0004](./0004-isolated-codex-profile.md) | Isolated Codex profile on the user's CODEX_HOME | Accepted |
+| [0005](./0005-split-jsonl-observability.md) | Single-writer split JSONL logs | Accepted |
+| [0006](./0006-output-schema-opt-in.md) | Make Codex `--output-schema` opt-in | Accepted |
+
+## Adding an ADR
+
+1. Copy the template below to `NNNN-short-kebab-title.md` using the next number.
+2. Keep it under about 60 lines. Link code and topic docs instead of repeating them.
+3. Never edit the decision of an accepted ADR. To change it, write a new ADR and set the old one's status to `Superseded by NNNN`.
+4. Add a row to the table above.
+
+```markdown
+# NNNN. Title
+
+- Status: Proposed | Accepted | Superseded by NNNN
+- Date: YYYY-MM-DD
+
+## Context
+What forces are at play; what problem needs a decision.
+
+## Decision
+What we do, stated plainly.
+
+## Consequences
+What becomes easier or harder; follow-up work; how we will notice if it was wrong.
+```

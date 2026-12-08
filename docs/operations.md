@@ -1,0 +1,118 @@
+# Operations and troubleshooting
+
+How to install, control, inspect and debug agy-advisor. Command definitions live in [src/ctl.rs](../src/ctl.rs), [src/install.rs](../src/install.rs), [src/doctor.rs](../src/doctor.rs) and [src/obs.rs](../src/obs.rs). `agy-advisor <command> --help` is always authoritative.
+
+## Install and uninstall
+
+```bash
+agy-advisor install      # write plugin.json, hooks.json, skills/advisor/SKILL.md, bin/ into the plugins dir
+agy-advisor doctor       # verify host files, backend isolation and live canaries
+agy-advisor uninstall    # remove the plugin bundle and the generated Codex profile
+```
+
+`install` also writes the `.data_dir` pointer, so external terminals find the same data directory, and computes the `Stop` hook timeout from `stop_wait`.
+
+## The `/advisor` skill and `ctl`
+
+Inside Antigravity, `/advisor <args>` runs `agy-advisor ctl <args>` for the current conversation (`ANTIGRAVITY_CONVERSATION_ID`). With no arguments it runs `status`. The skill prints the output verbatim and does not act on it. `/advisor` turns are never reviewed.
+
+From an external terminal, select a conversation with `--conv <id-prefix>` or `--latest`. `--data-dir <dir>` overrides the data directory.
+
+| Command | What it does |
+|---|---|
+| `on` / `off` | Enable or disable the advisor for this conversation. `on` seeds the cursor at the transcript end. `off` bumps the generation, which preempts in-flight reviews, and terminates them safely (PID + start time check). |
+| `status` | On/off, health and last error, backend, effective model/effort (with source layer and clamping), review count, tokens, outbox counts, tool calls across recent reviews, a zero-tool-call warning, and the 3 most recent notes. |
+| `list` | Recent conversations with enabled/health state, review count and workspace. |
+| `logs [N] [--run <seq\|last\|last-err>] [--follow]` | Merged timeline of the last N (default 30) events, or the full detail of one backend run: arguments, exit code, stderr, tool summary, last message. |
+| `models` | Models in the active backend's catalog with their supported efforts. |
+| `model <slug\|inherit> [--allow-unlisted] [--workspace\|--global]` | Set the reviewer model for the active backend (default scope: this conversation). |
+| `effort <level\|inherit> [--workspace\|--global]` | Set the reasoning effort. |
+| `backend <id> [--workspace\|--global]` | Switch backend (validated with `detect`). |
+| `dump [raw] [-n N]` | Structured audit entries from `advisor.jsonl`. `raw` adds recent raw backend event streams. |
+| `diag [--out <dir>]` | Export a scrubbed diagnostic bundle: effective config and its sources, doctor report, `global-error.jsonl` tail, `state.json`, the three logs, and recent normal + failed runs. |
+| `ask [focus]` | Run one synchronous review now (waits for the reviewer lock), optionally with a focus hint. Results also land in cards. |
+| `reset` | End the backend session, clear the emission guard, and reset the health circuit breaker. |
+| `gc [--days N]` | Delete conversations and diag bundles inactive for more than N days (default 14). |
+
+## Doctor
+
+`agy-advisor doctor [--skip-live-canary]` exits non-zero if any check fails.
+
+| Check | Passing means |
+|---|---|
+| `data_dir`, `global_config_toml`, `plugin_hooks_json` | Paths resolve, the config validates, hooks use flat arrays. |
+| `reasoning_privacy_setting` | Informational: whether agent thinking is sent to the reviewer. |
+| `codex_binary`, `codex_profile`, `codex_models` | Codex found, overlay profile written, catalog readable. |
+| `codex_mcp_suppression_canary` | In a throwaway `CODEX_HOME`, configured MCP servers (bare and dotted keys) are **not** started under `--strict-config`. |
+| `codex_tool_call_canary` | With the production model, effort and `output_schema`, the model ran a shell command and echoed a random token it could only get by reading a file. **If this fails, the reviewer cannot verify anything.** |
+| `codex_readonly_write_refusal_canary` | The model attempted a write and the sandbox refused it. Reported as inconclusive if no tool call happened. |
+| `codex_strict_config_and_schema` | The run succeeded under `--strict-config` and produced a parseable JSON reply. |
+
+The live canaries call your real model provider and take a few seconds each.
+
+## Storage layout
+
+Everything lives under the data directory ([configuration.md](./configuration.md#data-directory)), with mode `0700` directories and `0600` files:
+
+```text
+<data_dir>/
+├── advisor.toml, WATCHDOG.md         optional user config / focus
+├── global-error.jsonl                errors before a conversation is known, panics (1 MiB, rotated to .1)
+├── schema/notes.schema.json          used only when output_schema = true
+├── backends/codex/models.cache.json
+├── diag/                             exported bundles
+└── conversations/<conv-id>_<hash>/
+    ├── state.json, guard.json        conversation state, emission-guard history
+    ├── state.lock, reviewer.lock     locks (order: reviewer.lock → state.lock)
+    ├── reviewer.heartbeat, generation
+    ├── outbox/{pending,cards,delivered}/
+    ├── hook.jsonl                    hook decisions (1 MiB)
+    ├── reviewer.jsonl                reviewer events (2 MiB)
+    ├── advisor.jsonl                 per-run audit (10 MiB)
+    └── run/<seq>-<pid>[.err].{prompt.md,stdout.jsonl,stderr.log,last.json}
+```
+
+Codex additionally gets `$CODEX_HOME/agy-advisor.config.toml` ([backends.md](./backends.md#isolated-profile)).
+
+`state.json` holds: per-conversation overrides; the hook-side transcript cursor, branch / dead-range index and turn counters; continuation, immunity and generation barriers; the final-boundary markers; the reviewer cursor, backend session handle and receipts; health; and token usage. See `State` in [src/state.rs](../src/state.rs).
+
+### Retention
+
+- `run/` keeps the last `keep_normal_runs` successful runs and, separately, the last `keep_failed_runs` failed / timed-out / preempted / quarantined runs (marked `.err.`). A burst of normal runs never flushes out an earlier failure.
+- `outbox/delivered/` and `outbox/cards/` are pruned to bounded counts. Cards are pruned by severity.
+- An exiting reviewer runs lazy GC at most every 12 hours using `gc_days`. GC also deletes orphaned backend threads and old diag bundles, and never follows symlinks outside the data roots.
+
+## Logs
+
+There are three per-conversation JSONL streams, each with a single writer: hooks write `hook.jsonl`; the process holding `reviewer.lock` writes `reviewer.jsonl` and `advisor.jsonl`. This avoids cross-process locking and Windows rotation conflicts ([ADR 0005](./adr/0005-split-jsonl-observability.md)).
+
+- `hook.jsonl`: `{ts_ms, pid, hook, inv, turn, gen, elapsed_ms, action, reason, detail}`. Reason codes are listed in [lifecycle.md](./lifecycle.md#reading-hookjsonl).
+- `reviewer.jsonl`: `reviewer_start`, `batch_scan` (cursor range, dead bytes skipped, meaningful steps, `wip_batch` / `final_batch`), `backend_invoke_start` / `backend_invoke_end` (model, effort and source, prompt bytes, elapsed, tool calls, tokens, error), `session_rotate` (`token_budget`, `max_reviews`, …), `reviewer_exit` (`idle_timeout`, `min_batch_steps_not_met`, `max_reviews_per_turn`, …).
+- `advisor.jsonl`: one audit record per backend run, including every raw note and its disposition (queued pending / late card / duplicate / budget / platitude / quarantined / stale generation / dead branch) and retracted ids.
+
+`ctl logs` merges them into one timeline:
+
+```text
+07:29:35.028Z [Stop       inv#29] action=spawn reason=spawned_reviewer (9ms) {"child_pid":27257}
+07:29:35.075Z [Reviewer  ] event=backend_invoke_start reason=resume {"model":"acme/model-x","effort":"high",...}
+07:29:44.228Z [Audit     ] run#000011-27257 succeeded in 9.1s (model=acme/model-x, effort=high, steps=66..69, tools=2, tok=34212in/385out, raw_notes=1)
+07:29:44.293Z [Stop       inv#29] action=allow reason=final_review_clean (9274ms)
+```
+
+`tools=` is the number of read-only tool calls the reviewer made in that run.
+
+## Troubleshooting
+
+| Symptom | Likely cause | What to do |
+|---|---|---|
+| Reviews succeed but never produce notes; `tools=0` on every run; `ctl status` shows the zero-tool-call warning | The backend model cannot call tools. Typically a gateway model with `output_schema = true`. | Set `[backends.codex] output_schema = false` (the default) and run `doctor`. If `codex_tool_call_canary` still fails, switch models (`ctl model <slug>`). |
+| `doctor` fails `codex_strict_config_and_schema` with invalid JSON | The model ignores the reply contract. | Try another model or effort, and inspect `ctl logs --run last-err`. |
+| The agent pauses up to 20 s at the end of turns (`wait_timeout_allow`) | The final review is slower than `stop_wait`. | Lower `stop_wait`, use `stop_wait_on = "mutations"`, or choose a faster model or effort. Late notes still arrive as cards on the next turn. |
+| Long turns get no mid-turn notes (`max_reviews_per_turn_reached`) | The per-turn review cap was hit, and the final review covers the backlog. | Raise `max_reviews_per_turn` or `review_interval`. |
+| `health: paused` | The backend hit a rate limit (paused 30 min). | Wait, or `ctl reset` once the quota is back. |
+| `health: halted` | 3 consecutive backend failures. | Read `ctl status` (`last_error`) and `ctl logs --run last-err`, fix the cause, then `ctl reset`. |
+| A conversation shows only `skip_subagent` | It is a subagent conversation, which is not reviewed by default. | Set `subagents = true` if you want them reviewed. |
+| Nothing happens at all | Hooks not installed, advisor off, or the binary panics. | Run `doctor`, `ctl status`, and check `<data_dir>/global-error.jsonl`. |
+| A `ctl` command fails inside the agent sandbox | The sandbox blocks writes to the data dir or network access. | Rerun that one command outside the sandbox. |
+
+When reporting a bug, attach the output of `ctl diag` (scrubbed) rather than raw logs.

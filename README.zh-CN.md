@@ -72,7 +72,7 @@ Antigravity 宿主
                         AdvisorEmissionGuard + Outbox
 ```
 
-完整架构与协议细节请参阅 [docs/DESIGN.md](docs/DESIGN.md)。
+架构、运维与排障文档请参阅 [docs/](docs/README.md)（英文）。
 
 ---
 

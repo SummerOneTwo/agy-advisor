@@ -82,7 +82,7 @@ pub enum Commands {
         #[arg(long)]
         skip_live_canary: bool,
     },
-    /// Run Phase 0 empirical host and backend probes
+    /// Run empirical host and backend capability probes
     Probe {
         #[arg(long)]
         data_dir: Option<PathBuf>,
