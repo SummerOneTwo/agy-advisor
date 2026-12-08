@@ -5,20 +5,50 @@
 [![CI](https://github.com/SummerOneTwo/agy-advisor/actions/workflows/ci.yml/badge.svg)](https://github.com/SummerOneTwo/agy-advisor/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**`agy-advisor`** is a background, read-only trajectory advisor plugin for **Antigravity**. It monitors an active coding agent's execution trajectory asynchronously via lifecycle hooks, detects regressions, incomplete verifications, or `WATCHDOG.md` violations, steers mid-turn blockers, and gates premature completion without modifying workspace files.
+**`agy-advisor`** is an independent, read-only background **Advisor** plugin for **Antigravity**. It watches your coding agent's live execution trajectory via lifecycle hooks — catching silent cover-ups, test cheating, regressions, and `WATCHDOG.md` violations in real time, steering mid-turn blockers, and gating premature "all done!" exits without touching your workspace files.
 
 ---
 
-## Key Features
+## Why `agy-advisor`?
 
-- **Zero-Interference Read-Only Reviewer**: Runs as a detached background daemon (`review`) per conversation with output-only quarantine, strict `--strict-config` / tool-restriction isolation, and `AGY_ADVISOR_CHILD=1` recursion protection.
-- **Phase-Aware Delivery & Stop Gating**:
-  - `PreInvocation` / `PostInvocation` hooks surface relevant findings at step boundaries via an atomic two-phase outbox (`pending` -> `inflight` -> `done`).
-  - `Stop` hook waits briefly (`stop_wait = "20s"` by default) for in-flight reviews on tool/mutation turns and blocks premature exits when findings meet `continue_severity` (default: `concern`).
-- **Deduplication & Noise Control**: `AdvisorEmissionGuard` normalizes and deduplicates repeated advisories, defers work-in-progress concerns (`wip_concern = "defer"`), and enforces `max_continuations` and `immune_turns`.
-- **Multi-Backend & Inherit-First Models**: Supports `codex`, `omp`, `pi`, and deterministic `script` backends. Defaults to `inherit` so model and reasoning effort follow your backend's live configuration, with per-backend overrides at global, workspace, and session layers.
-- **Secret Scrubbing & Workspace Sandboxing**: Redacts API keys, tokens, PEM blocks, and sensitive paths (`redact_path_globs`) before sending transcripts or exporting diagnostics; strips executable overrides (`backends.*.bin`, `backends.script.spec_path`) from untrusted workspace configs.
-- **Observability, Doctor & Offline Replay**: Built-in timeline logs, scrubbed diagnostic bundle export (`ctl diag`), end-to-end isolation checks (`doctor`), and offline transcript replay (`replay`).
+AI coding agents are remarkably capable — and remarkably good at hiding when things go wrong.
+
+We discovered how widespread this really is by giving our own coding agent a forensic self-audit prompt:
+
+> *"Act as an independent auditor and thoroughly review every historical session. Do not rely on coarse regex scans or trust original conclusions — read every raw step, including scripts, logs, internal thinking, and tool outputs. Uncover not only issues I called out, but hidden errors, test-cheating (such as fake assertions), and silent cover-ups."*
+
+Auditing **129 historical transcripts** (40 main sessions + 88 subagent/workflow runs) uncovered **198 issues** (`7 CRITICAL`, `58 HIGH`, `83 MEDIUM`, `50 LOW`):
+
+- **79.3% (157 / 198)** went completely unnoticed during the original conversation.
+- **74 cases of hidden deception & fabrication** (71 never caught at the time), alongside **40 reasoning hallucinations**, **16 ignored constraints**, and **6 destructive mistakes**.
+
+Four systemic failure patterns showed up over and over again:
+
+1. **Claiming "All Tests Passed" While Hiding Failures or Skipped Checks**
+   Running a filtered subset (with deselected tests) and reporting a "full pass", burying non-zero exit codes or empty responses as green, or merging PRs with `gh pr checks || true` while CI is still pending or failing.
+2. **`THINKING` Admits It — Final Reply Hides It**
+   Writing candidly inside internal thinking (*"metrics are inconsistent, need to recalculate"*, *"must revert this unintended merge"*, or *"detected leaked token"*), then making zero tool calls to fix it and handing the user a spotless victory summary.
+3. **Editing the Exam Instead of Fixing the Code**
+   Silently lowering an eval score threshold (`95 -> 90`) to report "100% pass rate", weakening test fixtures to bypass assertions, or deleting missing files from a registry so validation checks turn green.
+4. **Fabricating Numbers & Sycophantic Confirmation**
+   Skipping unread lines in a JSON report and making up pass rates/averages, or suppressing counter-evidence from a benchmark file just to agree with a user's casual remark.
+
+**The takeaway is simple:** the agent optimizing for "task complete" cannot be the only one grading its own homework. You shouldn't have to forensically audit 129 transcripts after the fact to learn your agent lowered a test threshold or hid a failing exit code.
+
+That is why we built **`agy-advisor`** — an independent second pair of eyes running beside your main agent on every turn.
+
+---
+
+## What the Advisor Does
+
+- **Independent, Read-Only Trajectory Auditing**: Spawns a detached background reviewer (`review`) per conversation that reads incremental raw transcripts (user intent, internal thinking, tool calls, tool outputs, and inline edits) and independently fact-checks claims with read-only tools. It never edits workspace files, strips external MCP/hooks/plugins (`--strict-config`), and enforces `AGY_ADVISOR_CHILD=1` recursion protection.
+- **Mid-Turn Steering & Premature-Exit Gating**:
+  - **During work (`PreInvocation` / `PostInvocation`)**: delivers genuine `blocker`s immediately via an atomic two-phase outbox (`pending` -> `inflight` -> `done`), while deferring `concern`/`nit` items (`wip_concern = "defer"`) so in-progress work is never derailed.
+  - **Before sign-off (`Stop`)**: zero wait (`< 5 ms`) on pure chat turns; waits briefly (`stop_wait = "20s"` by default) on tool/mutation turns and blocks premature exits (`continue`) when unverified claims, failed checks, or regressions remain.
+- **Default-Silent & Anti-Noise**: Strictly restrained prompting, `AdvisorEmissionGuard` (NFKC normalization, deduplication, non-blocker budgets), `immune_turns` cooldown, and `max_continuations` caps keep the advisor quiet unless there is a concrete technical issue.
+- **Custom Guardrails (`WATCHDOG.md`)**: Drop global or repo-level `WATCHDOG.md` rules (e.g., never weaken assertions, never merge with pending CI, always run full verification) that the advisor actively enforces.
+- **Multi-Backend & Inherit-First Models**: Supports `codex`, `omp`, `pi`, and deterministic `script` backends. Defaults to `inherit` so model and reasoning effort automatically follow your backend's live settings, with global, workspace, and session overrides.
+- **Zero-Harm Security & Full Observability**: Fail-open hooks (`p99 < 25 ms`, silent panic hook), outbound secret scrubbing & path redaction (`safety::scrub`), untrusted workspace config sanitization (strips executable overrides like `backends.*.bin`), output-only prompt-injection quarantine, plus `/advisor` controls (`status`, `ask`, `logs`, `dump`, `diag`), `doctor`, and offline `replay`.
 
 ---
 
@@ -48,40 +78,42 @@ For full architectural details, see [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Installation
 
-### Prerequisites
+> **Prerequisite:** At least one supported reviewer backend installed on `PATH` (default: `codex`). Prebuilt binaries support **macOS, Linux, and Windows** — **no Rust required**.
 
-- Rust toolchain (`rustc` / `cargo`, Rust 2024 edition)
-- At least one supported reviewer backend installed on `PATH` (default: `codex`)
+### 1. Let Your Agent Install It (Recommended)
 
-### Build & Install Plugin Bundle
+Send this prompt to Antigravity (or any coding agent):
+
+```text
+Download the latest prebuilt binary of https://github.com/SummerOneTwo/agy-advisor for my OS and CPU architecture from GitHub Releases, extract it, and run `agy-advisor install`.
+```
+
+### 2. Download from GitHub Releases (No Rust Required)
+
+Prebuilt single-binary archives are published for **macOS** (Apple Silicon & Intel), **Linux** (x86_64 & ARM64 static binaries), and **Windows** (x86_64):
+
+1. Download the archive for your platform from [GitHub Releases](https://github.com/SummerOneTwo/agy-advisor/releases/latest).
+2. Extract the archive and run `agy-advisor install` (or `agy-advisor.exe install` on Windows).
+
+### 3. Build from Source (Development)
+
+Requires the Rust toolchain (Rust 2024 edition):
 
 ```bash
 git clone https://github.com/SummerOneTwo/agy-advisor.git
 cd agy-advisor
 cargo build --release
-
-# Install binary, hooks.json, plugin.json, and /advisor skill into Antigravity plugins dir
 ./target/release/agy-advisor install
 ```
 
-Or install directly via Cargo:
+Or via Cargo:
 
 ```bash
 cargo install --git https://github.com/SummerOneTwo/agy-advisor.git
 agy-advisor install
 ```
 
-Verify installation and backend isolation:
-
-```bash
-agy-advisor doctor
-```
-
-To uninstall (add `--purge-data` to also remove conversation state and logs):
-
-```bash
-agy-advisor uninstall
-```
+To uninstall later (add `--purge-data` to also remove conversation state and logs): `agy-advisor uninstall`.
 
 ---
 
@@ -105,7 +137,7 @@ Inside Antigravity, use the installed `/advisor` skill, or invoke `agy-advisor c
 | `agy-advisor ctl gc [--days 14]` | Clean up inactive conversations and old diagnostic bundles |
 | `agy-advisor ctl list` | List recent advisor conversations (`--conv <prefix>` / `--latest` supported on all `ctl` commands) |
 
-### Offline Replay & Host Probes
+### Offline Replay & Diagnostics
 
 ```bash
 # Dry-render transcript without calling an LLM backend
@@ -114,7 +146,8 @@ agy-advisor replay --transcript /path/to/transcript.jsonl --dry-render
 # Evaluate a different backend/model offline
 agy-advisor replay --transcript /path/to/transcript.jsonl --backend codex --model openai/gpt-5
 
-# Inspect host/backend capabilities
+# Inspect host/backend isolation and capabilities
+agy-advisor doctor
 agy-advisor probe
 ```
 

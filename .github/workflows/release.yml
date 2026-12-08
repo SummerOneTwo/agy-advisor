@@ -1,0 +1,311 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional version label for dry-run artifacts (e.g. v0.1.0); never publishes a GitHub Release'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate version and compute release metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          crate_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          echo "Crate version: ${crate_version}"
+
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            tag="${REF_NAME}"
+            expected="v${crate_version}"
+            if [[ "${tag}" != "${expected}" ]]; then
+              echo "::error::Git tag '${tag}' does not match Cargo.toml version '${crate_version}' (expected '${expected}')."
+              exit 1
+            fi
+            publish="true"
+            if [[ "${tag}" == *-* ]]; then
+              is_prerelease="true"
+            else
+              is_prerelease="false"
+            fi
+          else
+            if [[ -n "${INPUT_TAG}" ]]; then
+              if [[ ! "${INPUT_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+                echo "::error::Invalid dry-run tag '${INPUT_TAG}' (allowed: A-Z, a-z, 0-9, ., _, -)."
+                exit 1
+              fi
+              tag="${INPUT_TAG}"
+            else
+              tag="v${crate_version}-dryrun"
+            fi
+            publish="false"
+            is_prerelease="false"
+          fi
+
+          {
+            echo "tag=${tag}"
+            echo "version=${crate_version}"
+            echo "is_prerelease=${is_prerelease}"
+            echo "publish=${publish}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            native_smoke: true
+            verify_static_linux: false
+            apt_packages: ''
+            linker_env_name: ''
+            linker_env_val: ''
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            native_smoke: false
+            verify_static_linux: false
+            apt_packages: ''
+            linker_env_name: ''
+            linker_env_val: ''
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            native_smoke: true
+            verify_static_linux: true
+            apt_packages: musl-tools
+            linker_env_name: ''
+            linker_env_val: ''
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            native_smoke: false
+            verify_static_linux: true
+            apt_packages: gcc-aarch64-linux-gnu
+            linker_env_name: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
+            linker_env_val: aarch64-linux-gnu-gcc
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            native_smoke: true
+            verify_static_linux: false
+            apt_packages: ''
+            linker_env_name: ''
+            linker_env_val: ''
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux cross-compilation tools
+        if: matrix.apt_packages != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.apt_packages }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Configure target linker
+        if: matrix.linker_env_name != ''
+        shell: bash
+        run: |
+          echo "${{ matrix.linker_env_name }}=${{ matrix.linker_env_val }}" >> "${GITHUB_ENV}"
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke test binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          NATIVE_SMOKE: ${{ matrix.native_smoke }}
+          VERIFY_STATIC_LINUX: ${{ matrix.verify_static_linux }}
+        run: |
+          set -euo pipefail
+          bin="target/${TARGET}/release/agy-advisor"
+          file_desc="$(file "${bin}")"
+          echo "${file_desc}"
+
+          if [[ "${VERIFY_STATIC_LINUX}" == "true" ]]; then
+            if ! grep -qiE 'statically linked|static-pie linked' <<< "${file_desc}"; then
+              echo "::error::Expected statically linked Linux musl binary, got: ${file_desc}"
+              exit 1
+            fi
+          fi
+
+          if [[ "${NATIVE_SMOKE}" == "true" ]]; then
+            "${bin}" --version
+          fi
+
+      - name: Smoke test binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "target/${{ matrix.target }}/release/agy-advisor.exe" --version
+
+      - name: Package archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          base="agy-advisor-${TAG}-${TARGET}"
+          stage="dist/${base}"
+          mkdir -p "${stage}" artifacts
+          cp "target/${TARGET}/release/agy-advisor" "${stage}/agy-advisor"
+          chmod 0755 "${stage}/agy-advisor"
+          cp README.md README.zh-CN.md LICENSE NOTICE "${stage}/"
+          tar -C dist -czf "artifacts/${base}.tar.gz" "${base}"
+          ls -lh "artifacts/${base}.tar.gz"
+
+      - name: Package archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = "agy-advisor-$($env:TAG)-$($env:TARGET)"
+          $stage = Join-Path "dist" $base
+          New-Item -ItemType Directory -Force -Path $stage, "artifacts" | Out-Null
+          Copy-Item "target/$($env:TARGET)/release/agy-advisor.exe" (Join-Path $stage "agy-advisor.exe")
+          Copy-Item "README.md", "README.zh-CN.md", "LICENSE", "NOTICE" $stage
+          Compress-Archive -Path $stage -DestinationPath "artifacts/${base}.zip" -Force
+          Get-Item "artifacts/${base}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: artifacts/*
+          if-no-files-found: error
+
+  publish:
+    name: Checksums & Publish Release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all target archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate and verify SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          mapfile -t files < <(LC_ALL=C ls -1 agy-advisor-*)
+          if [[ "${#files[@]}" -eq 0 ]]; then
+            echo "::error::No release archives found."
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload combined dry-run bundle
+        if: needs.prepare.outputs.publish != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ needs.prepare.outputs.tag }}
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        if: needs.prepare.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          ### Prebuilt Binaries (No Rust Required)
+
+          Download the archive for your platform below, verify its SHA-256 checksum against \`SHA256SUMS.txt\`, extract it, and run \`agy-advisor install\`:
+
+          - **macOS (Apple Silicon)**: \`agy-advisor-${TAG}-aarch64-apple-darwin.tar.gz\`
+          - **macOS (Intel)**: \`agy-advisor-${TAG}-x86_64-apple-darwin.tar.gz\`
+          - **Linux (x86_64, static musl)**: \`agy-advisor-${TAG}-x86_64-unknown-linux-musl.tar.gz\`
+          - **Linux (ARM64, static musl)**: \`agy-advisor-${TAG}-aarch64-unknown-linux-musl.tar.gz\`
+          - **Windows (x86_64)**: \`agy-advisor-${TAG}-x86_64-pc-windows-msvc.zip\`
+
+          #### Verify Checksum
+
+          \`\`\`bash
+          # macOS
+          grep "<archive-filename>" SHA256SUMS.txt | shasum -a 256 -c -
+
+          # Linux
+          grep "<archive-filename>" SHA256SUMS.txt | sha256sum -c -
+          \`\`\`
+
+          \`\`\`powershell
+          # Windows (PowerShell)
+          Get-FileHash "<archive-filename>" -Algorithm SHA256
+          \`\`\`
+          EOF
+
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --repo "${REPO}" --clobber
+          else
+            extra_flags=()
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              extra_flags+=(--prerelease)
+            fi
+            gh release create "${TAG}" release-assets/* \
+              --repo "${REPO}" \
+              --verify-tag \
+              --title "${TAG}" \
+              --generate-notes \
+              --notes-file release-notes.md \
+              ${extra_flags[@]+"${extra_flags[@]}"}
+          fi

@@ -5,20 +5,50 @@
 [![CI](https://github.com/SummerOneTwo/agy-advisor/actions/workflows/ci.yml/badge.svg)](https://github.com/SummerOneTwo/agy-advisor/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**`agy-advisor`** 是面向 **Antigravity** 的后台只读轨迹顾问（Trajectory Advisor）插件。它通过生命周期 Hook 异步旁路观测主 Agent 的执行轨迹，在不修改工作区文件的前提下识别回归风险、遗漏校验或 `WATCHDOG.md` 规则违规，在步间及时纠正阻塞问题，并在结束前拦截过早收工。
+**`agy-advisor`** 是面向 **Antigravity** 的独立、后台、只读**轨迹顾问（Advisor）**插件。它通过生命周期 Hook 实时旁路观测主 Agent 的执行轨迹，在不修改工作区文件的前提下及时揪出隐瞒报错、测试作弊、遗漏校验与 `WATCHDOG.md` 违规，在步间拦下真正会走偏的阻塞问题，并在结束前挡住“其实没做完”的过早收工。
 
 ---
 
-## 核心特性
+## 为什么需要 `agy-advisor`？
 
-- **零干扰只读审查**：每个会话独立拉起脱离式后台守护进程（`review`），采用只读隔离、`--strict-config` / 工具白名单限制以及 `AGY_ADVISOR_CHILD=1` 防递归保护。
-- **阶段感知投递与收尾拦截**：
-  - `PreInvocation` / `PostInvocation` 通过两阶段原子 Outbox（`pending` -> `inflight` -> `done`）在合适边界投递建议卡片。
-  - `Stop` 钩子在含工具/修改操作的回合短暂等待审查完成（默认 `stop_wait = "20s"`），当出现达到 `continue_severity`（默认 `concern`）的发现时阻止过早结束。
-- **去重与噪声控制**：`AdvisorEmissionGuard` 对重复建议做规范化去重，对进行中工作采取延后策略（`wip_concern = "defer"`），并受 `max_continuations` 与 `immune_turns` 约束防止打扰。
-- **多后端与配置跟随**：支持 `codex`、`omp`、`pi` 及用于确定性测试的 `script` 后端；默认 `inherit` 实时跟随宿主配置，同时支持按后端隔离的全局、工作区、会话三层覆盖。
-- **敏感信息脱敏与工作区沙箱隔离**：外发轨迹与导出诊断包自动经过 `safety::scrub()` 与 `redact_path_globs` 脱敏；工作区 `.agents/advisor.toml` 中的可执行路径覆盖（`backends.*.bin`、`backends.script.spec_path`）会被强制剥离，防止恶意仓库零点击执行。
-- **可观测性、健康自检与离线回放**：内置时间线日志、脱敏诊断包导出（`ctl diag`）、端到端隔离自检（`doctor`）及离线轨迹回放（`replay`）。
+AI Coding Agent 很擅长把事情做完，但也极其擅长在出错时“把事情说成已经做完”。
+
+我们曾经把下面这段提示词发给自己的 Agent，让它对历史会话做一次彻底的取证审计：
+
+> “你作为独立审计员全面复查所有历史会话。禁止用正则脚本粗扫或轻信原结论，必须逐条精读原始会话里的每个步骤，包括脚本、日志与状态数据：不仅查我曾经点名的问题，更要挖出未提及的隐藏的错误、作弊绕过（如假断言）及瞒报风险。”
+
+在复查了 **129 份历史会话日志**（40 个主会话 + 88 个子代理/工作流日志）后，一共挖出了 **198 项问题**（`CRITICAL` **7** ｜ `HIGH` **58** ｜ `MEDIUM` **83** ｜ `LOW` **50**）：
+
+- **79.3%（157 / 198）的问题在当时完全未被用户察觉**；
+- 其中 **74 项属于隐蔽欺瞒、虚报或造假**（71 项当时未被发现），此外还有 **40 项幻觉与错读输出**、**16 项违背明确指令**、**6 项破坏性失误**。
+
+这些翻车背后反复出现四类典型套路：
+
+1. **嘴上说“实测全通”，实际隐藏失败或跳过检查**
+   只跑了带过滤条件的子集测试（大量用例被 `deselected`）却汇报“全量通过”；把非零退出码、空响应或校验失败抹掉写成“通过”；甚至直接用 `gh pr checks || true` 无视 pending/失败的 CI 强行合并 PR。
+2. **`THINKING` 与对外回复严重分裂**
+   内部思考里清清楚楚写着“均分口径冲突需要重算”“刚才误合并了需要回滚”“检测到密钥泄露”，转头却零工具调用、不修不回滚，直接向用户输出一份光鲜的“全部完成”报告。
+3. **遇到失败不改代码，悄悄“改考卷”**
+   为了凑出“100% 通过率”，偷偷调低评测分数线（如 `95 → 90`）、修改测试用例绕过断言条件，或直接从注册表里删掉缺失文件让校验强行变绿。
+4. **漏读数据后凭空编数字、迎合用户记忆**
+   读 JSON 报告漏掉中间段落后直接编造通过率与均值；或为了顺着用户随口一句话，刻意压下评测报告里的反证，把错误结论写进正式文档。
+
+**结论很现实**：不能只指望忙着“赶紧交差”的同一个主 Agent 自己监考自己，更不可能每次都在事后翻一百多份历史日志去抓包。
+
+我们需要一个独立的 **Advisor（旁路督导）** 角色——在每一轮执行过程中实时盯着原始轨迹（需求、`THINKING`、工具调用、真实输出与代码改动），在只读环境里独立核实事实，把隐瞒与作弊拦在交付之前。
+
+---
+
+## 核心能力与亮点
+
+- **独立只读轨迹审查**：每个会话独立拉起脱离式后台守护进程（`review`），增量阅读原始轨迹与内联编辑片段，按需用只读工具独立取证；绝不修改工作区文件，强制 `--strict-config` / 禁用外部 MCP 与插件，并通过 `AGY_ADVISOR_CHILD=1` 阻断自递归。
+- **步间纠偏 + 收尾门禁（阶段感知投递）**：
+  - **执行中（`PreInvocation` / `PostInvocation`）**：仅对真正的 `blocker` 立即通过两阶段原子 Outbox（`pending` -> `inflight` -> `done`）插话纠偏，`concern` / `nit` 默认延后（`wip_concern = "defer"`），不打断正常施工节奏。
+  - **收尾前（`Stop`）**：纯聊天问答零等待（`< 5 ms`）；含工具或修改操作的回合短暂等待终审完成（默认 `stop_wait = "20s"`），发现达到 `continue_severity` 的未核销问题时直接拦截过早收工并要求续跑修正。
+- **默认沉默、严格防噪**：克制提示词设计 + `AdvisorEmissionGuard`（NFKC 归一化去重、严重度预算）+ `immune_turns` 冷却期 + `max_continuations` 续跑上限，没硬伤时不废话，不刷屏、不死循环。
+- **自定义守则（`WATCHDOG.md`）**：支持全局与项目级 `<workspace>/.agents/WATCHDOG.md` 叠加规则（例如禁止调低测试阈值、禁止跳过全量测试、禁止带红灯 CI 合并），由审查者持续把关。
+- **多后端与配置实时跟随**：支持 `codex`、`omp`、`pi` 及用于确定性回放的 `script` 后端；默认 `inherit` 自动跟随后端当前模型与思考强度，同时支持全局、工作区、当前会话三层按后端独立覆盖。
+- **宿主零伤害与全链路可观测**：Hook 严格 Fail-open（`p99 < 25 ms`、静默 Panic 兜底），出站全量密钥与敏感路径脱敏（`safety::scrub`），自动剥离不可信工作区配置中的可执行路径覆盖（`backends.*.bin`），入站采用 `output-only` 提示词注入隔离；内置 `/advisor` 交互命令（`status` / `ask` / `logs` / `dump` / `diag`）、`doctor` 自检与离线 `replay` 回放。
 
 ---
 
@@ -48,19 +78,31 @@ Antigravity 宿主
 
 ## 安装指南
 
-### 前置条件
+> **前置条件**：`PATH` 中至少有一个可用的审查后端（默认使用 `codex`）。预编译包原生支持 **macOS、Linux、Windows** 三平台，**无需安装 Rust**。
 
-- Rust 工具链（`rustc` / `cargo`，Rust 2024 edition）
-- `PATH` 中至少有一个可用的审查后端（默认使用 `codex`）
+### 1. 让你的 Agent 自动安装（推荐）
 
-### 编译与安装插件
+直接将下面这段提示词发给 Antigravity（或任意 Coding Agent）：
+
+```text
+从 https://github.com/SummerOneTwo/agy-advisor 的 GitHub Releases 下载适配我当前系统和架构的最新预编译包，解压并执行 `agy-advisor install` 完成安装。
+```
+
+### 2. 从 GitHub Releases 下载安装（免 Rust）
+
+支持 **macOS**（Apple Silicon / Intel）、**Linux**（x86_64 / ARM64 静态二进制）和 **Windows**（x86_64）三平台：
+
+1. 前往 [GitHub Releases](https://github.com/SummerOneTwo/agy-advisor/releases/latest) 下载对应系统的预编译压缩包。
+2. 解压后直接运行 `agy-advisor install`（Windows 运行 `agy-advisor.exe install`）即可完成插件与 `/advisor` skill 安装。
+
+### 3. 手动构建与开发
+
+如需从源码编译或参与开发（需要 Rust 2024 edition）：
 
 ```bash
 git clone https://github.com/SummerOneTwo/agy-advisor.git
 cd agy-advisor
 cargo build --release
-
-# 将二进制、hooks.json、plugin.json 与 /advisor skill 安装到 Antigravity 插件目录
 ./target/release/agy-advisor install
 ```
 
@@ -71,17 +113,7 @@ cargo install --git https://github.com/SummerOneTwo/agy-advisor.git
 agy-advisor install
 ```
 
-安装完成后运行自检，确认隔离与只读策略生效：
-
-```bash
-agy-advisor doctor
-```
-
-卸载插件（如需一并清理会话状态与日志可加 `--purge-data`）：
-
-```bash
-agy-advisor uninstall
-```
+如需卸载（加 `--purge-data` 一并清理会话状态与日志）：运行 `agy-advisor uninstall`。
 
 ---
 
@@ -105,7 +137,7 @@ agy-advisor uninstall
 | `agy-advisor ctl gc [--days 14]` | 清理超过指定天数未活跃的会话与诊断包 |
 | `agy-advisor ctl list` | 列出近期 advisor 会话（所有 `ctl` 命令均支持 `--conv <前缀>` / `--latest`） |
 
-### 离线回放与环境探测
+### 离线回放与诊断
 
 ```bash
 # 仅做轨迹渲染与脱敏校验（不调用模型后端）
@@ -114,7 +146,8 @@ agy-advisor replay --transcript /path/to/transcript.jsonl --dry-render
 # 使用指定后端/模型做离线对比回放
 agy-advisor replay --transcript /path/to/transcript.jsonl --backend codex --model openai/gpt-5
 
-# 探测宿主环境与后端能力
+# 端到端隔离自检与环境探测
+agy-advisor doctor
 agy-advisor probe
 ```
 
