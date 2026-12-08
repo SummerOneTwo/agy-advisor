@@ -201,7 +201,7 @@ pub fn spawn_detached_reviewer(data_dir: &Path, conv_id: &str) -> Result<u32, St
         let child = fallback
             .spawn()
             .map_err(|e| format!("spawn detached reviewer: {e}"))?;
-        return Ok(child.id());
+        Ok(child.id())
     }
 
     #[cfg(not(windows))]
