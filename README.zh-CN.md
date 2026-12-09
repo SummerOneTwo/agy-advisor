@@ -47,7 +47,7 @@ AI Coding Agent 很擅长把事情做完，但也极其擅长在出错时“把�
   - **收尾前（`Stop`）**：默认零阻塞（`stop_wait = "off"`，`< 10 ms` 立即解锁发送框，绝不卡下一条消息发送）——已就绪的 `blocker` 当场拦截，终审在后台独立跑完后于下一轮开头自动注入；需要收尾同步等待拦停时可按需开启 `stop_wait = "<N>s"` 或 `"strict"`。
 - **默认沉默、严格防噪**：克制提示词设计 + `AdvisorEmissionGuard`（NFKC 归一化去重、严重度预算）+ `immune_turns` 冷却期 + `max_continuations` 续跑上限，没硬伤时不废话，不刷屏、不死循环。
 - **自定义守则（`WATCHDOG.md`）**：支持全局与项目级 `<workspace>/.agents/WATCHDOG.md` 叠加规则（例如禁止调低测试阈值、禁止跳过全量测试、禁止带红灯 CI 合并），由审查者持续把关。
-- **多后端与配置实时跟随**：支持 `codex`、`omp`、`pi` 及用于确定性回放的 `script` 后端；默认 `inherit` 自动跟随后端当前模型与思考强度，同时支持全局、工作区、当前会话三层按后端独立覆盖。
+- **Codex 审查与配置实时跟随**：使用 `codex` CLI 作为只读审查后端；默认 `inherit` 自动跟随 Codex 当前模型与思考强度，同时支持全局、工作区、当前会话三层覆盖。
 - **宿主零伤害与全链路可观测**：Hook 严格 Fail-open（`p99 < 25 ms`、静默 Panic 兜底），出站全量密钥与敏感路径脱敏（`safety::scrub`），自动剥离不可信工作区配置中的可执行路径覆盖（`backends.*.bin`），入站采用 `output-only` 提示词注入隔离；内置 `/advisor` 交互命令（`status` / `ask` / `logs` / `dump` / `diag`）、`doctor` 自检与离线 `replay` 回放。
 
 ---
@@ -66,7 +66,7 @@ Antigravity 宿主
                   ┌────────────────────┴────────────────────┐
                   ▼                                         ▼
          轨迹增量渲染与脱敏                         只读隔离后端进程
-     (render + safety::scrub)                   (codex / omp / pi / script)
+     (render + safety::scrub)                   (codex exec 只读沙箱)
                   └────────────────────┬────────────────────┘
                                        ▼
                         AdvisorEmissionGuard + Outbox
@@ -78,7 +78,7 @@ Antigravity 宿主
 
 ## 安装指南
 
-> **前置条件**：`PATH` 中至少有一个可用的审查后端（默认使用 `codex`）。预编译包原生支持 **macOS、Linux、Windows** 三平台，**无需安装 Rust**。
+> **前置条件**：`PATH` 中已有 `codex` CLI，且已配置可用的模型服务。预编译包原生支持 **macOS、Linux、Windows** 三平台，**无需安装 Rust**。
 
 ### 1. 让你的 Agent 自动安装（推荐）
 
@@ -130,7 +130,7 @@ agy-advisor install
 | `agy-advisor ctl models` | 列出当前后端可用模型 |
 | `agy-advisor ctl model <slug>` | 设置审查模型（支持 `--workspace`、`--global` 或仅当前会话；自定义网关可加 `--allow-unlisted`） |
 | `agy-advisor ctl effort <level>` | 设置思考强度（如 `inherit`、`low`、`medium`、`high` 等） |
-| `agy-advisor ctl backend <id>` | 切换审查后端（`codex`、`omp`、`pi`、`script`） |
+| `agy-advisor ctl backend <id>` | 切换审查后端（目前唯一可用的生产后端是 `codex`） |
 | `agy-advisor ctl logs [limit]` | 查看合并时间线日志（支持 `--run <id>` 与 `--follow`） |
 | `agy-advisor ctl dump [raw]` | 导出结构化审查记录（传入 `raw` 或 `--raw` 可附带后端原始事件流） |
 | `agy-advisor ctl diag [--out path]` | 导出经敏感信息脱敏的诊断包 |
@@ -144,8 +144,8 @@ agy-advisor install
 # 仅做轨迹渲染与脱敏校验（不调用模型后端）
 agy-advisor replay --transcript /path/to/transcript.jsonl --dry-render
 
-# 使用指定后端/模型做离线对比回放
-agy-advisor replay --transcript /path/to/transcript.jsonl --backend codex --model openai/gpt-5
+# 使用指定模型做离线对比回放
+agy-advisor replay --transcript /path/to/transcript.jsonl --backend codex --model gpt-6.2-sol
 
 # 端到端隔离自检与环境探测
 agy-advisor doctor

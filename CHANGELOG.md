@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **docs**: the READMEs, bug-report template, and example config no longer advertise `omp` / `pi` as usable backends; only `codex` is a production backend (`script` is a deterministic test stub). Removed the unsupported example backend tables and replaced the replay example's model with the official Codex model slug `gpt-6.2-sol`.
+
 ## [0.1.2] - 2026-12-08
 
 ### Changed

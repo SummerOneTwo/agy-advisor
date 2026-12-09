@@ -5,7 +5,7 @@
 
 enabled = true
 subagents = false
-backend = "codex"                # "codex" | "omp" | "pi" | "script"
+backend = "codex"                # only supported production backend; "script" is for tests
 
 review_mode = "turn"             # "turn" | "agent-end"
 review_interval = 3              # Trigger every N invocations
@@ -48,17 +48,3 @@ timeout = "180s"
 # still reports `codex_tool_call_canary` OK with it enabled: many gateway models cannot call tools
 # under a strict schema, which turns the reviewer into an unverified `notes: []` rubber stamp.
 output_schema = false
-
-[backends.omp]
-model = "inherit"
-effort = "inherit"
-tools = ["read", "grep", "glob"]
-allow_unlisted_model = false
-timeout = "180s"
-
-[backends.pi]
-model = "inherit"
-effort = "inherit"
-tools = ["read", "grep", "find", "ls"]
-allow_unlisted_model = false
-timeout = "180s"
