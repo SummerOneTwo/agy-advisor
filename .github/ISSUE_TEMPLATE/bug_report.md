@@ -15,7 +15,7 @@ A clear and concise description of what happened.
 ## Environment
 - OS: (e.g., macOS 15, Ubuntu 24.04, Windows 11)
 - `agy-advisor --version`:
-- Active backend (`codex` / `omp` / `pi` / `script`):
+- Active backend (`codex`, or `script` for tests):
 
 ## Diagnostics / Logs
 If applicable, attach scrubbed output from `agy-advisor doctor` or `agy-advisor ctl diag`.

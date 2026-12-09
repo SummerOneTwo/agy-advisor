@@ -47,7 +47,7 @@ That is why we built **`agy-advisor`** — an independent second pair of eyes ru
   - **Before sign-off (`Stop`)**: non-blocking by default (`stop_wait = "off"`, `< 10 ms`) so follow-up messages are never delayed — immediately gates already-detected blockers and runs the detached final review in the background for next-turn delivery, with opt-in synchronous pre-stop waiting (`stop_wait = "<N>s"` or `"strict"`).
 - **Default-Silent & Anti-Noise**: Strictly restrained prompting, `AdvisorEmissionGuard` (NFKC normalization, deduplication, non-blocker budgets), `immune_turns` cooldown, and `max_continuations` caps keep the advisor quiet unless there is a concrete technical issue.
 - **Custom Guardrails (`WATCHDOG.md`)**: Drop global or repo-level `WATCHDOG.md` rules (e.g., never weaken assertions, never merge with pending CI, always run full verification) that the advisor actively enforces.
-- **Multi-Backend & Inherit-First Models**: Supports `codex`, `omp`, `pi`, and deterministic `script` backends. Defaults to `inherit` so model and reasoning effort automatically follow your backend's live settings, with global, workspace, and session overrides.
+- **Codex & Inherit-First Models**: Uses the `codex` CLI as its read-only reviewer backend. Defaults to `inherit` so model and reasoning effort automatically follow Codex's live settings, with global, workspace, and session overrides.
 - **Zero-Harm Security & Full Observability**: Fail-open hooks (`p99 < 25 ms`, silent panic hook), outbound secret scrubbing & path redaction (`safety::scrub`), untrusted workspace config sanitization (strips executable overrides like `backends.*.bin`), output-only prompt-injection quarantine, plus `/advisor` controls (`status`, `ask`, `logs`, `dump`, `diag`), `doctor`, and offline `replay`.
 
 ---
@@ -66,7 +66,7 @@ Antigravity Host
                   ┌────────────────────┴────────────────────┐
                   ▼                                         ▼
         Transcript & Context                      Isolated Read-Only Backend
-   (incremental render + scrub)                 (codex / omp / pi / script)
+   (incremental render + scrub)                 (read-only codex exec)
                   └────────────────────┬────────────────────┘
                                        ▼
                         AdvisorEmissionGuard + Outbox
@@ -78,7 +78,7 @@ For architecture, operations, and troubleshooting, see [docs/](docs/README.md).
 
 ## Installation
 
-> **Prerequisite:** At least one supported reviewer backend installed on `PATH` (default: `codex`). Prebuilt binaries support **macOS, Linux, and Windows** — **no Rust required**.
+> **Prerequisite:** The `codex` CLI installed on `PATH` and configured with a working provider. Prebuilt binaries support **macOS, Linux, and Windows** — **no Rust required**.
 
 ### 1. Let Your Agent Install It (Recommended)
 
@@ -130,7 +130,7 @@ Inside Antigravity, use the installed `/advisor` skill, or invoke `agy-advisor c
 | `agy-advisor ctl models` | List available models for the active backend |
 | `agy-advisor ctl model <slug>` | Override model (`--workspace`, `--global`, or session-only; add `--allow-unlisted` for custom gateways) |
 | `agy-advisor ctl effort <level>` | Override reasoning effort (`inherit`, `low`, `medium`, `high`, etc.) |
-| `agy-advisor ctl backend <id>` | Switch backend (`codex`, `omp`, `pi`, `script`) |
+| `agy-advisor ctl backend <id>` | Switch reviewer backend (`codex` is the only supported production backend) |
 | `agy-advisor ctl logs [limit]` | View merged chronological timeline (`--run <id>` or `--follow`) |
 | `agy-advisor ctl dump [raw]` | Dump structured audit entries (pass `raw` or `--raw` for backend event streams) |
 | `agy-advisor ctl diag [--out path]` | Export a secret-scrubbed diagnostic archive |
@@ -144,8 +144,8 @@ Inside Antigravity, use the installed `/advisor` skill, or invoke `agy-advisor c
 # Dry-render transcript without calling an LLM backend
 agy-advisor replay --transcript /path/to/transcript.jsonl --dry-render
 
-# Evaluate a different backend/model offline
-agy-advisor replay --transcript /path/to/transcript.jsonl --backend codex --model openai/gpt-5
+# Replay a transcript with a different model offline
+agy-advisor replay --transcript /path/to/transcript.jsonl --backend codex --model gpt-6.2-sol
 
 # Inspect host/backend isolation and capabilities
 agy-advisor doctor
