@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::config::Config;
 use crate::safety;
-use crate::state::ToolRef;
+use crate::state::{AsyncHandle, AsyncToolKind, ToolRef};
 
 pub const PRIORITY_ARG_KEYS: &[&str] = &[
     "Path",
@@ -104,6 +104,8 @@ pub struct RawStep {
     pub tool_calls: Vec<RawToolCall>,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub truncated_fields: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub media: Vec<Value>,
 }
 
 impl RawStep {
@@ -515,10 +517,222 @@ fn render_generic_tool_call(tc: &RawToolCall, redact_globs: &GlobSet) -> String 
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AsyncStepEvent {
+    Open { key: String, handle: AsyncHandle },
+    CloseBySender(String),
+    CloseSubagents(Vec<String>),
+    CloseAllSubagents,
+    CloseOldestTask,
+}
+
 pub struct RenderedStep {
     pub text: String,
     pub meaningful: bool,
     pub is_yield_response: bool,
+    pub async_events: Vec<AsyncStepEvent>,
+}
+
+fn decode_arg_bool(args: &BTreeMap<String, Value>, key: &str) -> bool {
+    let Some(raw) = args.get(key) else {
+        return false;
+    };
+    match decode_arg_value(raw) {
+        Value::Bool(b) => b,
+        Value::String(s) => s.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+fn decode_arg_string_vec(args: &BTreeMap<String, Value>, key: &str) -> Vec<String> {
+    let Some(raw) = args.get(key) else {
+        return Vec::new();
+    };
+    match decode_arg_value(raw) {
+        Value::Array(arr) => arr
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        Value::String(s) if !s.trim().is_empty() => vec![s],
+        _ => Vec::new(),
+    }
+}
+
+fn classify_async_tool(name: &str) -> Option<AsyncToolKind> {
+    match name {
+        "run_command" => Some(AsyncToolKind::RunCommand),
+        "schedule" => Some(AsyncToolKind::Schedule),
+        "invoke_subagent" => Some(AsyncToolKind::InvokeSubagent),
+        "manage_task" => Some(AsyncToolKind::ManageTask),
+        "manage_subagents" => Some(AsyncToolKind::ManageSubagents),
+        _ => None,
+    }
+}
+
+fn extract_bg_task_id(content: &str) -> Option<String> {
+    let lower = content.to_ascii_lowercase();
+    for needle in [
+        "running as a background task with task id:",
+        "background task with task id:",
+        "task id:",
+        "\"taskid\":",
+        "\"task_id\":",
+    ] {
+        if let Some(pos) = lower.find(needle) {
+            let rest = content[pos + needle.len()..]
+                .trim_start()
+                .trim_start_matches(['"', '\'']);
+            let token: String = rest
+                .chars()
+                .take_while(|c| {
+                    !c.is_whitespace()
+                        && *c != '"'
+                        && *c != '\''
+                        && *c != ','
+                        && *c != ')'
+                        && *c != '}'
+                })
+                .collect();
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
+fn extract_subagent_conv_id(content: &str) -> Option<String> {
+    let needle = "\"conversationId\"";
+    let pos = content.find(needle)?;
+    let rest = &content[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let after_quote = after.strip_prefix('"')?;
+    let end = after_quote.find('"')?;
+    let id = after_quote[..end].trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+fn extract_message_sender(content: &str) -> Option<String> {
+    let msg_pos = content.find("[Message]")?;
+    let rest = &content[msg_pos..];
+    let sender_pos = rest.find("sender=")?;
+    let after = &rest[sender_pos + "sender=".len()..];
+    let token: String = after
+        .chars()
+        .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != ',' && *c != ']')
+        .collect();
+    (!token.is_empty()).then_some(token)
+}
+
+fn step_result_succeeded(step: &RawStep) -> bool {
+    !matches!(step.status.as_str(), "INVALID" | "ERROR" | "CANCELED")
+        && step.error_text().is_empty()
+}
+
+fn extract_generic_async_events(
+    step: &RawStep,
+    step_idx: i64,
+    tool_ref: Option<&ToolRef>,
+) -> Vec<AsyncStepEvent> {
+    if !step_result_succeeded(step) {
+        return Vec::new();
+    }
+    let Some(tref) = tool_ref else {
+        if step.status == "RUNNING"
+            || step
+                .content
+                .contains("running as a background task with task id:")
+        {
+            let id =
+                extract_bg_task_id(&step.content).unwrap_or_else(|| format!("step-{step_idx}"));
+            return vec![AsyncStepEvent::Open {
+                key: format!("task:{id}"),
+                handle: AsyncHandle {
+                    kind: AsyncToolKind::RunCommand,
+                    opened_step: step_idx,
+                    timer_condition: None,
+                },
+            }];
+        }
+        return Vec::new();
+    };
+
+    match tref.async_kind {
+        Some(AsyncToolKind::RunCommand) => {
+            if tref.is_daemon {
+                return Vec::new();
+            }
+            if step.status == "RUNNING"
+                || step
+                    .content
+                    .contains("running as a background task with task id:")
+            {
+                let id =
+                    extract_bg_task_id(&step.content).unwrap_or_else(|| format!("step-{step_idx}"));
+                return vec![AsyncStepEvent::Open {
+                    key: format!("task:{id}"),
+                    handle: AsyncHandle {
+                        kind: AsyncToolKind::RunCommand,
+                        opened_step: step_idx,
+                        timer_condition: None,
+                    },
+                }];
+            }
+            Vec::new()
+        }
+        Some(AsyncToolKind::Schedule) => {
+            if tref.is_daemon {
+                return Vec::new();
+            }
+            let id =
+                extract_bg_task_id(&step.content).unwrap_or_else(|| format!("step-{step_idx}"));
+            vec![AsyncStepEvent::Open {
+                key: format!("schedule:{id}"),
+                handle: AsyncHandle {
+                    kind: AsyncToolKind::Schedule,
+                    opened_step: step_idx,
+                    timer_condition: tref.async_target.clone(),
+                },
+            }]
+        }
+        Some(AsyncToolKind::InvokeSubagent) => {
+            let id = extract_subagent_conv_id(&step.content)
+                .unwrap_or_else(|| format!("step-{step_idx}"));
+            vec![AsyncStepEvent::Open {
+                key: format!("subagent:{id}"),
+                handle: AsyncHandle {
+                    kind: AsyncToolKind::InvokeSubagent,
+                    opened_step: step_idx,
+                    timer_condition: None,
+                },
+            }]
+        }
+        Some(AsyncToolKind::ManageTask) => {
+            if tref.async_action.as_deref() == Some("kill")
+                && let Some(ref tid) = tref.async_target
+            {
+                return vec![AsyncStepEvent::CloseBySender(tid.clone())];
+            }
+            Vec::new()
+        }
+        Some(AsyncToolKind::ManageSubagents) => match tref.async_action.as_deref() {
+            Some("kill_all") => vec![AsyncStepEvent::CloseAllSubagents],
+            Some("kill") if !tref.async_targets.is_empty() => {
+                vec![AsyncStepEvent::CloseSubagents(tref.async_targets.clone())]
+            }
+            _ => Vec::new(),
+        },
+        None => Vec::new(),
+    }
+}
+
+fn truncate_tool_output_head_tail(s: &str, head_bytes: usize, tail_bytes: usize) -> String {
+    safety::truncate_utf8_head_tail_with_marker(s, head_bytes, tail_bytes, |elided| {
+        format!(
+            "... [elided {elided} bytes — omitted text is UNKNOWN; do not claim missing details were fabricated unless verified directly] ..."
+        )
+    })
 }
 
 /// Render a single transcript step according to docs/reviewer.md, updating `pairing` on `PLANNER_RESPONSE`.
@@ -535,6 +749,7 @@ pub fn render_step(
             text: String::new(),
             meaningful: false,
             is_yield_response: false,
+            async_events: Vec::new(),
         };
     };
 
@@ -543,10 +758,18 @@ pub fn render_step(
             let req = extract_user_request(&step.content);
             let scrubbed = safety::scrub(&req);
             let bounded = safety::truncate_utf8_head_tail(&scrubbed, 2048, 1024);
+            let mut text = format!("[step {step_idx}] USER:\n{bounded}\n");
+            if !step.media.is_empty() {
+                text.push_str(&format!(
+                    "[user attached {} image/media item(s) visible to primary agent; invisible to text-only reviewer]\n",
+                    step.media.len()
+                ));
+            }
             RenderedStep {
-                text: format!("[step {step_idx}] USER:\n{bounded}\n"),
+                text,
                 meaningful: true,
                 is_yield_response: false,
+                async_events: Vec::new(),
             }
         }
         "PLANNER_RESPONSE" => {
@@ -555,6 +778,7 @@ pub fn render_step(
                     text: String::new(),
                     meaningful: false,
                     is_yield_response: false,
+                    async_events: Vec::new(),
                 };
             }
 
@@ -580,15 +804,41 @@ pub fn render_step(
                 .map(|fs| fs.tool_calls.as_slice())
                 .unwrap_or(step.tool_calls.as_slice());
 
-            // Record tool pairings (`s + 1 + i`), propagating sensitive-path status to GENERIC!
+            // Record tool pairings (`s + 1 + i`), propagating sensitive-path and async metadata to GENERIC!
             for (i, tc) in effective_calls.iter().enumerate() {
                 let is_sensitive = tool_targets_sensitive_path(tc, redact_globs);
+                let async_kind = classify_async_tool(&tc.name);
+                let is_daemon = matches!(
+                    async_kind,
+                    Some(AsyncToolKind::RunCommand | AsyncToolKind::Schedule)
+                ) && decode_arg_bool(&tc.args, "IsDaemon");
+                let async_action = matches!(
+                    async_kind,
+                    Some(AsyncToolKind::ManageTask | AsyncToolKind::ManageSubagents)
+                )
+                .then(|| decode_arg_string(&tc.args, "Action"))
+                .flatten();
+                let async_target = match async_kind {
+                    Some(AsyncToolKind::Schedule) => decode_arg_string(&tc.args, "TimerCondition"),
+                    Some(AsyncToolKind::ManageTask) => decode_arg_string(&tc.args, "TaskId"),
+                    _ => None,
+                };
+                let async_targets = if async_kind == Some(AsyncToolKind::ManageSubagents) {
+                    decode_arg_string_vec(&tc.args, "ConversationIds")
+                } else {
+                    Vec::new()
+                };
                 pairing.insert(
                     step_idx + 1 + i as i64,
                     ToolRef {
                         name: tc.name.clone(),
                         summary: summarize_tool_call(tc, is_sensitive),
                         is_sensitive,
+                        is_daemon,
+                        async_kind,
+                        async_action,
+                        async_target,
+                        async_targets,
                     },
                 );
             }
@@ -611,6 +861,7 @@ pub fn render_step(
                     text: format!("[step {step_idx}] AGENT (meta: {})\n", names.join(", ")),
                     meaningful: false,
                     is_yield_response: false,
+                    async_events: Vec::new(),
                 };
             }
 
@@ -642,6 +893,7 @@ pub fn render_step(
                 text: out,
                 meaningful: true,
                 is_yield_response: is_yield,
+                async_events: Vec::new(),
             }
         }
         "GENERIC" => {
@@ -652,8 +904,11 @@ pub fn render_step(
                     text: String::new(),
                     meaningful: false,
                     is_yield_response: false,
+                    async_events: Vec::new(),
                 };
             }
+            // Extract async lifecycle events BEFORE any early returns (RUNNING / sensitive path).
+            let async_events = extract_generic_async_events(step, step_idx, tool_ref);
             if tool_ref.is_some_and(|t| t.is_sensitive) {
                 return RenderedStep {
                     text: format!(
@@ -662,15 +917,20 @@ pub fn render_step(
                     ),
                     meaningful: true,
                     is_yield_response: false,
+                    async_events,
                 };
             }
             if step.status == "RUNNING" {
+                let daemon_note = if tool_ref.is_some_and(|t| t.is_daemon) {
+                    "background daemon — stays running"
+                } else {
+                    "backgrounded — final output arrives later as a task message"
+                };
                 return RenderedStep {
-                    text: format!(
-                        "[step {step_idx}] ← {tool_name} [backgrounded — final output arrives later as a task message]\n"
-                    ),
+                    text: format!("[step {step_idx}] ← {tool_name} [{daemon_note}]\n"),
                     meaningful: true,
                     is_yield_response: false,
+                    async_events,
                 };
             }
             let raw_err = step.error_text();
@@ -686,16 +946,30 @@ pub fn render_step(
             };
             let stripped = strip_generic_timestamp_header(&step.content);
             let scrubbed = safety::scrub(stripped.trim());
-            let bounded = safety::truncate_utf8_head_tail(&scrubbed, 1024, 512);
-            let text = if bounded.is_empty() {
+            let bounded = truncate_tool_output_head_tail(&scrubbed, 2048, 1024);
+            let mut text = if bounded.is_empty() {
                 format!("[step {step_idx}] ← {tool_name} [{status_tag}]\n")
             } else {
                 format!("[step {step_idx}] ← {tool_name} [{status_tag}]:\n{bounded}\n")
             };
+            if stripped.contains("Showing binary file of type image/") {
+                text.push_str(
+                    "[image file returned to primary agent; text-only reviewer cannot inspect pixels — do not guess visual content]\n",
+                );
+            } else if stripped.contains("Showing binary file of type ") {
+                text.push_str("[binary file output not shown to text-only reviewer]\n");
+            }
+            if !step.media.is_empty() {
+                text.push_str(&format!(
+                    "[tool returned {} media item(s) invisible to text-only reviewer]\n",
+                    step.media.len()
+                ));
+            }
             RenderedStep {
                 text,
                 meaningful: true,
                 is_yield_response: false,
+                async_events,
             }
         }
         "SYSTEM_MESSAGE" => {
@@ -704,7 +978,14 @@ pub fn render_step(
                     text: String::new(),
                     meaningful: false,
                     is_yield_response: false,
+                    async_events: Vec::new(),
                 };
+            }
+            let mut async_events = Vec::new();
+            if let Some(sender) = extract_message_sender(&step.content) {
+                async_events.push(AsyncStepEvent::CloseBySender(sender));
+            } else if step.content.contains("Task finished with result:") {
+                async_events.push(AsyncStepEvent::CloseOldestTask);
             }
             if step.source == "SYSTEM_SDK" {
                 let first_line = step
@@ -719,14 +1000,16 @@ pub fn render_step(
                     ),
                     meaningful: false,
                     is_yield_response: false,
+                    async_events,
                 };
             }
             let scrubbed = safety::scrub(step.content.trim());
-            let bounded = safety::truncate_utf8_head_tail(&scrubbed, 1024, 512);
+            let bounded = truncate_tool_output_head_tail(&scrubbed, 2048, 1024);
             RenderedStep {
                 text: format!("[step {step_idx}] ← SYSTEM [task/message]:\n{bounded}\n"),
                 meaningful: true,
                 is_yield_response: false,
+                async_events,
             }
         }
         "CHECKPOINT" => {
@@ -738,6 +1021,7 @@ pub fn render_step(
                 ),
                 meaningful: true,
                 is_yield_response: false,
+                async_events: Vec::new(),
             }
         }
         "ERROR_MESSAGE" => {
@@ -747,12 +1031,14 @@ pub fn render_step(
                 text: format!("[step {step_idx}] ERROR: {bounded}\n"),
                 meaningful: true,
                 is_yield_response: false,
+                async_events: Vec::new(),
             }
         }
         _ => RenderedStep {
             text: String::new(),
             meaningful: false,
             is_yield_response: false,
+            async_events: Vec::new(),
         },
     }
 }
@@ -900,5 +1186,115 @@ mod tests {
         );
         assert!(!out2.meaningful);
         assert!(out2.text.is_empty());
+    }
+
+    #[test]
+    fn renders_media_null_safe_binary_image_elision_and_async_events() {
+        let tmp = TempDir::new().unwrap();
+        let compact = tmp.path().join("transcript.jsonl");
+        let cfg = Config::default();
+        let globs = cfg.build_redact_globset();
+        let mut pairing = BTreeMap::new();
+        let mut full_reader = FullTranscriptReader::for_compact_path(&compact);
+
+        // Explicit `"media": null` MUST deserialize cleanly without dropping USER_INPUT!
+        let user_null_media: RawStep = serde_json::from_str(
+            r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nHello\n</USER_REQUEST>","media":null}"#,
+        )
+        .unwrap();
+        let r0 = render_step(
+            &user_null_media,
+            1,
+            &mut pairing,
+            &mut full_reader,
+            &cfg,
+            &globs,
+        );
+        assert!(r0.meaningful);
+        assert!(r0.text.contains("Hello"));
+        assert!(!r0.text.contains("attached"));
+
+        // Non-empty media annotates count without leaking raw blobs
+        let user_media: RawStep = serde_json::from_str(
+            r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nCheck screenshot\n</USER_REQUEST>","media":[{"mimeType":"image/png","data":"HUGE_BLOB"}]}"#,
+        )
+        .unwrap();
+        let r1 = render_step(&user_media, 2, &mut pairing, &mut full_reader, &cfg, &globs);
+        assert!(r1.text.contains("user attached 1 image/media"));
+        assert!(!r1.text.contains("HUGE_BLOB"));
+
+        // Daemon run_command vs non-daemon background task + schedule + invoke_subagent
+        let planner: RawStep = serde_json::from_str(
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[
+                {"name":"run_command","args":{"CommandLine":"\"npm run dev\"","IsDaemon":"true"}},
+                {"name":"run_command","args":{"CommandLine":"\"cargo test\""}},
+                {"name":"schedule","args":{"DurationSeconds":"60","TimerCondition":"\"conv/task-4\""}},
+                {"name":"invoke_subagent","args":{"TypeName":"\"research\""}},
+                {"name":"read_file","args":{"Path":"\"a.png\""}}
+            ]}"#,
+        )
+        .unwrap();
+        let _ = render_step(&planner, 3, &mut pairing, &mut full_reader, &cfg, &globs);
+
+        // step 3 = daemon RUNNING -> NO async handle opened
+        let g3: RawStep = serde_json::from_str(
+            r#"{"step_index":3,"type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: conv/task-3"}"#,
+        )
+        .unwrap();
+        let r3 = render_step(&g3, 4, &mut pairing, &mut full_reader, &cfg, &globs);
+        assert!(r3.async_events.is_empty());
+        assert!(r3.text.contains("background daemon"));
+
+        // step 4 = normal RUNNING -> opens task:conv/task-4
+        let g4: RawStep = serde_json::from_str(
+            r#"{"step_index":4,"type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: conv/task-4"}"#,
+        )
+        .unwrap();
+        let r4 = render_step(&g4, 5, &mut pairing, &mut full_reader, &cfg, &globs);
+        assert_eq!(r4.async_events.len(), 1);
+        assert!(matches!(
+            &r4.async_events[0],
+            AsyncStepEvent::Open { key, .. } if key == "task:conv/task-4"
+        ));
+
+        // step 5 = schedule DONE -> opens schedule handle with timer_condition
+        let g5: RawStep = serde_json::from_str(
+            r#"{"step_index":5,"type":"GENERIC","status":"DONE","content":"Tool is running as a background task with task id: conv/task-5"}"#,
+        )
+        .unwrap();
+        let r5 = render_step(&g5, 6, &mut pairing, &mut full_reader, &cfg, &globs);
+        assert_eq!(r5.async_events.len(), 1);
+
+        // step 6 = invoke_subagent DONE -> opens subagent:sub-abc
+        let g6: RawStep = serde_json::from_str(
+            r#"{"step_index":6,"type":"GENERIC","status":"DONE","content":"Created: {\"conversationId\": \"sub-abc\"}"}"#,
+        )
+        .unwrap();
+        let r6 = render_step(&g6, 7, &mut pairing, &mut full_reader, &cfg, &globs);
+        assert!(matches!(
+            &r6.async_events[0],
+            AsyncStepEvent::Open { key, .. } if key == "subagent:sub-abc"
+        ));
+
+        // step 7 = read_file on image -> annotates pixel-invisibility
+        let g7: RawStep = serde_json::from_str(
+            r#"{"step_index":7,"type":"GENERIC","status":"DONE","content":"Showing binary file of type image/png"}"#,
+        )
+        .unwrap();
+        let r7 = render_step(&g7, 8, &mut pairing, &mut full_reader, &cfg, &globs);
+        assert!(r7.text.contains("text-only reviewer cannot inspect pixels"));
+
+        // Long output uses explicit UNKNOWN elision warning
+        let long_body = "x".repeat(5000);
+        let g8 = RawStep {
+            step_index: Some(8),
+            step_type: "GENERIC".into(),
+            status: "DONE".into(),
+            content: long_body,
+            ..Default::default()
+        };
+        let r8 = render_step(&g8, 9, &mut pairing, &mut full_reader, &cfg, &globs);
+        assert!(r8.text.contains("[elided "));
+        assert!(r8.text.contains("omitted text is UNKNOWN"));
     }
 }

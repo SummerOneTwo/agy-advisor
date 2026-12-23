@@ -664,6 +664,7 @@ fn compute_codex_turn_usage_and_session(
                     raw_cum_input_tokens: 0,
                     raw_cum_cached_tokens: 0,
                     raw_cum_output_tokens: 0,
+                    prompt_version: 0,
                 });
             h.session_id = id;
             h.model = model;
@@ -696,6 +697,7 @@ pub fn build_codex_exec_args(
 ) -> Vec<String> {
     let mut args = vec![
         "exec".to_string(),
+        "--strict-config".to_string(),
         "-p".to_string(),
         CODEX_PROFILE_NAME.to_string(),
     ];
@@ -1437,7 +1439,6 @@ fn run_codex_live_canary(
             schema_path.as_deref(),
             &mcp_last,
         );
-        mcp_args.insert(1, "--strict-config".into());
         if let Some(pos) = mcp_args.iter().position(|a| a == "-o") {
             mcp_args.insert(pos, "-c".into());
             mcp_args.insert(
@@ -1552,18 +1553,29 @@ fn run_codex_live_canary(
         }
     };
 
-    let mut args = build_codex_exec_args(
+    let loaded_cfg = crate::config::Config::load(
+        &env_ctx.data_dir,
+        (!env_ctx.workspace_root.as_os_str().is_empty())
+            .then_some(env_ctx.workspace_root.as_path()),
+    );
+    let resolved = crate::model::resolve_for_backend(
+        &CodexBackend,
+        env_ctx,
+        &loaded_cfg,
+        &crate::state::State::default(),
+    );
+
+    let args = build_codex_exec_args(
         &canary_root,
         SessionMode::Ephemeral,
         None,
         active_provider.as_deref(),
         &mcp_keys,
-        Some(codex_cfg.model.as_str()),
-        Some(codex_cfg.effort.as_str()),
+        resolved.model.as_deref(),
+        resolved.effort.as_deref(),
         schema_path.as_deref(),
         &last_json,
     );
-    args.insert(1, "--strict-config".into());
 
     if create_private_file(&probe_file)
         .and_then(|mut f| f.write_all(format!("{probe_token}\n").as_bytes()))
@@ -1813,10 +1825,11 @@ mod tests {
             last,
         );
         assert_eq!(args[0], "exec");
-        assert_eq!(args[1], "-p");
-        assert_eq!(args[2], "agy-advisor");
-        assert_eq!(args[3], "resume");
-        assert_eq!(args[4], "019b1111-2222-7333-8444-555566667777");
+        assert_eq!(args[1], "--strict-config");
+        assert_eq!(args[2], "-p");
+        assert_eq!(args[3], "agy-advisor");
+        assert_eq!(args[4], "resume");
+        assert_eq!(args[5], "019b1111-2222-7333-8444-555566667777");
         assert!(
             args.iter()
                 .any(|a| a == "model_providers.gateway.request_max_retries=1")

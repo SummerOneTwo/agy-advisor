@@ -96,6 +96,10 @@ pub enum Commands {
         #[arg(long)]
         dry_render: bool,
         #[arg(long)]
+        step_range: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
         backend: Option<String>,
         #[arg(long)]
         model: Option<String>,
@@ -236,6 +240,8 @@ pub fn run(cli: Cli) -> Result<(), String> {
             transcript,
             scan_all_local,
             dry_render,
+            step_range,
+            workspace,
             backend,
             model,
             effort,
@@ -243,6 +249,8 @@ pub fn run(cli: Cli) -> Result<(), String> {
             transcript.as_deref(),
             scan_all_local,
             dry_render,
+            step_range.as_deref(),
+            workspace.as_deref(),
             backend.as_deref(),
             model.as_deref(),
             effort.as_deref(),

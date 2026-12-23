@@ -141,6 +141,21 @@ pub fn load_context(
     workspace_root: &Path,
     redact_globs: &GlobSet,
 ) -> LoadedContext {
+    load_context_inner(Some(data_dir), workspace_root, redact_globs)
+}
+
+/// Load ONLY confined project context (`AGENTS.md`, `GEMINI.md`, `.agents/rules/*.md`, and
+/// workspace `WATCHDOG.md`) without the user's global `$PLUGIN_DATA/WATCHDOG.md` (used by
+/// offline `replay --workspace` to avoid leaking unrelated global rules into historical replays).
+pub fn load_project_only_context(workspace_root: &Path, redact_globs: &GlobSet) -> LoadedContext {
+    load_context_inner(None, workspace_root, redact_globs)
+}
+
+fn load_context_inner(
+    global_data_dir: Option<&Path>,
+    workspace_root: &Path,
+    redact_globs: &GlobSet,
+) -> LoadedContext {
     let canon_ws = fs::canonicalize(workspace_root).ok();
 
     let mut project_parts: Vec<String> = Vec::new();
@@ -189,12 +204,14 @@ pub fn load_context(
     }
 
     let mut watchdog_parts = Vec::new();
-    let global_wd = data_dir.join("WATCHDOG.md");
-    if let Ok(canon) = verify_confined_file(&global_wd, None, redact_globs)
-        && let Some(raw) = read_bounded_scrubbed_file(&canon, MAX_WATCHDOG_BYTES)
-    {
-        let expanded = expand_watchdog_content(&raw, data_dir, None, redact_globs);
-        watchdog_parts.push(format!("[User WATCHDOG.md]\n{}", expanded.trim()));
+    if let Some(data_dir) = global_data_dir {
+        let global_wd = data_dir.join("WATCHDOG.md");
+        if let Ok(canon) = verify_confined_file(&global_wd, None, redact_globs)
+            && let Some(raw) = read_bounded_scrubbed_file(&canon, MAX_WATCHDOG_BYTES)
+        {
+            let expanded = expand_watchdog_content(&raw, data_dir, None, redact_globs);
+            watchdog_parts.push(format!("[User WATCHDOG.md]\n{}", expanded.trim()));
+        }
     }
 
     if let Some(ref ws_root) = canon_ws {

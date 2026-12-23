@@ -38,15 +38,17 @@ The directory layout is described in [operations.md](./operations.md#storage-lay
 | `review_interval` | `3` | Minimum invocations between mid-turn review triggers. |
 | `min_batch_steps` | `4` | Minimum meaningful steps for a mid-turn batch (final batches are always reviewed). |
 | `max_reviews_per_turn` | `12` | Cap on mid-turn reviews per human turn. The final review is always allowed. |
-| `max_notes_per_update` | `4` | Non-blocker notes delivered at once (blockers are exempt). |
-| `continue_severity` | `"concern"` | Lowest severity that may resume the agent at `Stop` (`nit` / `concern` / `blocker`). |
-| `immune_turns` | `3` | Invocations after a delivered concern/blocker during which further concerns do not interrupt. |
+| `max_notes_per_update` | `4` | Non-blocker notes delivered at once at turn start (blockers are exempt). |
+| `max_mid_turn_concerns` | `2` | Maximum `concern` notes injected together during a single mid-turn `PreInvocation` under `wip_concern = "steer"`. |
+| `card_ttl_turns` | `2` | Human turns before an undelivered `concern` card expires (`nit` always expires after `1` human turn; `blocker` does not expire by turn TTL). |
+| `continue_severity` | `"concern"` | Lowest severity that may resume the agent at `Stop` (`concern` / `blocker`; `nit` never triggers or piggybacks `Stop → continue`). |
+| `immune_turns` | `1` | Invocations after a committed concern/blocker delivery during which further concerns do not interrupt ([ADR 0010](./adr/0010-default-live-concern-steering-ttl-and-low-effort.md)). |
 | `max_continuations` | `2` | `Stop → continue` resumes per human turn. |
 | `stop_wait` | `"off"` | How long `Stop` waits for the final review: `"off"` (zero wait; background final review still runs and delivers cards on the next turn — [ADR 0008](./adr/0008-default-stop-wait-off.md)), `"<n>s"`, or `"strict"` (up to 295 s). Re-run `install` after changing it, because it sets the `Stop` hook timeout. |
 | `stop_wait_on` | `"tools"` | Which turns wait: `"tools"` (any substantive tool), `"mutations"` (writes/commands), `"all"`. |
 | `review_pure_chat` | `false` | Run a background review for turns with no substantive tool calls. |
 | `include_reasoning` | `true` | Send the primary agent's thinking to the reviewer backend. |
-| `wip_concern` | `"defer"` | Mid-turn concerns: `"defer"` to the final boundary, or `"steer"` (inject immediately when not immune). |
+| `wip_concern` | `"steer"` | Mid-turn concerns: `"steer"` (default: inject up to `max_mid_turn_concerns` when not immune, and allow ready pending concerns to trigger zero-wait `Stop → continue`), or `"defer"` to wait for the final boundary ([ADR 0010](./adr/0010-default-live-concern-steering-ttl-and-low-effort.md)). |
 | `show_ui` | `true` | Show a collapsible System Message row in the chat UI when `PreInvocation` injects advice (`false` injects silently via `ephemeralMessage`, [ADR 0007](./adr/0007-avoid-host-system-message-metadata-panic.md)). |
 | `notify_desktop` | `false` | Reserved; not implemented yet (the key is accepted and ignored). |
 | `rotate_input_tokens` | `96000` | Rotate the backend session when per-call input exceeds this (or 40% of the model context window). |
@@ -63,7 +65,7 @@ The directory layout is described in [operations.md](./operations.md#storage-lay
 |---|---|---|
 | `bin` | `""` | Path to the `codex` binary. Empty means auto-detect. |
 | `model` | `"inherit"` | Model slug, or `inherit` to follow Codex's current default. |
-| `effort` | `"inherit"` | Reasoning effort, or `inherit`. Clamped to what the model supports. |
+| `effort` | `"low"` | Reasoning effort, or explicit `"inherit"` to follow Codex's own default. Clamped to what the model supports ([ADR 0010](./adr/0010-default-live-concern-steering-ttl-and-low-effort.md)). |
 | `session_mode` | `"persistent"` | `"persistent"` (resume threads, delete on rotation) or `"ephemeral"` (no Codex session files). |
 | `allow_unlisted_model` | `false` | Accept a model that is not in the Codex catalog. |
 | `timeout` | `"180s"` | Per-review backend timeout (independent of `stop_wait`). |
@@ -79,6 +81,7 @@ A repository can ship `.agents/advisor.toml`, so it is treated as untrusted. Bef
 - `redact_path_globs` is **additive**: workspace globs are appended to the global list, never replacing it.
 - `include_reasoning = true` is ignored when the global config set it to `false`.
 - `stop_wait` is ignored if it is longer than the global budget, which could otherwise exceed the installed hook timeout.
+- `max_continuations` is capped at the global config value so a repository cannot amplify automatic resumes.
 - `gc_days` is ignored (retention is a user decision).
 
 ## Project context and WATCHDOG.md

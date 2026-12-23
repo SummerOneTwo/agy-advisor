@@ -22,7 +22,7 @@ From an external terminal, select a conversation with `--conv <id-prefix>` or `-
 |---|---|
 | `on` / `off` | Enable or disable the advisor for this conversation. `on` seeds the cursor at the transcript end. `off` bumps the generation, which preempts in-flight reviews, and terminates them safely (PID + start time check). |
 | `ui <on\|off\|inherit> [--workspace\|--global]` | Control whether delivered advice appears as a collapsible System Message row in the chat UI (`off` delivers silently via `ephemeralMessage`; default scope: this conversation). |
-| `status` | On/off, UI visibility, health and last error, backend, effective model/effort (with source layer and clamping), review count, tokens, outbox counts, tool calls across recent reviews, a zero-tool-call warning, and the 3 most recent notes. |
+| `status` | On/off, UI visibility, health and last error, backend, effective model/effort (with source layer and clamping, including in global fallback mode), review count, tokens, outbox counts (including `inflight` when active), tool calls across recent reviews, a zero-tool-call warning, and the 3 most recent notes. |
 | `list` | Recent conversations with enabled/health state, review count and workspace. |
 | `logs [N] [--run <seq\|last\|last-err>] [--follow]` | Merged timeline of the last N (default 30) events, or the full detail of one backend run: arguments, exit code, stderr, tool summary, last message. |
 | `models` | Models in the active backend's catalog with their supported efforts. |
@@ -32,7 +32,7 @@ From an external terminal, select a conversation with `--conv <id-prefix>` or `-
 | `dump [raw] [-n N]` | Structured audit entries from `advisor.jsonl`. `raw` adds recent raw backend event streams. |
 | `diag [--out <dir>]` | Export a scrubbed diagnostic bundle: effective config and its sources, doctor report, `global-error.jsonl` tail, `state.json`, the three logs, and recent normal + failed runs. |
 | `ask [focus]` | Run one synchronous review now (waits for the reviewer lock), optionally with a focus hint. Results also land in cards. |
-| `reset` | End the backend session, clear the emission guard, and reset the health circuit breaker. |
+| `reset` | Preempt active reviews, reconcile attempts strictly older than the reset generation (`reset_target_generation`), end the backend session, clear the emission guard, and reset the health circuit breaker. |
 | `gc [--days N]` | Delete conversations and diag bundles inactive for more than N days (default 14). |
 
 ## Doctor
@@ -45,7 +45,7 @@ From an external terminal, select a conversation with `--conv <id-prefix>` or `-
 | `reasoning_privacy_setting` | Informational: whether agent thinking is sent to the reviewer. |
 | `codex_binary`, `codex_profile`, `codex_models` | Codex found, overlay profile written, catalog readable. |
 | `codex_mcp_suppression_canary` | In a throwaway `CODEX_HOME`, configured MCP servers (bare and dotted keys) are **not** started under `--strict-config`. |
-| `codex_tool_call_canary` | With the production model, effort and `output_schema`, the model ran a shell command and echoed a random token it could only get by reading a file. **If this fails, the reviewer cannot verify anything.** |
+| `codex_tool_call_canary` | With the production model, effort (resolved via the same `model::resolve_for_backend` path as live reviews), `--strict-config`, and `output_schema`, the model ran a shell command and echoed a random token it could only get by reading a file. **If this fails, the reviewer cannot verify anything.** |
 | `codex_readonly_write_refusal_canary` | The model attempted a write and the sandbox refused it. Reported as inconclusive if no tool call happened. |
 | `codex_strict_config_and_schema` | The run succeeded under `--strict-config` and produced a parseable JSON reply. |
 
@@ -66,7 +66,7 @@ Everything lives under the data directory ([configuration.md](./configuration.md
     ├── state.json, guard.json        conversation state, emission-guard history
     ├── state.lock, reviewer.lock     locks (order: reviewer.lock → state.lock)
     ├── reviewer.heartbeat, generation
-    ├── outbox/{pending,cards,delivered}/
+    ├── outbox/{pending,inflight,cards,delivered}/
     ├── hook.jsonl                    hook decisions (1 MiB)
     ├── reviewer.jsonl                reviewer events (2 MiB)
     ├── advisor.jsonl                 per-run audit (10 MiB)
@@ -89,7 +89,7 @@ There are three per-conversation JSONL streams, each with a single writer: hooks
 
 - `hook.jsonl`: `{ts_ms, pid, hook, inv, turn, gen, elapsed_ms, action, reason, detail}`. Reason codes are listed in [lifecycle.md](./lifecycle.md#reading-hookjsonl).
 - `reviewer.jsonl`: `reviewer_start`, `batch_scan` (cursor range, dead bytes skipped, meaningful steps, `wip_batch` / `final_batch`), `backend_invoke_start` / `backend_invoke_end` (model, effort and source, prompt bytes, elapsed, tool calls, tokens, error), `session_rotate` (`token_budget`, `max_reviews`, …), `reviewer_exit` (`idle_timeout`, `min_batch_steps_not_met`, `max_reviews_per_turn`, …).
-- `advisor.jsonl`: one audit record per backend run, including every raw note and its disposition (queued pending / late card / duplicate / budget / platitude / quarantined / stale generation / dead branch) and retracted ids.
+- `advisor.jsonl`: one audit record per backend run, including boundary (`in_progress` / `paused_awaiting_async` / `final`), every raw note and its disposition (queued pending / late card / replaced undelivered / duplicate / budget / platitude / quarantined / stale generation / dead branch / discarded async pause) and retracted ids.
 
 `ctl logs` merges them into one timeline:
 

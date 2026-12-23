@@ -43,11 +43,11 @@ AI Coding Agent 很擅长把事情做完，但也极其擅长在出错时“把�
 
 - **独立只读轨迹审查**：每个会话独立拉起脱离式后台守护进程（`review`），增量阅读原始轨迹与内联编辑片段，按需用只读工具独立取证；绝不修改工作区文件，强制 `--strict-config` / 禁用外部 MCP 与插件，并通过 `AGY_ADVISOR_CHILD=1` 阻断自递归。
 - **步间纠偏 + 收尾门禁（阶段感知投递）**：
-  - **执行中（`PreInvocation` / `PostInvocation`）**：仅对真正的 `blocker` 立即通过两阶段原子 Outbox（`pending` -> `inflight` -> `done`）插话纠偏，`concern` / `nit` 默认延后（`wip_concern = "defer"`），不打断正常施工节奏。
-  - **收尾前（`Stop`）**：默认零阻塞（`stop_wait = "off"`，`< 10 ms` 立即解锁发送框，绝不卡下一条消息发送）——已就绪的 `blocker` 当场拦截，终审在后台独立跑完后于下一轮开头自动注入；需要收尾同步等待拦停时可按需开启 `stop_wait = "<N>s"` 或 `"strict"`。
-- **默认沉默、严格防噪**：克制提示词设计 + `AdvisorEmissionGuard`（NFKC 归一化去重、严重度预算）+ `immune_turns` 冷却期 + `max_continuations` 续跑上限，没硬伤时不废话，不刷屏、不死循环。
+  - **执行中（`PreInvocation` / `PostInvocation`）**：默认开启步间 `concern` 纠偏（`wip_concern = "steer"`、`immune_turns = 1`、`max_mid_turn_concerns = 2`）与 `blocker` 立即拦截，通过基于 `outbox/inflight/` 的可恢复事务协议（`Staging -> AwaitingEvidence -> Committing / RollingBack`）防取消/重发丢卡；`nit` 严格保持最低优先级（仅回合初搭车，1 轮过期）。
+  - **收尾前（`Stop`）**：默认零阻塞（`stop_wait = "off"`，`< 10 ms` 立即解锁发送框，绝不卡下一条消息发送）——当场拦截已就绪的 `blocker` 及 `wip_concern = "steer"` 下的已就绪 `concern`（绝不为 `nit` 续跑），终审在后台独立跑完后于下一轮开头按人类回合 TTL（`card_ttl_turns = 2`）自动注入；需要收尾同步等待拦停时可按需开启 `stop_wait = "<N>s"` 或 `"strict"`。
+- **默认沉默、严格防噪**：三态边界判定（`in_progress` / `paused_awaiting_async` / `final`）消除异步等待期的误报；克制提示词 + 语义版 `AdvisorEmissionGuard`（仅确认送达后入库、3-gram 相似度 + 硬冲突否决、未送达卡片原子替换）+ `immune_turns` 冷却期 + `max_continuations` 续跑上限，没硬伤时不废话，不刷屏、不死循环。
 - **自定义守则（`WATCHDOG.md`）**：支持全局与项目级 `<workspace>/.agents/WATCHDOG.md` 叠加规则（例如禁止调低测试阈值、禁止跳过全量测试、禁止带红灯 CI 合并），由审查者持续把关。
-- **Codex 审查与配置实时跟随**：使用 `codex` CLI 作为只读审查后端；默认 `inherit` 自动跟随 Codex 当前模型与思考强度，同时支持全局、工作区、当前会话三层覆盖。
+- **Codex 审查与敏捷默认配置**：使用 `codex` CLI 作为只读审查后端（全程启用 `--strict-config`，模型默认 `inherit` 自动跟随 Codex 当前模型，推理强度默认 `"low"`），同时支持全局、工作区、当前会话三层覆盖。
 - **宿主零伤害与全链路可观测**：Hook 严格 Fail-open（`p99 < 25 ms`、静默 Panic 兜底），出站全量密钥与敏感路径脱敏（`safety::scrub`），自动剥离不可信工作区配置中的可执行路径覆盖（`backends.*.bin`），入站采用 `output-only` 提示词注入隔离；内置 `/advisor` 交互命令（`status` / `ask` / `logs` / `dump` / `diag`）、`doctor` 自检与离线 `replay` 回放。
 
 ---
@@ -141,11 +141,11 @@ agy-advisor install
 ### 离线回放与诊断
 
 ```bash
-# 仅做轨迹渲染与脱敏校验（不调用模型后端）
-agy-advisor replay --transcript /path/to/transcript.jsonl --dry-render
+# 仅做切片轨迹渲染与脱敏校验（不调用模型后端）
+agy-advisor replay --transcript /path/to/transcript.jsonl --step-range 10..25 --dry-render
 
-# 使用指定模型做离线对比回放
-agy-advisor replay --transcript /path/to/transcript.jsonl --backend codex --model gpt-6.2-sol
+# 使用指定模型做离线对比回放（可挂载只读工作区，绝不删除原目录）
+agy-advisor replay --transcript /path/to/transcript.jsonl --step-range 10..25 --workspace /path/to/repo --backend codex --model gpt-6.2-sol --effort low
 
 # 端到端隔离自检与环境探测
 agy-advisor doctor

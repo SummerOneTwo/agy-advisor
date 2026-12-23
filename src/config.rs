@@ -158,7 +158,7 @@ impl Default for CodexBackendConfig {
         Self {
             bin: String::new(),
             model: "inherit".to_string(),
-            effort: "inherit".to_string(),
+            effort: "low".to_string(),
             session_mode: SessionMode::Persistent,
             allow_unlisted_model: false,
             timeout: "180s".to_string(),
@@ -259,6 +259,8 @@ pub struct Config {
     pub min_batch_steps: u32,
     pub max_reviews_per_turn: u32,
     pub max_notes_per_update: usize,
+    pub max_mid_turn_concerns: usize,
+    pub card_ttl_turns: u64,
     pub continue_severity: Severity,
     pub immune_turns: u64,
     pub max_continuations: u32,
@@ -290,14 +292,16 @@ impl Default for Config {
             min_batch_steps: 4,
             max_reviews_per_turn: 12,
             max_notes_per_update: 4,
+            max_mid_turn_concerns: 2,
+            card_ttl_turns: 2,
             continue_severity: Severity::Concern,
-            immune_turns: 3,
+            immune_turns: 1,
             max_continuations: 2,
             stop_wait: StopWait::Off,
             stop_wait_on: StopWaitOn::Tools,
             review_pure_chat: false,
             include_reasoning: true,
-            wip_concern: WipConcern::Defer,
+            wip_concern: WipConcern::Steer,
             show_ui: true,
             notify_desktop: false,
             rotate_input_tokens: 96_000,
@@ -377,6 +381,13 @@ fn sanitize_workspace_overlay(ws_val: &mut toml::Value, global_cfg: &Config) -> 
         if ws_secs > global_secs {
             tbl.remove("stop_wait");
         }
+    }
+
+    // Prevent untrusted workspace config from raising max_continuations above the global cap
+    if let Some(ws_mc) = tbl.get("max_continuations").and_then(|v| v.as_integer())
+        && ws_mc > global_cfg.max_continuations as i64
+    {
+        tbl.remove("max_continuations");
     }
 
     // Prevent untrusted workspace config from controlling global data GC retention
@@ -497,6 +508,16 @@ impl Config {
         safety::build_globset(&self.redact_path_globs)
     }
 
+    pub fn backend_default_effort(backend_id: &str) -> String {
+        match backend_id {
+            "codex" => CodexBackendConfig::default().effort,
+            "omp" => ExternalAgentBackendConfig::default_omp().effort,
+            "pi" => ExternalAgentBackendConfig::default_pi().effort,
+            "script" => ScriptBackendConfig::default().effort,
+            _ => "inherit".to_string(),
+        }
+    }
+
     pub fn backend_model_pref_from_table(
         tbl: &toml::Table,
         backend_id: &str,
@@ -523,14 +544,16 @@ review_interval = 3
 min_batch_steps = 4
 max_reviews_per_turn = 12
 max_notes_per_update = 4
-continue_severity = "concern"     # "nit" | "concern" | "blocker"
-immune_turns = 3
+max_mid_turn_concerns = 2
+card_ttl_turns = 2
+continue_severity = "concern"     # "concern" | "blocker"
+immune_turns = 1
 max_continuations = 2
 stop_wait = "off"                 # "off" | "<n>s" | "strict"
 stop_wait_on = "tools"            # "tools" | "mutations" | "all"
 review_pure_chat = false
 include_reasoning = true
-wip_concern = "defer"             # "defer" | "steer"
+wip_concern = "steer"             # "defer" | "steer"
 show_ui = true                    # show collapsible System Message row in UI (false = hidden)
 notify_desktop = false
 rotate_input_tokens = 96000
@@ -543,7 +566,7 @@ gc_days = 14                      # auto lazy GC (0 disables automatic GC)
 [backends.codex]
 bin = ""
 model = "inherit"
-effort = "inherit"
+effort = "low"
 session_mode = "persistent"       # "persistent" | "ephemeral"
 allow_unlisted_model = false
 timeout = "180s"
@@ -716,14 +739,27 @@ pub fn set_private_file_perms(path: &Path) {
     let _ = path;
 }
 
-/// Create/truncate a file directly with `0600` mode on Unix (eliminates `0644 -> 0600` TOCTOU window).
+/// Create/truncate a file directly with `0600` mode on Unix (eliminates `0644 -> 0600` TOCTOU window)
+/// and `O_NOFOLLOW` so symlinks at the final path component are never followed.
 pub fn create_private_file(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).write(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+/// Create a brand-new file exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW` on Unix) with `0600` mode.
+pub fn create_private_file_exclusive(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     opts.open(path)
 }

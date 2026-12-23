@@ -196,8 +196,16 @@ pub fn resolve_for_backend(
                 }
                 TierSetting::Unset => match parse_tier_setting(gl_effort.as_ref()) {
                     TierSetting::Value(e) => (Some(e), "global".to_string()),
-                    TierSetting::ExplicitInherit | TierSetting::Unset => {
-                        (defaults.effort.clone(), "inherit".to_string())
+                    TierSetting::ExplicitInherit => {
+                        (defaults.effort.clone(), "inherit (global)".to_string())
+                    }
+                    TierSetting::Unset => {
+                        let builtin = Config::backend_default_effort(bid);
+                        if builtin.is_empty() || builtin.eq_ignore_ascii_case("inherit") {
+                            (defaults.effort.clone(), "inherit".to_string())
+                        } else {
+                            (Some(builtin), "default".to_string())
+                        }
                     }
                 },
             },
@@ -334,5 +342,33 @@ mod tests {
         assert_eq!(r4.model.as_deref(), Some("custom/unlisted"));
         assert_eq!(r4.model_source, "session");
         assert_eq!(r4.model_fallback_note, None);
+    }
+
+    #[test]
+    fn codex_default_effort_resolves_to_low_and_respects_explicit_global_inherit() {
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+
+        assert_eq!(Config::backend_default_effort("codex"), "low");
+        assert_eq!(Config::backend_default_effort("script"), "inherit");
+
+        let (eff, clamped) = match_or_clamp_effort("low", &["high".to_string()]);
+        assert_eq!(eff, "high");
+        assert_eq!(clamped.as_deref(), Some("low"));
+
+        fs::write(
+            data.join("advisor.toml"),
+            "backend = \"script\"\n[backends.script]\neffort = \"inherit\"\n",
+        )
+        .unwrap();
+        let loaded = Config::load(&data, None);
+        let env = HostEnv {
+            data_dir: data,
+            workspace_root: tmp.path().to_path_buf(),
+            cfg: loaded.config.clone(),
+        };
+        let resolved = resolve_for_backend(&ScriptBackend, &env, &loaded, &State::default());
+        assert_eq!(resolved.effort_source, "inherit (global)");
     }
 }

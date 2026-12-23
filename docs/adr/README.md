@@ -12,6 +12,8 @@ Short records of decisions that are not obvious from the code: the context, what
 | [0006](./0006-output-schema-opt-in.md) | Make Codex `--output-schema` opt-in | Accepted |
 | [0007](./0007-avoid-host-system-message-metadata-panic.md) | Avoid `systemMessage.metadata` panic in Antigravity hooks and add `show_ui` toggle | Accepted |
 | [0008](./0008-default-stop-wait-off.md) | Default `stop_wait` to `"off"` | Accepted |
+| [0009](./0009-delivery-transactions-async-ownership-and-guard.md) | Delivery transactions, single-owner async boundaries, and semantic guard | Accepted |
+| [0010](./0010-default-live-concern-steering-ttl-and-low-effort.md) | Default live concern steering, turn-based card TTL, and low Codex effort | Accepted |
 
 ## Adding an ADR
 

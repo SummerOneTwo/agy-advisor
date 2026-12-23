@@ -13,6 +13,7 @@ use crate::config::{
 };
 use crate::doctor::{collect_doctor_report, format_doctor_report};
 use crate::guard::AdvisorEmissionGuard;
+use crate::hook::{ReconcileContext, reconcile_active_attempt};
 use crate::model;
 use crate::obs;
 use crate::outbox::Outbox;
@@ -257,24 +258,53 @@ fn cmd_toggle(data_dir: &Path, target: &ConvTarget, enable: bool) -> Result<(), 
                 .to_string(),
             ..State::default()
         });
+        let outbox = Outbox::new(&conv_dir);
+        let empty_report = crate::transcript::SyncReport::default();
         st.enabled_override = Some(enable);
         let mut kill_proc = None;
         let mut new_gen_to_write = None;
         if enable {
+            let _ = reconcile_active_attempt(
+                &conv_dir,
+                &mut st,
+                &outbox,
+                &empty_report,
+                ReconcileContext::ControlOn,
+            );
             if !st.transcript_path.is_empty() {
                 let tr = PathBuf::from(&st.transcript_path);
                 let _ = transcript::seed_state_from_tail(&mut st, &tr);
             }
             st.needs_context_digest = true;
         } else {
+            let _ = reconcile_active_attempt(
+                &conv_dir,
+                &mut st,
+                &outbox,
+                &empty_report,
+                ReconcileContext::ControlOff,
+            );
+            // Move live pending notes from the generation being closed into cards so they aren't lost
+            let prev_pending = outbox.list_pending(st.generation);
+            for p in &prev_pending {
+                st.record_receipt(p.note.id.clone(), "carded", st.branch_max_step, None);
+            }
             st.generation = st.generation.saturating_add(1);
             new_gen_to_write = Some(st.generation);
             kill_proc = st.backend_proc.take();
+            persist_state(&conv_dir, &mut st)?;
+            outbox.move_to_cards(&prev_pending);
+            outbox.prune_cards(50);
+            if let Some(new_gen) = new_gen_to_write {
+                let _ = write_generation_file(&conv_dir, new_gen);
+            }
         }
-        // Invariant 5: persist state.json strictly BEFORE writing generation barrier!
-        persist_state(&conv_dir, &mut st)?;
-        if let Some(new_gen) = new_gen_to_write {
-            let _ = write_generation_file(&conv_dir, new_gen);
+        if enable {
+            // Invariant 5: persist state.json strictly BEFORE writing generation barrier!
+            persist_state(&conv_dir, &mut st)?;
+            if let Some(new_gen) = new_gen_to_write {
+                let _ = write_generation_file(&conv_dir, new_gen);
+            }
         }
         kill_proc
     };
@@ -403,11 +433,14 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
                 resolved.model.as_deref().unwrap_or("(default)"),
                 resolved.model_source
             );
-            println!(
-                "  effort  : {} [{}]",
-                resolved.effort.as_deref().unwrap_or("(default)"),
-                resolved.effort_source
-            );
+            let effort_str = match (&resolved.effort, &resolved.effort_clamped_from) {
+                (Some(eff), Some(from)) => {
+                    format!("{eff} (clamped from {from}) [{}]", resolved.effort_source)
+                }
+                (Some(eff), None) => format!("{eff} [{}]", resolved.effort_source),
+                (None, _) => format!("(default) [{}]", resolved.effort_source),
+            };
+            println!("  effort  : {effort_str}");
             println!("  tip     : run `agy-advisor ctl list` or pass `--latest`");
             return Ok(());
         }
@@ -430,6 +463,7 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
     let resolved = model::resolve_for_backend(backend.as_ref(), &env_ctx, &loaded, &st);
     let ob = Outbox::new(&conv_dir);
     let pending_cnt = ob.list_pending(st.generation).len();
+    let inflight_cnt = ob.list_inflight().len();
     let cards = ob.list_cards();
     let delivered = ob.list_delivered();
 
@@ -510,12 +544,22 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
         "  tokens        : {} in ({} cached) / {} out",
         st.usage.input_tokens, st.usage.cached_tokens, st.usage.output_tokens
     );
-    println!(
-        "  outbox        : {} pending, {} cards queued, {} delivered",
-        pending_cnt,
-        cards.len(),
-        delivered.len()
-    );
+    if inflight_cnt > 0 {
+        println!(
+            "  outbox        : {} pending, {} inflight, {} cards queued, {} delivered",
+            pending_cnt,
+            inflight_cnt,
+            cards.len(),
+            delivered.len()
+        );
+    } else {
+        println!(
+            "  outbox        : {} pending, {} cards queued, {} delivered",
+            pending_cnt,
+            cards.len(),
+            delivered.len()
+        );
+    }
 
     let tool_usage = obs::recent_tool_usage(&conv_dir, 20);
     if tool_usage.runs > 0 {
@@ -1089,29 +1133,43 @@ fn cmd_ask(data_dir: &Path, target: &ConvTarget, focus: Option<String>) -> Resul
 fn cmd_reset(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
     let (conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
 
-    // Phase 1: preempt any in-flight backend review immediately (bump generation & kill proc)
-    let proc_to_kill = {
+    // Phase 1: preempt any in-flight backend review immediately (bump generation & record reset target)
+    let (target_gen, proc_to_kill) = {
         let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
         let mut st = load_state(&conv_dir)?
             .ok_or_else(|| format!("no advisor state exists yet for conversation '{conv_id}'"))?;
         st.generation = st.generation.saturating_add(1);
         let new_gen = st.generation;
+        st.reset_target_generation = Some(new_gen);
         let kill_proc = st.backend_proc.take();
         persist_state(&conv_dir, &mut st)?;
         let _ = write_generation_file(&conv_dir, new_gen);
-        kill_proc
+        (new_gen, kill_proc)
     };
     if let Some(p) = proc_to_kill {
         let _ = safe_kill_proc_group(p);
     }
 
     // Phase 2: strictly follow lock hierarchy (`reviewer.lock -> state.lock`) so we cannot race
-    // with a finishing reviewer daemon overwriting guard.json or backend_session.
+    // with a finishing reviewer daemon overwriting guard.json or backend_session, and only reconcile
+    // attempts strictly older than `target_gen` so concurrent new-generation injections are preserved!
     let (ws, sessions_to_clean) = {
         let _rev_lock = ReviewerLockGuard::acquire_blocking(&conv_dir, Duration::from_secs(10))?;
         let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
         let mut st = load_state(&conv_dir)?
             .ok_or_else(|| format!("no advisor state exists yet for conversation '{conv_id}'"))?;
+        let outbox = Outbox::new(&conv_dir);
+        let empty_report = crate::transcript::SyncReport::default();
+        let _ = reconcile_active_attempt(
+            &conv_dir,
+            &mut st,
+            &outbox,
+            &empty_report,
+            ReconcileContext::ControlReset { target_gen },
+        );
+        if st.reset_target_generation == Some(target_gen) {
+            st.reset_target_generation = None;
+        }
         let mut to_clean = Vec::new();
         if let Some(s) = st.backend_session.take() {
             to_clean.push(s);

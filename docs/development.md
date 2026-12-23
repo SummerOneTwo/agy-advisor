@@ -38,7 +38,7 @@ The dependencies are deliberately small and synchronous (no async runtime): `cla
 | CLI integration | [tests/cli_integration.rs](../tests/cli_integration.rs) | `hook` JSON contract and fail-open behavior, `ctl` commands, install layout. |
 | Engine integration | [tests/engine_integration.rs](../tests/engine_integration.rs) | Full hook sequences driven through the deterministic `script` backend: spawning, delivery, Stop wait / continue, preemption, reset. |
 | Live checks | `agy-advisor doctor` | Real backend isolation: MCP suppression, tool-call canary, write refusal, JSON output. |
-| Offline replay | `agy-advisor replay` | Re-render recorded transcripts (`--dry-render`) or run them against a backend (`--backend/--model/--effort`) to compare quality, latency and cost. |
+| Offline replay | `agy-advisor replay` | Re-render recorded transcripts (`--dry-render`), slice ranges while preserving prefix pairing and async state (`--step-range <start..end>`), or run against a backend (`--backend/--model/--effort`) with optional read-only `--workspace <dir>` (never deleted; loads project-only context) to compare quality, latency and cost. |
 
 Guidelines:
 - Use the `script` backend (`AGY_ADVISOR_SCRIPT_SPEC` / `[backends.script] spec_path`) for anything that needs a reviewer in tests. Never call a real model from `cargo test`.

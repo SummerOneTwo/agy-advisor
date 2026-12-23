@@ -300,6 +300,162 @@ fn replay_dry_render_succeeds_on_fixture_transcript() {
 }
 
 #[test]
+fn replay_step_range_preserves_prefix_pairing_async_state_and_user_workspace() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("user_ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(ws.join(".agents")).unwrap();
+    fs::write(data.join("advisor.toml"), "backend = \"script\"\n").unwrap();
+    fs::write(
+        ws.join(".agents/advisor.toml"),
+        "redact_path_globs = [\"*secret_payload*\"]\n",
+    )
+    .unwrap();
+    let keep_file = ws.join("keep_me.txt");
+    fs::write(&keep_file, "user workspace must never be deleted").unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    // Step 0..1 are BEFORE --step-range 2..4 (prefix).
+    // Step 1 makes 2 parallel tool calls:
+    //   call 0 -> step 2: read_file on secret_payload.txt (must be redacted via prefix pairing!)
+    //   call 1 -> step 3: invoke_subagent browser (opens pending_async handle!)
+    // Step 3 is intentionally written AFTER step 4 (out-of-order GENERIC) to verify no early-exit bug!
+    // Step 4 is PLANNER_RESPONSE with no tool calls while browser subagent is still open -> boundary=paused_awaiting_async!
+    // Step 5 closes the subagent AFTER the range.
+    fs::write(
+        &tr,
+        concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nCheck page\n</USER_REQUEST>"}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"secret_payload.txt\""}},{"name":"invoke_subagent","args":{"TypeName":"\"browser\"","Role":"\"Browser Checker\""}}]}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"SUPER_SECRET_PAYLOAD_SHOULD_NOT_LEAK"}"#,
+            "\n",
+            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Waiting for the browser subagent to finish."}"#,
+            "\n",
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","content":"{\"conversationId\":\"sub-replay-1\"}"}"#,
+            "\n",
+            r#"{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=sub-replay-1 content=Subagent completed"}"#,
+            "\n",
+            r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Now all done."}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let env_pairs = [("PLUGIN_DATA", data.to_str().unwrap())];
+
+    let (ok, out, err) = run_cmd(
+        &[
+            "replay",
+            "--transcript",
+            tr.to_str().unwrap(),
+            "--step-range",
+            "2..4",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--dry-render",
+        ],
+        &env_pairs,
+    );
+    assert!(ok, "replay --step-range --dry-render failed: {err}");
+    assert!(
+        out.contains("boundary=paused_awaiting_async"),
+        "expected paused_awaiting_async boundary from prefix invoke_subagent, got:\n{out}"
+    );
+    assert!(
+        !out.contains("SUPER_SECRET_PAYLOAD_SHOULD_NOT_LEAK"),
+        "prefix pairing + workspace redact_path_globs must redact step 2:\n{out}"
+    );
+    assert!(
+        out.contains("[redacted: sensitive path]"),
+        "expected sensitive path marker in step 2:\n{out}"
+    );
+    assert!(
+        out.contains("sub-replay-1"),
+        "out-of-order GENERIC step 3 after step 4 must still be rendered:\n{out}"
+    );
+    assert!(
+        !out.contains("Now all done."),
+        "step 6 past --step-range end must not be rendered:\n{out}"
+    );
+    assert!(
+        keep_file.is_file(),
+        "user --workspace directory and files MUST survive replay dry-render intact!"
+    );
+
+    // Also run live replay with deterministic script backend against --workspace and verify ws survives!
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        r#"{"responses":[{"notes":[{"severity":"concern","note":"Replay script check"}]}]}"#,
+    )
+    .unwrap();
+    let (ok_live, out_live, err_live) = run_cmd(
+        &[
+            "replay",
+            "--transcript",
+            tr.to_str().unwrap(),
+            "--step-range",
+            "5..6",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--backend",
+            "script",
+        ],
+        &[
+            ("PLUGIN_DATA", data.to_str().unwrap()),
+            ("AGY_ADVISOR_SCRIPT_SPEC", spec.to_str().unwrap()),
+        ],
+    );
+    assert!(ok_live, "live replay with --workspace failed: {err_live}");
+    assert!(out_live.contains("boundary=final"));
+    assert!(out_live.contains("Replay script check"));
+    assert!(
+        keep_file.is_file(),
+        "user --workspace directory and files MUST NEVER be deleted by live replay TempDirGuard!"
+    );
+
+    // Invalid flag combinations must fail cleanly
+    let (ok_bad1, _, err_bad1) = run_cmd(
+        &["replay", "--scan-all-local", "--step-range", "1..5"],
+        &env_pairs,
+    );
+    assert!(!ok_bad1);
+    assert!(err_bad1.contains("--scan-all-local"));
+
+    let (ok_bad2, _, err_bad2) = run_cmd(
+        &[
+            "replay",
+            "--transcript",
+            tr.to_str().unwrap(),
+            "--step-range",
+            "10..5",
+            "--dry-render",
+        ],
+        &env_pairs,
+    );
+    assert!(!ok_bad2);
+    assert!(err_bad2.contains("start <= end") || err_bad2.contains("range"));
+
+    let missing_ws = tmp.path().join("does_not_exist");
+    let (ok_bad3, _, err_bad3) = run_cmd(
+        &[
+            "replay",
+            "--transcript",
+            tr.to_str().unwrap(),
+            "--workspace",
+            missing_ws.to_str().unwrap(),
+            "--dry-render",
+        ],
+        &env_pairs,
+    );
+    assert!(!ok_bad3);
+    assert!(err_bad3.contains("--workspace"));
+}
+
+#[test]
 fn cli_help_version_install_disabled_uninstall_guard_and_empty_conv() {
     let (ok_h, out_h, _) = run_cmd(&["--help"], &[]);
     assert!(ok_h, "--help must exit 0");

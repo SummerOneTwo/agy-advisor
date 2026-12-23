@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::config::Config;
 use crate::outbox::{Outbox, SelectedNote};
 use crate::render::{
-    FullTranscriptReader, RawStep, extract_user_request, is_control_command,
+    AsyncStepEvent, FullTranscriptReader, RawStep, extract_user_request, is_control_command,
     is_non_substantive_tool, is_read_only_tool, render_step,
 };
 use crate::safety;
@@ -23,11 +23,23 @@ pub struct RewindEvent {
     pub session_rotated: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannerEvent {
+    pub byte_offset: u64,
+    pub step_index: i64,
+    pub branch_epoch: u64,
+    pub human_turn_seq: u64,
+    pub status: String,
+    pub is_control_turn: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SyncReport {
     pub lines_scanned: u64,
     pub parse_errors: u64,
     pub rewinds: Vec<RewindEvent>,
+    /// Ordered `PLANNER_RESPONSE` events scanned on this sync (used for delivery commit/rollback evidence).
+    pub planner_events: Vec<PlannerEvent>,
     /// Pending outbox files invalidated by rewinds; caller MUST unlink these ONLY AFTER
     /// `persist_state(&state)` succeeds (Invariant 5: persist before mutating outbox).
     pub invalidated_pending: Vec<SelectedNote>,
@@ -39,6 +51,10 @@ pub struct TranscriptBatch {
     pub end_offset: u64,
     pub first_step: i64,
     pub last_step: i64,
+    /// Maximum step index seen among meaningful steps in this batch (safe under out-of-order GENERIC).
+    pub max_step: i64,
+    /// Human turn index in transcript order for the reviewed steps.
+    pub source_turn: u64,
     pub meaningful_steps: u32,
     pub skipped_dead_bytes: u64,
     pub skipped_control_or_meta_steps: u32,
@@ -47,6 +63,30 @@ pub struct TranscriptBatch {
     pub capped_mid_stream: bool,
     pub rendered_text: String,
     pub next_cursor: ReviewCursor,
+}
+
+pub fn apply_async_events(cursor: &mut ReviewCursor, events: &[AsyncStepEvent]) {
+    for ev in events {
+        match ev {
+            AsyncStepEvent::Open { key, handle } => {
+                cursor.insert_async(key.clone(), handle.clone());
+            }
+            AsyncStepEvent::CloseBySender(sender) => {
+                cursor.close_async_by_sender(sender);
+            }
+            AsyncStepEvent::CloseSubagents(ids) => {
+                for id in ids {
+                    cursor.close_async_by_sender(id);
+                }
+            }
+            AsyncStepEvent::CloseAllSubagents => {
+                cursor.close_all_subagents();
+            }
+            AsyncStepEvent::CloseOldestTask => {
+                cursor.close_oldest_task();
+            }
+        }
+    }
 }
 
 /// Detect whether `transcript_path` belongs to an agent-spawned subagent (see docs/host-integration.md).
@@ -305,6 +345,8 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
     state.two_phase_plan_mode = two_phase;
     state.in_control_turn = in_ctrl;
     state.last_user_input_sha256 = last_user_hash;
+    let next_cursor_version = state.review_cursor.cursor_version.saturating_add(1);
+    state.host_async_signal = None;
     if let Some((u_idx, u_off, u_line)) = trailing_open_user_turn {
         state.human_turn_seq = state.human_turn_seq.max(1);
         state.review_cursor = ReviewCursor {
@@ -313,6 +355,10 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
             max_reviewed_step: u_idx.saturating_sub(1),
             in_control_turn: false,
             pairing: Default::default(),
+            cursor_version: next_cursor_version,
+            current_turn_seq: state.human_turn_seq.saturating_sub(1),
+            pending_async: Default::default(),
+            async_overflow: false,
         };
     } else {
         state.review_cursor = ReviewCursor {
@@ -321,6 +367,10 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
             max_reviewed_step: branch_max,
             in_control_turn: in_ctrl,
             pairing: Default::default(),
+            cursor_version: next_cursor_version,
+            current_turn_seq: state.human_turn_seq,
+            pending_async: Default::default(),
+            async_overflow: false,
         };
     }
     state.needs_context_digest = true;
@@ -538,8 +588,18 @@ pub fn sync_transcript(
 
             state.step_offsets.split_off(&idx);
             state.review_cursor.pairing.split_off(&idx);
+            state.review_cursor.clear_async();
+            state.review_cursor.cursor_version =
+                state.review_cursor.cursor_version.saturating_add(1);
+            state.review_cursor.current_turn_seq = state.human_turn_seq;
             state.review_cursor.max_reviewed_step = prev_reviewed.min(idx.saturating_sub(1));
             state.branch_max_step = idx.saturating_sub(1);
+            if state
+                .host_async_signal
+                .is_some_and(|sig| sig.branch_epoch < state.branch_epoch)
+            {
+                state.host_async_signal = None;
+            }
 
             let mut session_rotated = false;
             if had_reviewed {
@@ -586,6 +646,16 @@ pub fn sync_transcript(
             }
         }
         if state.in_control_turn {
+            if step.step_type == "PLANNER_RESPONSE" {
+                report.planner_events.push(PlannerEvent {
+                    byte_offset: line_byte_offset,
+                    step_index: idx,
+                    branch_epoch: state.branch_epoch,
+                    human_turn_seq: state.human_turn_seq,
+                    status: step.status.clone(),
+                    is_control_turn: true,
+                });
+            }
             continue;
         }
 
@@ -603,6 +673,7 @@ pub fn sync_transcript(
             state.turn_has_mutations = false;
             state.reviews_this_turn = 0;
             state.final_boundary = None;
+            state.host_async_signal = None;
             if state.pre_counted_user_hash.as_deref() == Some(req_hash.as_str()) {
                 state.pre_counted_user_hash = None;
             } else {
@@ -615,6 +686,17 @@ pub fn sync_transcript(
                 state.pending_card_flush = true;
                 state.last_user_input_sha256 = req_hash;
             }
+        }
+
+        if step.step_type == "PLANNER_RESPONSE" {
+            report.planner_events.push(PlannerEvent {
+                byte_offset: line_byte_offset,
+                step_index: idx,
+                branch_epoch: state.branch_epoch,
+                human_turn_seq: state.human_turn_seq,
+                status: step.status.clone(),
+                is_control_turn: false,
+            });
         }
 
         if step.step_type == "PLANNER_RESPONSE" && step.status == "DONE" {
@@ -646,6 +728,53 @@ pub fn sync_transcript(
     Ok(report)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepRange {
+    pub start: i64,
+    pub end: i64,
+}
+
+impl StepRange {
+    /// Parse an inclusive non-negative step range: `"10..25"`, `"10..=25"`, `"10-25"`, or `"15"`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err("step-range must not be empty".to_string());
+        }
+        let (a_str, b_str) = if let Some((a, b)) = s.split_once("..=") {
+            (a.trim(), b.trim())
+        } else if let Some((a, b)) = s.split_once("..") {
+            (a.trim(), b.trim())
+        } else if let Some((a, b)) = s.split_once('-') {
+            if a.trim().is_empty() {
+                return Err(format!("invalid negative step-range: '{raw}'"));
+            }
+            (a.trim(), b.trim())
+        } else {
+            (s, s)
+        };
+        let start: i64 = a_str
+            .parse()
+            .map_err(|_| format!("invalid start step in --step-range '{raw}'"))?;
+        let end: i64 = b_str
+            .parse()
+            .map_err(|_| format!("invalid end step in --step-range '{raw}'"))?;
+        if start < 0 || end < 0 {
+            return Err(format!("--step-range must be non-negative: '{raw}'"));
+        }
+        if start > end {
+            return Err(format!(
+                "--step-range start ({start}) must be <= end ({end})"
+            ));
+        }
+        Ok(Self { start, end })
+    }
+
+    pub fn contains(self, step: i64) -> bool {
+        step >= self.start && step <= self.end
+    }
+}
+
 /// Reviewer-side batch reader: reads complete lines from `cursor.byte_offset` to EOF,
 /// automatically skipping bytes inside `dead_ranges`, and soft-capping rendered output at 64 KiB
 /// (after at least 1 meaningful step) to prevent context-overflow halt loops after long pauses.
@@ -655,12 +784,28 @@ pub fn read_batch(
     transcript_path: &Path,
     cfg: &Config,
 ) -> Result<TranscriptBatch, String> {
+    read_batch_filtered(cursor, dead_ranges, transcript_path, cfg, None)
+}
+
+/// Like `read_batch`, with an optional inclusive `step_range` slice (used by `replay --step-range`).
+/// Steps preceding `step_range.start` still advance `pairing`, `in_control_turn`, `current_turn_seq`,
+/// and `pending_async` without emitting text or consuming render budget. Steps beyond `step_range.end`
+/// are skipped without early exit so out-of-order parallel `GENERIC` steps in range are preserved.
+pub fn read_batch_filtered(
+    cursor: &ReviewCursor,
+    dead_ranges: &[ByteRange],
+    transcript_path: &Path,
+    cfg: &Config,
+    step_range: Option<StepRange>,
+) -> Result<TranscriptBatch, String> {
     let mut next_cursor = cursor.clone();
     let mut batch = TranscriptBatch {
         start_offset: cursor.byte_offset,
         end_offset: cursor.byte_offset,
         first_step: -1,
         last_step: cursor.max_reviewed_step,
+        max_step: cursor.max_reviewed_step,
+        source_turn: cursor.current_turn_seq,
         meaningful_steps: 0,
         skipped_dead_bytes: 0,
         skipped_control_or_meta_steps: 0,
@@ -732,6 +877,14 @@ pub fn read_batch(
             continue;
         };
 
+        if let Some(range) = step_range
+            && idx > range.end
+        {
+            // Out-of-order GENERIC steps may still arrive with idx <= range.end, so skip without
+            // breaking and without mutating `next_cursor` with post-range steps.
+            continue;
+        }
+
         if step.step_type == "USER_INPUT" {
             let req = extract_user_request(&step.content);
             if is_control_command(&req) {
@@ -740,6 +893,8 @@ pub fn read_batch(
                 continue;
             } else {
                 next_cursor.in_control_turn = false;
+                next_cursor.current_turn_seq = next_cursor.current_turn_seq.saturating_add(1);
+                next_cursor.clear_async();
             }
         }
         if next_cursor.in_control_turn {
@@ -755,13 +910,28 @@ pub fn read_batch(
             cfg,
             &redact_globs,
         );
+        apply_async_events(&mut next_cursor, &rendered.async_events);
+        let in_range = step_range.is_none_or(|r| r.contains(idx));
+        if !in_range {
+            if rendered.meaningful {
+                next_cursor.max_reviewed_step = next_cursor.max_reviewed_step.max(idx);
+            }
+            continue;
+        }
         if rendered.meaningful {
+            let is_new_max = batch.first_step < 0 || idx >= batch.max_step;
             if batch.first_step < 0 {
                 batch.first_step = idx;
+                batch.max_step = idx;
+            } else {
+                batch.max_step = batch.max_step.max(idx);
             }
             batch.last_step = idx;
             batch.meaningful_steps += 1;
-            batch.ends_with_yield_response = rendered.is_yield_response;
+            if is_new_max {
+                batch.source_turn = next_cursor.current_turn_seq;
+                batch.ends_with_yield_response = rendered.is_yield_response;
+            }
             next_cursor.max_reviewed_step = next_cursor.max_reviewed_step.max(idx);
         } else {
             batch.skipped_control_or_meta_steps += 1;
@@ -960,5 +1130,107 @@ mod tests {
         sync_transcript(&mut st, &ob, &tr).unwrap();
         assert!(!st.in_plan_mode);
         assert!(!st.two_phase_plan_mode);
+    }
+
+    #[test]
+    fn read_batch_tracks_async_lifecycle_and_classify_batch_boundary_avoids_false_final() {
+        use crate::prompt::{BatchBoundary, classify_batch_boundary};
+        use crate::state::{HostAsyncKind, HostAsyncSignal};
+
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript.jsonl");
+        let cfg = Config::default();
+
+        // Agent launches background task + timer, then emits yield message ("Waiting for tests...")
+        let lines = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nRun full E2E\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"npx playwright test\""}},{"name":"schedule","args":{"DurationSeconds":"120","TimerCondition":"\"conv/task-2\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: conv/task-2"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Tool is running as a background task with task id: conv/task-3"}"#,
+            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Waiting for Playwright E2E to finish..."}"#,
+        ];
+        fs::write(&tr, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let cursor = ReviewCursor::default();
+        let b1 = read_batch(&cursor, &[], &tr, &cfg).unwrap();
+        assert!(b1.ends_with_yield_response);
+        assert!(b1.next_cursor.has_open_async());
+        assert_eq!(b1.next_cursor.open_async_count(), 2);
+        assert_eq!(b1.source_turn, 1);
+        assert_eq!(b1.max_step, 4);
+
+        // Must classify as PausedAwaitingAsync, NOT Final!
+        assert_eq!(
+            classify_batch_boundary(&b1, false, None, None, 0),
+            BatchBoundary::PausedAwaitingAsync { active_count: 2 }
+        );
+
+        // Once [Message] sender=conv/task-2 arrives (which also satisfies schedule TimerCondition),
+        // BOTH handles close and the real final reply classifies as Final!
+        let more = [
+            r#"{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] timestamp=2026-12-23T00:00:00Z sender=conv/task-2 content=All 171 E2E passed"}"#,
+            r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"All 171 E2E tests passed."}"#,
+        ];
+        fs::write(&tr, format!("{}\n{}\n", lines.join("\n"), more.join("\n"))).unwrap();
+
+        let b2 = read_batch(&b1.next_cursor, &[], &tr, &cfg).unwrap();
+        assert!(!b2.next_cursor.has_open_async());
+        assert!(b2.ends_with_yield_response);
+        assert_eq!(
+            classify_batch_boundary(&b2, false, None, None, 0),
+            BatchBoundary::Final
+        );
+
+        // Host NotFullyIdle signal scoped to the same turn & epoch also forces PausedAwaitingAsync
+        let sig = HostAsyncSignal {
+            seq: 1,
+            kind: HostAsyncKind::NotFullyIdle,
+            branch_epoch: 0,
+            human_turn_seq: 1,
+            transcript_offset: b2.end_offset,
+        };
+        assert_eq!(
+            classify_batch_boundary(&b2, false, None, Some(sig), 0),
+            BatchBoundary::PausedAwaitingAsync { active_count: 1 }
+        );
+    }
+
+    #[test]
+    fn schedule_step_fallback_handle_closes_on_task_step_sender() {
+        use crate::prompt::{BatchBoundary, classify_batch_boundary};
+
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript.jsonl");
+        let cfg = Config::default();
+
+        // schedule returns text WITHOUT a task id -> opens fallback key `schedule:step-2` (no TimerCondition)
+        let lines = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nWait 30s then check\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"schedule","args":{"DurationSeconds":"30","Prompt":"\"Check deploy\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Timer scheduled."}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Waiting for the timer..."}"#,
+        ];
+        fs::write(&tr, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let b1 = read_batch(&ReviewCursor::default(), &[], &tr, &cfg).unwrap();
+        assert!(b1.next_cursor.pending_async.contains_key("schedule:step-2"));
+        assert_eq!(
+            classify_batch_boundary(&b1, false, None, None, 0),
+            BatchBoundary::PausedAwaitingAsync { active_count: 1 }
+        );
+
+        // When the timer wakes up via SYSTEM_MESSAGE with sender=<conv>/task-2, `schedule:step-2` closes cleanly!
+        let more = [
+            r#"{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] timestamp=2026-12-23T00:00:30Z sender=conv-abc/task-2 content=Check deploy"}"#,
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Deploy verified."}"#,
+        ];
+        fs::write(&tr, format!("{}\n{}\n", lines.join("\n"), more.join("\n"))).unwrap();
+
+        let b2 = read_batch(&b1.next_cursor, &[], &tr, &cfg).unwrap();
+        assert!(!b2.next_cursor.has_open_async());
+        assert_eq!(
+            classify_batch_boundary(&b2, false, None, None, 0),
+            BatchBoundary::Final
+        );
     }
 }

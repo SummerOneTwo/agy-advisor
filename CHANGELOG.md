@@ -7,7 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+### Added
+- **async-boundary**: single-owner `ReviewCursor.pending_async` lifecycle tracking across `run_command` (`RUNNING`, excluding `IsDaemon = true`), `invoke_subagent`, `schedule`, `manage_task`, and `manage_subagents`, paired with monotonic `HostAsyncSignal` (`Stop.fullyIdle`), three-state `BatchBoundary` (`in_progress`, `paused_awaiting_async`, `final`), `PROMPT_PROTOCOL_VERSION` controlled session rotation, and `DiscardedAsyncPause` commit protection. See [ADR 0009](docs/adr/0009-delivery-transactions-async-ownership-and-guard.md).
+- **delivery**: recoverable `DeliveryAttempt` transaction protocol (`Staging -> AwaitingEvidence -> Committing / RollingBack`) over `outbox/inflight/` committing on ordered `DONE` `PLANNER_RESPONSE` evidence scoped to the attempt's `(branch_epoch, human_turn_seq)` or independent `Stop(NO_TOOL_CALL)` confirmation, so canceled, edited-and-resent, or crashed turns roll back queued cards cleanly without false commits on `USER_INPUT` or newer turns. Outbox writes reject symlinks at every path component, and the reviewer materializes new note files before advancing `review_cursor`. Injected items now carry `origin="mid-turn|prior-turn|stop-continue"`. See [ADR 0009](docs/adr/0009-delivery-transactions-async-ownership-and-guard.md).
+- **guard**: semantic deduplication split into `ConfirmedDelivered` vs `LegacyUnknown` origins, combining character 3-gram similarity with a hard-conflict veto (disjoint file/line anchors, ticket IDs, comparison operators, opposite lock/mode polarity), atomic write-before-unlink replacement of undelivered notes, rewind invalidation, and preservation of `ConfirmedDelivered` history across routine session rotations.
+- **config**: added `max_mid_turn_concerns` (default `2`) and `card_ttl_turns` (default `2` human turns for `concern`; `1` human turn for `nit`; `blocker` exempt from turn TTL).
+- **replay**: added `--step-range <start..end>` (preserving prefix tool pairing, sensitive-path redaction, `pending_async` state, and out-of-order `GENERIC` results) and read-only `--workspace <dir>` (never wrapped in temporary cleanup, loading project-only context).
+
+### Changed
+- **config**: changed built-in defaults to `wip_concern = "steer"`, `immune_turns = 1`, and `[backends.codex] effort = "low"` (while preserving explicit `"inherit"` when configured). Zero-wait `Stop` (`stop_wait = "off"`) under `wip_concern = "steer"` now resumes on ready `concern` notes already in `outbox/pending/`, while `nit` never triggers or piggybacks on `Stop -> continue`. Workspace overlay sanitization now caps `max_continuations` against the global config. See [ADR 0010](docs/adr/0010-default-live-concern-steering-ttl-and-low-effort.md).
+- **codex**: `codex exec` and `codex exec resume` now always pass `--strict-config`, and `doctor` resolves model and effort through the same `model::resolve_for_backend` path as live reviews.
+- **render & prompt**: added null-safe `RawStep.media` / binary `[image/media: ...]` annotations, raised `GENERIC` / `SYSTEM_MESSAGE` head+tail truncation to `2048` + `1024` bytes with explicit `[elided ... — UNKNOWN]` markers, clarified `<project-context>` precedence (`current-turn user instruction > legacy AGENTS.md/spec`), offline credential-less sandbox rules, built-in `browser` subagent and umbrella workspace guidance, and `git --no-optional-locks status --porcelain` path redaction.
+
 ### Fixed
+- **reviewer**: snapshot validation (`BatchSnapshot`) now aborts with `stale_snapshot` instead of endorsing a stale batch with a newer generation or branch epoch; `/advisor ask` no longer overwrites `final_reviewed`; late-turn routing uses `batch.max_step` and `batch.source_turn`.
+- **ctl**: `ctl reset` records `reset_target_generation` so Phase 2 cleanup never rolls back an inflight attempt created by a newer generation; `ctl status` now shows active `inflight` counts and reports `effort_clamped_from` in global fallback mode.
+- **Stop**: Phase 2 now re-validates `generation`, `branch_epoch`, and `human_turn_seq` under `state.lock`, checks `write_generation_file` errors explicitly, and enforces `split_by_budget` before deciding whether a `continue` trigger exists.
 - **docs**: the READMEs, bug-report template, and example config no longer advertise `omp` / `pi` as usable backends; only `codex` is a production backend (`script` is a deterministic test stub). Removed the unsupported example backend tables and replaced the replay example's model with the official Codex model slug `gpt-6.2-sol`.
 
 ## [0.1.2] - 2026-12-08

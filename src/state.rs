@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -8,10 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::{Config, create_private_file, ensure_private_dir, open_private_rw};
+use crate::config::{Config, Severity, create_private_file, ensure_private_dir, open_private_rw};
 
 pub const PAUSE_DURATION_MS: u64 = 30 * 60 * 1000;
 pub const MAX_STEP_OFFSETS: usize = 2000;
+pub const MAX_PENDING_ASYNC_HANDLES: usize = 32;
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -97,12 +98,79 @@ impl ByteRange {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsyncToolKind {
+    RunCommand,
+    Schedule,
+    InvokeSubagent,
+    ManageTask,
+    ManageSubagents,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AsyncHandle {
+    pub kind: AsyncToolKind,
+    pub opened_step: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timer_condition: Option<String>,
+}
+
+impl Default for AsyncHandle {
+    fn default() -> Self {
+        Self {
+            kind: AsyncToolKind::RunCommand,
+            opened_step: 0,
+            timer_condition: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostAsyncKind {
+    NotFullyIdle,
+    IdleConfirmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostAsyncSignal {
+    pub seq: u64,
+    pub kind: HostAsyncKind,
+    pub branch_epoch: u64,
+    pub human_turn_seq: u64,
+    pub transcript_offset: u64,
+}
+
+impl Default for HostAsyncSignal {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            kind: HostAsyncKind::IdleConfirmed,
+            branch_epoch: 0,
+            human_turn_seq: 0,
+            transcript_offset: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolRef {
     pub name: String,
     pub summary: String,
     pub is_sensitive: bool,
+    pub is_daemon: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub async_kind: Option<AsyncToolKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub async_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub async_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub async_targets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +181,15 @@ pub struct ReviewCursor {
     pub max_reviewed_step: i64,
     pub in_control_turn: bool,
     pub pairing: BTreeMap<i64, ToolRef>,
+    /// Monotonically incremented on any cursor reset/rewind so stale reviewer writebacks can
+    /// never overwrite a rewound or re-seeded cursor.
+    pub cursor_version: u64,
+    /// Human turn index tracked strictly in transcript order by the reviewer.
+    pub current_turn_seq: u64,
+    /// Open async handles tracked exclusively by the reviewer in transcript order.
+    pub pending_async: BTreeMap<String, AsyncHandle>,
+    /// Set conservatively if more than `MAX_PENDING_ASYNC_HANDLES` concurrent async handles open.
+    pub async_overflow: bool,
 }
 
 impl Default for ReviewCursor {
@@ -123,7 +200,93 @@ impl Default for ReviewCursor {
             max_reviewed_step: -1,
             in_control_turn: false,
             pairing: BTreeMap::new(),
+            cursor_version: 0,
+            current_turn_seq: 0,
+            pending_async: BTreeMap::new(),
+            async_overflow: false,
         }
+    }
+}
+
+impl ReviewCursor {
+    pub fn has_open_async(&self) -> bool {
+        self.async_overflow || !self.pending_async.is_empty()
+    }
+
+    pub fn open_async_count(&self) -> usize {
+        if self.pending_async.is_empty() && self.async_overflow {
+            1
+        } else {
+            self.pending_async.len()
+        }
+    }
+
+    pub fn clear_async(&mut self) {
+        self.pending_async.clear();
+        self.async_overflow = false;
+    }
+
+    pub fn insert_async(&mut self, key: String, handle: AsyncHandle) {
+        if self.pending_async.contains_key(&key)
+            || self.pending_async.len() < MAX_PENDING_ASYNC_HANDLES
+        {
+            self.pending_async.insert(key, handle);
+        } else {
+            self.async_overflow = true;
+        }
+    }
+
+    pub fn close_async_by_sender(&mut self, sender: &str) {
+        let trimmed = sender.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let task_key = format!("task:{trimmed}");
+        let sub_key = format!("subagent:{trimmed}");
+        let sched_key = format!("schedule:{trimmed}");
+        self.pending_async.remove(trimmed);
+        self.pending_async.remove(&task_key);
+        self.pending_async.remove(&sub_key);
+        self.pending_async.remove(&sched_key);
+        // If sender ends with `task-<step>` (e.g. `<conv-id>/task-42`), also close fallback
+        // `task:step-42` / `schedule:step-42` handles opened when the tool result lacked a task id.
+        let tail = trimmed.rsplit('/').next().unwrap_or(trimmed);
+        if let Some(step_num) = tail.strip_prefix("task-")
+            && !step_num.is_empty()
+            && step_num.chars().all(|c| c.is_ascii_digit())
+        {
+            self.pending_async.remove(&format!("task:step-{step_num}"));
+            self.pending_async
+                .remove(&format!("schedule:step-{step_num}"));
+        }
+        // Also close any schedule timer whose TimerCondition matches this sender or "any"
+        self.pending_async.retain(|_, h| {
+            if h.kind != AsyncToolKind::Schedule {
+                return true;
+            }
+            match h.timer_condition.as_deref() {
+                Some("any") => false,
+                Some(cond) if cond == trimmed => false,
+                _ => true,
+            }
+        });
+    }
+
+    pub fn close_oldest_task(&mut self) {
+        let oldest = self
+            .pending_async
+            .iter()
+            .filter(|(_, h)| h.kind == AsyncToolKind::RunCommand)
+            .min_by_key(|(_, h)| h.opened_step)
+            .map(|(k, _)| k.clone());
+        if let Some(k) = oldest {
+            self.pending_async.remove(&k);
+        }
+    }
+
+    pub fn close_all_subagents(&mut self) {
+        self.pending_async
+            .retain(|_, h| h.kind != AsyncToolKind::InvokeSubagent);
     }
 }
 
@@ -153,6 +316,78 @@ pub struct SessionHandle {
     pub raw_cum_input_tokens: u64,
     pub raw_cum_cached_tokens: u64,
     pub raw_cum_output_tokens: u64,
+    pub prompt_version: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptOrigin {
+    #[default]
+    MidTurn,
+    TurnStartCards,
+    DisabledCardsFlush,
+    StopContinue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptPhase {
+    #[default]
+    Staging,
+    AwaitingEvidence,
+    Committing,
+    RollingBack,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AttemptItem {
+    pub note_id: String,
+    pub orig_is_card: bool,
+    pub severity: Severity,
+    pub source_step: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_turn: Option<u64>,
+    pub norm_key: String,
+    pub raw_excerpt: String,
+    pub invalidated_by_rewind: bool,
+}
+
+impl Default for AttemptItem {
+    fn default() -> Self {
+        Self {
+            note_id: String::new(),
+            orig_is_card: false,
+            severity: Severity::Concern,
+            source_step: 0,
+            created_turn: None,
+            norm_key: String::new(),
+            raw_excerpt: String::new(),
+            invalidated_by_rewind: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeliveryAttempt {
+    pub attempt_id: String,
+    pub origin: AttemptOrigin,
+    pub phase: AttemptPhase,
+    pub generation: u64,
+    pub branch_epoch: u64,
+    pub human_turn_seq: u64,
+    pub loop_seq: u64,
+    pub inv: u64,
+    pub execution_num: u64,
+    pub invocation_num: u64,
+    pub anchor_byte_offset: u64,
+    pub anchor_step: i64,
+    pub immune_eligible: bool,
+    pub immune_inv: u64,
+    pub items: Vec<AttemptItem>,
+    pub receipts_recorded: bool,
+    pub guard_recorded: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,6 +531,10 @@ pub struct State {
     pub final_boundary: Option<Boundary>,
     pub final_reviewed: Option<Boundary>,
     pub last_reviewed_was_wip: bool,
+    pub host_async_seq: u64,
+    pub host_async_signal: Option<HostAsyncSignal>,
+    pub active_attempt: Option<DeliveryAttempt>,
+    pub reset_target_generation: Option<u64>,
 
     pub review_cursor: ReviewCursor,
     pub backend_session: Option<SessionHandle>,
@@ -357,6 +596,10 @@ impl Default for State {
             final_boundary: None,
             final_reviewed: None,
             last_reviewed_was_wip: false,
+            host_async_seq: 0,
+            host_async_signal: None,
+            active_attempt: None,
+            reset_target_generation: None,
             review_cursor: ReviewCursor::default(),
             backend_session: None,
             session_to_cleanup: None,
@@ -460,6 +703,24 @@ impl State {
             .iter()
             .copied()
             .find(|r| r.intersects(start, end))
+    }
+
+    pub fn locked_inflight_ids(&self) -> BTreeSet<String> {
+        self.active_attempt
+            .as_ref()
+            .map(|a| a.items.iter().map(|i| i.note_id.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn record_host_async_signal(&mut self, kind: HostAsyncKind) {
+        self.host_async_seq = self.host_async_seq.saturating_add(1);
+        self.host_async_signal = Some(HostAsyncSignal {
+            seq: self.host_async_seq,
+            kind,
+            branch_epoch: self.branch_epoch,
+            human_turn_seq: self.human_turn_seq,
+            transcript_offset: self.meta.byte_offset,
+        });
     }
 
     pub fn record_receipt(

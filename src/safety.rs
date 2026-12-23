@@ -14,8 +14,16 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 }
 
 /// Truncate UTF-8 string keeping `head_bytes` at start and `tail_bytes` at end,
-/// always aligned on valid UTF-8 character boundaries.
-pub fn truncate_utf8_head_tail(s: &str, head_bytes: usize, tail_bytes: usize) -> String {
+/// always aligned on valid UTF-8 character boundaries, formatting the omitted span via `marker`.
+pub fn truncate_utf8_head_tail_with_marker<F>(
+    s: &str,
+    head_bytes: usize,
+    tail_bytes: usize,
+    marker: F,
+) -> String
+where
+    F: FnOnce(usize) -> String,
+{
     if s.len() <= head_bytes.saturating_add(tail_bytes).saturating_add(32) {
         return s.to_string();
     }
@@ -27,11 +35,19 @@ pub fn truncate_utf8_head_tail(s: &str, head_bytes: usize, tail_bytes: usize) ->
     }
     let elided = tail_start - head_end;
     format!(
-        "{}\n... [elided {} bytes] ...\n{}",
+        "{}\n{}\n{}",
         &s[..head_end],
-        elided,
+        marker(elided),
         &s[tail_start..]
     )
+}
+
+/// Truncate UTF-8 string keeping `head_bytes` at start and `tail_bytes` at end,
+/// always aligned on valid UTF-8 character boundaries.
+pub fn truncate_utf8_head_tail(s: &str, head_bytes: usize, tail_bytes: usize) -> String {
+    truncate_utf8_head_tail_with_marker(s, head_bytes, tail_bytes, |elided| {
+        format!("... [elided {elided} bytes] ...")
+    })
 }
 
 pub fn build_globset(globs: &[String]) -> GlobSet {

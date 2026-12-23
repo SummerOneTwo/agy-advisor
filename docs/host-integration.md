@@ -62,8 +62,8 @@ Each conversation has two append-only JSONL files with one row per step:
 | `type` | Relevant fields | Notes |
 |---|---|---|
 | `USER_INPUT` | `content`, `source` | A human message has `source = "USER_EXPLICIT"`. |
-| `PLANNER_RESPONSE` | `content`, `thinking`, `tool_calls[{name,args}]`, `status` | Every value inside `args` is itself a JSON-encoded string and must be decoded a second time. Rows with `status` `CANCELED` or `INVALID` are skipped. |
-| `GENERIC` | `content`, `status`, optional `error` / `media` | A tool result, which does not include the tool name. A `status = "RUNNING"` row is never updated: the tool moved to the background, and its real output arrives later as a `SYSTEM_MESSAGE`. |
+| `PLANNER_RESPONSE` | `content`, `thinking`, `tool_calls[{name,args}]`, `status` | Every value inside `args` is itself a JSON-encoded string and must be decoded a second time. Rows with `status` `CANCELED` or `INVALID` are skipped. Async tool calls (`invoke_subagent`, `schedule`, `manage_task`, `manage_subagents`, and `run_command` `IsDaemon`) drive the reviewer's `pending_async` lifecycle tracking ([ADR 0009](./adr/0009-delivery-transactions-async-ownership-and-guard.md)). |
+| `GENERIC` | `content`, `status`, optional `error` / `media` | A tool result, which does not include the tool name. A `status = "RUNNING"` row is never updated: the tool moved to the background, and its real output arrives later as a `SYSTEM_MESSAGE` (non-daemon tasks open a `pending_async` handle until completed or killed). `media` (nullable) and binary payloads are annotated explicitly as `[image/media: ...]`; long outputs retain head + tail with an explicit `[elided ... — UNKNOWN]` marker. |
 | `SYSTEM_MESSAGE` | `content`, `source` | `SYSTEM_SDK` is static hook/SDK injection. `SYSTEM` carries background `run_command` completions (`finished with result:`) and subagent reports (`[Message] … sender=`), and these are rendered in full. |
 | `CHECKPOINT` | `content` | Context-compaction summary. Append-only; old rows are never rewritten. |
 | `ERROR_MESSAGE` | `content` | Runtime error. |

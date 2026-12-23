@@ -64,6 +64,10 @@ pub enum NoteDisposition {
     QueuedCardsLate {
         note_id: String,
     },
+    ReplacedUndelivered {
+        replaced_id: String,
+        new_note_id: String,
+    },
     DroppedEmptyOrPlatitude,
     DroppedDuplicate {
         prev_severity: Severity,
@@ -80,6 +84,7 @@ pub enum NoteDisposition {
         expected_epoch: u64,
         current_epoch: u64,
     },
+    DiscardedAsyncPause,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +110,8 @@ pub struct AdvisorAudit {
     pub step_first: i64,
     pub step_last: i64,
     pub is_final: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<String>,
     pub outcome: String,
     pub elapsed_ms: u64,
     pub readonly_tools: u32,

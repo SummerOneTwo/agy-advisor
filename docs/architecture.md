@@ -47,7 +47,7 @@ flowchart LR
   end
   subgraph DATA["data dir"]
     S["state.json, guard.json"]
-    O["outbox: pending, cards, delivered"]
+    O["outbox: pending, inflight, cards, delivered"]
     L["hook / reviewer / advisor .jsonl, run/"]
   end
   T[("transcript.jsonl + transcript_full.jsonl")]
@@ -82,8 +82,8 @@ flowchart LR
 1. `PostInvocation` notices unreviewed steps and spawns the detached reviewer, provided the cadence and the per-turn cap allow it.
 2. The reviewer renders the new steps and sends them to the backend. The backend may run read-only checks, then replies with JSON notes.
 3. Notes pass retraction, the output-only quarantine and the emission guard, then land in `outbox/pending/`.
-4. The next `PreInvocation` injects blockers immediately; nits and concerns wait.
-5. At `Stop`, the hook waits briefly for the final review. Qualifying notes resume the agent once (`continue`); everything else becomes a card shown at the start of the next human turn.
+4. The next `PreInvocation` injects blockers immediately and steers mid-turn concerns when `wip_concern = "steer"` (default, bounded by `max_mid_turn_concerns` and `immune_turns`); nits wait for turn-start piggyback.
+5. At `Stop`, the hook returns immediately by default (`stop_wait = "off"`), resuming once on ready blockers or ready concerns under `wip_concern = "steer"` (never on `nit`), while any remaining notes become cards for the next human turn (with turn-based TTL).
 
 ## System invariants
 
@@ -93,16 +93,16 @@ These are enforced in code and must not be broken. [AGENTS.md](../AGENTS.md) lis
 2. **Reviewer has no side effects**: read-only backend proven by `doctor`; MCP, hooks, plugins and heavy tools disabled; children get `AGY_ADVISOR_CHILD=1`, which short-circuits `hook` and prevents recursion.
 3. **Secrets stay put**: credentials are never copied or passed on argv. All outbound text is scrubbed. Inbound advice is treated as untrusted ([security.md](./security.md)).
 4. **Bounded autonomy**: at most `max_continuations` resumes per human turn, only on normal termination, never in plan mode or after a user cancel. If the final review did not finish, only blockers may resume.
-5. **Persist before move**: `state.json` is written atomically (temp file, sync, rename) before any outbox file moves. If persisting fails, the files stay where they were.
+5. **Persist before move & recoverable inflight**: `state.json` is written atomically (temp file, sync, rename) before any outbox file moves. Injections stage notes into `outbox/inflight/` under a `DeliveryAttempt` transaction and commit to `delivered/` only after ordered transcript evidence confirms a `DONE` `PLANNER_RESPONSE` executed ([ADR 0009](./adr/0009-delivery-transactions-async-ownership-and-guard.md)).
 6. **Single reviewer, fixed lock order**: `reviewer.lock → state.lock`. No process spawns or heavy I/O while holding `state.lock`. Hooks probe with a shared non-blocking lock. The reviewer re-checks state after releasing its lock, so wake-ups are never lost.
-7. **Causally consistent reviewer memory**: delivery receipts in every update; reconcile notes when a reply was discarded; rewinds are reported or rotate the session; a review killed mid-flight always rotates the session.
+7. **Causally consistent reviewer memory**: delivery receipts in every update; reconcile notes when a reply was discarded; snapshot validation prevents endorsing stale batches; async pauses (`PausedAwaitingAsync`) avoid false final reviews; rewinds are reported or rotate the session; a review killed mid-flight always rotates the session.
 
 ## Key product decisions
 
-- **Stop wait** ([ADR 0003](./adr/0003-bounded-stop-wait.md), [ADR 0008](./adr/0008-default-stop-wait-off.md)): `"off"` by default (zero wait at `Stop` so follow-up messages are never blocked, while the detached final review still runs in the background and lands as next-turn cards). Opt-in `"<n>s"` or `"strict"` waits up to a bounded budget decoupled from the backend timeout.
+- **Stop wait & live steering** ([ADR 0003](./adr/0003-bounded-stop-wait.md), [ADR 0008](./adr/0008-default-stop-wait-off.md), [ADR 0010](./adr/0010-default-live-concern-steering-ttl-and-low-effort.md)): `stop_wait = "off"` by default (zero wait at `Stop` so follow-up messages are never blocked), paired with `wip_concern = "steer"`, `immune_turns = 1`, `max_mid_turn_concerns = 2`, and `card_ttl_turns = 2` so actionable concerns reach the agent in-turn and ready concerns can trigger a bounded zero-wait `Stop → continue` without waiting on a slow final review. Opt-in `"<n>s"` or `"strict"` waits up to a bounded budget decoupled from the backend timeout.
 - **Subagents** are skipped by default (`subagents = false`). They are detected from their first transcript row.
 - **Per-conversation isolation**: all state is keyed by conversation id. Edit excerpts come from the conversation's own transcript, not the shared working tree, so several conversations can work in one workspace.
-- **Model inherit**: by default the reviewer follows the backend's current model and effort, so switching providers needs no advisor changes. Overrides exist per conversation, workspace and globally ([backends.md](./backends.md#model-and-effort-selection)).
+- **Model & effort selection**: model defaults to `inherit` (following the backend's current model), while Codex reasoning effort defaults to `"low"` for responsive mid-turn reviews (explicit `"inherit"` or any supported rung remains configurable per conversation, workspace, or globally; [backends.md](./backends.md#model-and-effort-selection), [ADR 0010](./adr/0010-default-live-concern-steering-ttl-and-low-effort.md)).
 - **No strict output schema by default** ([ADR 0006](./adr/0006-output-schema-opt-in.md)): verification ability matters more than API-enforced JSON.
 
 ## Status and future work

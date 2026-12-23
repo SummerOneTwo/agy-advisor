@@ -4,20 +4,88 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use globset::GlobSet;
+
 use crate::config::Config;
 use crate::context::LoadedContext;
 use crate::outbox::SelectedNote;
 use crate::safety;
-use crate::state::{Receipt, Rewind, State};
+use crate::state::{Boundary, HostAsyncKind, HostAsyncSignal, Receipt, Rewind, State};
 use crate::transcript::TranscriptBatch;
 
 pub const SYSTEM_PROMPT_TEMPLATE: &str = include_str!("prompts/system.md");
 pub const NOTES_SCHEMA_JSON: &str = include_str!("prompts/notes.schema.json");
+pub const PROMPT_PROTOCOL_VERSION: u32 = 2;
 
 const GIT_STATUS_CAPTURE_CAP: usize = 16 * 1024;
 
 pub const REPLY_CONTRACT_REMINDER: &str =
     "[reply contract: run needed read-only checks first, then reply with ONLY the JSON object]\n";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchBoundary {
+    InProgress,
+    PausedAwaitingAsync { active_count: usize },
+    Final,
+}
+
+impl BatchBoundary {
+    pub fn is_final(self) -> bool {
+        matches!(self, BatchBoundary::Final)
+    }
+
+    pub fn as_label(self) -> &'static str {
+        match self {
+            BatchBoundary::InProgress => "in_progress",
+            BatchBoundary::PausedAwaitingAsync { .. } => "paused_awaiting_async",
+            BatchBoundary::Final => "final",
+        }
+    }
+}
+
+/// Shared pure boundary classifier used by both production `reviewer` and `replay`.
+pub fn classify_batch_boundary(
+    batch: &TranscriptBatch,
+    final_needed: bool,
+    final_boundary: Option<Boundary>,
+    host_signal: Option<HostAsyncSignal>,
+    branch_epoch: u64,
+) -> BatchBoundary {
+    if batch.capped_mid_stream {
+        return BatchBoundary::InProgress;
+    }
+
+    let final_requested_and_reached =
+        final_needed && final_boundary.is_some_and(|fb| batch.end_offset >= fb.transcript_size);
+
+    let scoped_signal = host_signal
+        .filter(|sig| sig.branch_epoch == branch_epoch && sig.human_turn_seq == batch.source_turn);
+
+    if final_requested_and_reached
+        || scoped_signal.is_some_and(|sig| {
+            sig.kind == HostAsyncKind::IdleConfirmed && sig.transcript_offset >= batch.end_offset
+        })
+    {
+        return BatchBoundary::Final;
+    }
+
+    let host_paused = scoped_signal.is_some_and(|sig| {
+        sig.kind == HostAsyncKind::NotFullyIdle && batch.end_offset <= sig.transcript_offset
+    });
+    let cursor_open = batch.next_cursor.has_open_async();
+
+    if host_paused || (batch.ends_with_yield_response && cursor_open) {
+        return BatchBoundary::PausedAwaitingAsync {
+            active_count: batch.next_cursor.open_async_count().max(1),
+        };
+    }
+
+    if batch.ends_with_yield_response {
+        BatchBoundary::Final
+    } else {
+        BatchBoundary::InProgress
+    }
+}
 
 /// Single-pass placeholder substitution so user/project text containing `{{watchdog_block}}`
 /// or `{{max_notes}}` is NEVER double-substituted!
@@ -54,7 +122,7 @@ pub fn render_system_prompt(
         String::new()
     } else {
         format!(
-            "\n<project-context>\nStanding project instructions (AGENTS.md / GEMINI.md / .agents/rules). Binding on the agent: enforce them, flag drift, NEVER advise against them.\n{}\n</project-context>\n",
+            "\n<project-context>\nStanding project instructions (AGENTS.md / GEMINI.md / .agents/rules). Default binding constraints unless the user explicitly overrides or asks to change them in the current conversation; in multi-project umbrella workspaces, apply a subdirectory's rules only to work inside that subdirectory.\n{}\n</project-context>\n",
             ctx.project_context.trim()
         )
     };
@@ -79,15 +147,16 @@ pub fn render_system_prompt(
     )
 }
 
-/// Capture bounded `git status --porcelain` with a strict 1.5s timeout and `AGY_ADVISOR_CHILD=1`.
+/// Capture bounded `git --no-optional-locks status --porcelain` with a strict 1.5s timeout and
+/// `AGY_ADVISOR_CHILD=1`. Applies `redact_globs` to reported paths before scrubbing.
 /// Drains stdout concurrently on a background thread (retaining up to 16 KiB while draining the
 /// rest) so large dirty workspaces NEVER deadlock the OS pipe buffer.
-pub fn capture_bounded_git_status(workspace_root: &Path) -> Option<String> {
+pub fn capture_bounded_git_status(workspace_root: &Path, redact_globs: &GlobSet) -> Option<String> {
     if !workspace_root.exists() {
         return None;
     }
     let mut cmd = Command::new("git");
-    cmd.args(["status", "--porcelain"])
+    cmd.args(["--no-optional-locks", "status", "--porcelain"])
         .current_dir(workspace_root)
         .env("AGY_ADVISOR_CHILD", "1")
         .stdin(Stdio::null())
@@ -150,14 +219,31 @@ pub fn capture_bounded_git_status(workspace_root: &Path) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let scrubbed = safety::scrub(trimmed);
+    let filtered: Vec<String> = trimmed
+        .lines()
+        .map(|line| {
+            if line.len() >= 4 {
+                let status_prefix = &line[..3];
+                let raw_path = line[3..].trim().trim_matches('"');
+                if raw_path
+                    .split(" -> ")
+                    .any(|p| safety::is_sensitive_path(p.trim().trim_matches('"'), redact_globs))
+                {
+                    return format!("{status_prefix}[redacted: sensitive path]");
+                }
+            }
+            line.to_string()
+        })
+        .collect();
+    let scrubbed = safety::scrub(&filtered.join("\n"));
     Some(safety::truncate_utf8(&scrubbed, 2048).to_string())
 }
 
 pub struct UpdateRenderInput<'a> {
     pub batch: &'a TranscriptBatch,
-    pub is_final: bool,
+    pub boundary: BatchBoundary,
     pub pending_notes: &'a [SelectedNote],
+    pub inflight_notes: &'a [SelectedNote],
     pub receipts: &'a [Receipt],
     pub reconcile_note: Option<&'a str>,
     pub rewind: Option<Rewind>,
@@ -237,7 +323,7 @@ pub fn render_update_prompt(input: &UpdateRenderInput<'_>) -> String {
     }
 
     if !input.pending_notes.is_empty() {
-        out.push_str("\n[pending deferred notes not yet shown to agent]\n");
+        out.push_str("\n[undelivered deferred notes — the primary agent has NOT seen these yet]\n");
         for item in input.pending_notes {
             let ago = input
                 .state
@@ -252,28 +338,52 @@ pub fn render_update_prompt(input: &UpdateRenderInput<'_>) -> String {
                 item.note.note
             ));
         }
-        out.push_str("List ids now fixed or moot in retract_ids.\n");
+        out.push_str(
+            "NEVER accuse the agent of ignoring an undelivered note above. List ids now fixed, moot, or superseded by an updated note in retract_ids.\n",
+        );
     }
 
-    if input.is_final
-        && let Some(git_st) = capture_bounded_git_status(input.workspace_root)
-    {
-        out.push_str("\n[workspace] git status --porcelain (bounded):\n");
-        out.push_str(&git_st);
-        out.push('\n');
+    if !input.inflight_notes.is_empty() {
+        out.push_str(
+            "\n[currently inflight to primary agent — being shown right now, do not repeat]\n",
+        );
+        for item in input.inflight_notes {
+            out.push_str(&format!(
+                "- id=\"{}\" ({}): {}\n",
+                item.note.id,
+                item.note.severity.as_str(),
+                safety::truncate_utf8(&item.note.note, 200)
+            ));
+        }
+    }
+
+    if input.boundary.is_final() {
+        let redact_globs = input.cfg.build_redact_globset();
+        if let Some(git_st) = capture_bounded_git_status(input.workspace_root, &redact_globs) {
+            out.push_str("\n[workspace] git status --porcelain (bounded):\n");
+            out.push_str(&git_st);
+            out.push('\n');
+        }
     }
 
     // Compact per-update reminder of the reply contract: resumed persistent sessions only carry the
     // system prompt in their first message, and weaker models otherwise drift into ending the turn
     // on an unexecuted "let me check…" plan, or into prose replies when no output schema is enforced.
     out.push_str(REPLY_CONTRACT_REMINDER);
-    if input.is_final {
-        out.push_str("---\n[final boundary — agent yielded]\n");
-    } else {
-        out.push_str("---\n[in progress — more steps follow]\n");
+    match input.boundary {
+        BatchBoundary::Final => {
+            out.push_str("---\n[final boundary — agent yielded to user]\n");
+        }
+        BatchBoundary::PausedAwaitingAsync { active_count } => {
+            out.push_str(&format!(
+                "---\n[paused — awaiting {active_count} active background task(s)/subagent(s)/timer(s); NOT a final handoff to user]\n"
+            ));
+        }
+        BatchBoundary::InProgress => {
+            out.push_str("---\n[in progress — more steps follow]\n");
+        }
     }
 
-    let _ = input.cfg;
     out
 }
 
@@ -333,6 +443,8 @@ mod tests {
             end_offset: 10,
             first_step: 3,
             last_step: 5,
+            max_step: 5,
+            source_turn: 1,
             meaningful_steps: 2,
             skipped_dead_bytes: 0,
             skipped_control_or_meta_steps: 0,
@@ -349,12 +461,26 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let cfg = Config::default();
         let state = State::default();
-        for is_final in [false, true] {
+        for (boundary, marker) in [
+            (
+                BatchBoundary::InProgress,
+                "---\n[in progress — more steps follow]\n",
+            ),
+            (
+                BatchBoundary::PausedAwaitingAsync { active_count: 2 },
+                "---\n[paused — awaiting 2 active background task(s)/subagent(s)/timer(s); NOT a final handoff to user]\n",
+            ),
+            (
+                BatchBoundary::Final,
+                "---\n[final boundary — agent yielded to user]\n",
+            ),
+        ] {
             let batch = sample_batch("[step 3] AGENT:\n  → run_command ls");
             let input = UpdateRenderInput {
                 batch: &batch,
-                is_final,
+                boundary,
                 pending_notes: &[],
+                inflight_notes: &[],
                 receipts: &[],
                 reconcile_note: None,
                 rewind: None,
@@ -366,11 +492,6 @@ mod tests {
                 cfg: &cfg,
             };
             let out = render_update_prompt(&input);
-            let marker = if is_final {
-                "---\n[final boundary — agent yielded]\n"
-            } else {
-                "---\n[in progress — more steps follow]\n"
-            };
             assert!(
                 out.ends_with(&format!("{REPLY_CONTRACT_REMINDER}{marker}")),
                 "unexpected tail: {out:?}"
@@ -399,10 +520,16 @@ mod tests {
             let fname = format!("file_{i:04}_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt");
             fs::write(dir.join(fname), "x").unwrap();
         }
+        fs::write(tmp.path().join(".env.local"), "SECRET=abc").unwrap();
+        let cfg = Config::default();
+        let globs = cfg.build_redact_globset();
         let t0 = Instant::now();
-        let status = capture_bounded_git_status(tmp.path());
+        let status = capture_bounded_git_status(tmp.path(), &globs);
         assert!(status.is_some());
-        assert!(status.as_ref().unwrap().len() <= 2048);
+        let text = status.unwrap();
+        assert!(text.len() <= 2048);
+        assert!(!text.contains(".env.local"));
+        assert!(text.contains("[redacted: sensitive path]"));
         assert!(
             t0.elapsed() < Duration::from_millis(1400),
             "git status should finish fast without hitting 1.5s pipe deadlock"

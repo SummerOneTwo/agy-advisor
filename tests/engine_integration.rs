@@ -623,10 +623,11 @@ fn stop_incomplete_final_review_only_continues_on_blocker_and_cards_unverified_c
     let ws = tmp.path().join("ws");
     fs::create_dir_all(&data).unwrap();
     fs::create_dir_all(&ws).unwrap();
-    // stop_wait = "off" guarantees final review is NOT done (!done) at Stop decision
+    // Explicit wip_concern = "defer" + stop_wait = "off" verifies legacy incomplete-final behavior:
+    // only Blocker resumes while unverified Concern is held for next-turn cards.
     fs::write(
         data.join("advisor.toml"),
-        "backend = \"script\"\nstop_wait = \"off\"\nreview_pure_chat = false\n",
+        "backend = \"script\"\nstop_wait = \"off\"\nwip_concern = \"defer\"\nreview_pure_chat = false\n",
     )
     .unwrap();
     let spec = tmp.path().join("spec.json");
@@ -1258,4 +1259,1338 @@ fn reviewer_retracts_carded_note_and_rewind_drops_cards_without_flushing() {
     assert!(delivered_msg.contains("Card before rewind boundary."));
     assert!(!delivered_msg.contains("Card on discarded branch."));
     assert!(ob.list_cards().is_empty());
+}
+
+#[test]
+fn inflight_recovers_cards_on_cancel_and_edit_resend_without_false_commit_on_user_input() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(&spec, r#"{"responses":[]}"#).unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nstop_wait = \"off\"\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let conv_id = "conv-inflight-cancel-edit";
+    let tr = tmp.path().join("transcript.jsonl");
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nTurn 1\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Turn 1 done."}"#,
+        ],
+    );
+
+    // Seed initial state at step 1
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "executionNum": 1,
+            "lastUserInput": "Turn 1"
+        }),
+    );
+
+    // Queue 2 cards from Turn 1
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    let mut st = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    let c1 = agy_advisor::outbox::Outbox::make_note(
+        &mut st,
+        0,
+        1,
+        agy_advisor::config::Severity::Concern,
+        "Card alpha must survive cancel.".into(),
+        true,
+    );
+    let c2 = agy_advisor::outbox::Outbox::make_note(
+        &mut st,
+        0,
+        1,
+        agy_advisor::config::Severity::Concern,
+        "Card beta must survive edit-resend.".into(),
+        true,
+    );
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+    ob.enqueue_card(&c1).unwrap();
+    ob.enqueue_card(&c2).unwrap();
+
+    // Case A (B2): PreInvocation(0) fires BEFORE USER_INPUT step 2 is flushed to transcript,
+    // staging both cards into inflight/.
+    let (pre2, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "executionNum": 2,
+            "lastUserInput": "Draft turn 2 prompt"
+        }),
+    );
+    let msg2 = pre2["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(msg2.contains("Card alpha"));
+    assert!(msg2.contains("Card beta"));
+    assert_eq!(ob.list_inflight().len(), 2);
+    assert!(ob.list_cards().is_empty());
+    assert!(ob.list_delivered().is_empty());
+
+    // Host flushes USER_INPUT step 2 (advancing branch_max_step from 1 -> 2!),
+    // then user cancels BEFORE any DONE PLANNER_RESPONSE!
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nDraft turn 2 prompt\n</USER_REQUEST>"}"#,
+        ],
+    );
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "stop",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "executionNum": 2,
+            "terminationReason": "USER_CANCELED",
+            "fullyIdle": false,
+            "lastUserInput": "Draft turn 2 prompt"
+        }),
+    );
+
+    // Must NOT false-commit on USER_INPUT step 2! Both cards must roll back to cards/!
+    assert_eq!(ob.list_cards().len(), 2);
+    assert!(ob.list_inflight().is_empty());
+    assert!(ob.list_delivered().is_empty());
+
+    // Case B: User edits & resends step 2 -> both cards re-inject, then a real DONE response commits them!
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nEdited turn 2 prompt\n</USER_REQUEST>"}"#,
+        ],
+    );
+    let (pre2_edit, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "executionNum": 3,
+            "lastUserInput": "Edited turn 2 prompt"
+        }),
+    );
+    let msg2_edit = pre2_edit["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(msg2_edit.contains("Card alpha"));
+    assert!(msg2_edit.contains("Card beta"));
+    assert_eq!(ob.list_inflight().len(), 2);
+
+    // Duplicate retry of the exact same PreInvocation must be idempotent (no overwrite, no duplicate injection)
+    let (retry_out, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "executionNum": 3,
+            "lastUserInput": "Edited turn 2 prompt"
+        }),
+    );
+    assert_eq!(retry_out, json!({}));
+    assert_eq!(ob.list_inflight().len(), 2);
+
+    // Model now emits DONE PLANNER_RESPONSE -> PostInvocation commits both cards to delivered/!
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Handled both cards."}"#,
+        ],
+    );
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "post-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "executionNum": 3,
+            "lastUserInput": "Edited turn 2 prompt"
+        }),
+    );
+    assert!(ob.list_inflight().is_empty());
+    assert!(ob.list_cards().is_empty());
+    assert_eq!(ob.list_delivered().len(), 2);
+}
+
+#[test]
+fn inflight_crash_recovery_handles_partial_staging_and_committing_cutpoints() {
+    use agy_advisor::config::Severity;
+    use agy_advisor::hook::{ReconcileContext, ReconcileOutcome, reconcile_active_attempt};
+    use agy_advisor::outbox::Outbox;
+    use agy_advisor::state::{AttemptItem, AttemptOrigin, AttemptPhase, DeliveryAttempt, State};
+    use agy_advisor::transcript::SyncReport;
+
+    let tmp = TempDir::new().unwrap();
+    let conv_dir = tmp.path().join("conv");
+    let ob = Outbox::new(&conv_dir);
+    ob.ensure_dirs().unwrap();
+
+    let mut st = State {
+        conv_id: "conv-crash".into(),
+        human_turn_seq: 2,
+        ..State::default()
+    };
+    let mut notes = Vec::new();
+    for i in 0..4 {
+        let n = Outbox::make_note(
+            &mut st,
+            0,
+            10 + i,
+            Severity::Concern,
+            format!("Crash recovery card #{i}"),
+            true,
+        );
+        ob.enqueue_card(&n).unwrap();
+        notes.push(n);
+    }
+
+    let items: Vec<AttemptItem> = notes
+        .iter()
+        .map(|n| AttemptItem {
+            note_id: n.id.clone(),
+            orig_is_card: true,
+            severity: n.severity,
+            source_step: n.source_step,
+            created_turn: n.created_turn,
+            norm_key: agy_advisor::guard::normalize_note(&n.note),
+            raw_excerpt: n.note.clone(),
+            invalidated_by_rewind: false,
+        })
+        .collect();
+
+    // Simulate crash mid-Staging: 2 of 4 moved into inflight/, 2 still in cards/
+    ob.stage_attempt_to_inflight(&items[..2]).unwrap();
+    st.active_attempt = Some(DeliveryAttempt {
+        attempt_id: "att_partial_stage".into(),
+        origin: AttemptOrigin::TurnStartCards,
+        phase: AttemptPhase::Staging,
+        generation: 0,
+        branch_epoch: 0,
+        human_turn_seq: 2,
+        items: items.clone(),
+        ..DeliveryAttempt::default()
+    });
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    let outcome = reconcile_active_attempt(
+        &conv_dir,
+        &mut st,
+        &ob,
+        &SyncReport::default(),
+        ReconcileContext::PreInvocation {
+            is_fresh_human_turn: false,
+            execution_num: 1,
+            invocation_num: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        outcome,
+        ReconcileOutcome::RolledBack {
+            requeue_turn_cards: true
+        }
+    );
+    assert!(st.active_attempt.is_none());
+    assert!(ob.list_inflight().is_empty());
+    assert_eq!(ob.list_cards().len(), 4);
+
+    // Simulate crash mid-Committing: all 4 in inflight/, 2 already moved to delivered/
+    ob.stage_attempt_to_inflight(&items).unwrap();
+    ob.commit_attempt_to_delivered(&items[..2]).unwrap();
+    st.active_attempt = Some(DeliveryAttempt {
+        attempt_id: "att_partial_commit".into(),
+        origin: AttemptOrigin::TurnStartCards,
+        phase: AttemptPhase::Committing,
+        generation: 0,
+        branch_epoch: 0,
+        human_turn_seq: 2,
+        items: items.clone(),
+        receipts_recorded: true,
+        guard_recorded: true,
+        ..DeliveryAttempt::default()
+    });
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    let outcome2 = reconcile_active_attempt(
+        &conv_dir,
+        &mut st,
+        &ob,
+        &SyncReport::default(),
+        ReconcileContext::PostInvocation,
+    )
+    .unwrap();
+    assert_eq!(outcome2, ReconcileOutcome::Committed);
+    assert!(st.active_attempt.is_none());
+    assert!(ob.list_inflight().is_empty());
+    assert!(ob.list_cards().is_empty());
+    assert_eq!(ob.list_delivered().len(), 4);
+}
+
+#[test]
+fn stop_zero_wait_steer_continues_on_ready_concern_and_keeps_nit_for_next_turn() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(&spec, r#"{"responses":[{"delay_ms":3000,"notes":[]}]}"#).unwrap();
+    // Default wip_concern = "steer", stop_wait = "off", immune_turns = 1
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nstop_wait = \"off\"\nwip_concern = \"steer\"\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    let conv_id = "conv-steer-stop-continue";
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Refactor module"
+        }),
+    );
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nRefactor module\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/lib.rs\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done refactoring."}"#,
+        ],
+    );
+
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    ob.ensure_dirs().unwrap();
+    let mut st = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    let c = agy_advisor::outbox::Outbox::make_note(
+        &mut st,
+        0,
+        2,
+        agy_advisor::config::Severity::Concern,
+        "READY CONCERN FOR ZERO-WAIT CONTINUE".into(),
+        false,
+    );
+    let n = agy_advisor::outbox::Outbox::make_note(
+        &mut st,
+        0,
+        2,
+        agy_advisor::config::Severity::Nit,
+        "MINOR NIT MUST STAY CARDED".into(),
+        false,
+    );
+    ob.enqueue_pending(&c).unwrap();
+    ob.enqueue_pending(&n).unwrap();
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    let (stop_out, _) = run_hook_bin(
+        &data,
+        &spec,
+        "stop",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }),
+    );
+    assert_eq!(stop_out["decision"], "continue");
+    let reason = stop_out["reason"].as_str().unwrap();
+    assert!(reason.contains("READY CONCERN FOR ZERO-WAIT CONTINUE"));
+    assert!(reason.contains("origin=\"stop-continue\""));
+    assert!(
+        !reason.contains("MINOR NIT MUST STAY CARDED"),
+        "Nit must NEVER piggyback onto Stop continue!"
+    );
+
+    // Nit was carded for next turn, Concern is staged in inflight/ awaiting continuation completion
+    let cards = ob.list_cards();
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0].note.note.contains("MINOR NIT MUST STAY CARDED"));
+    assert_eq!(ob.list_inflight().len(), 1);
+
+    // Clean up spawned reviewer
+    if let Ok(_sl) = agy_advisor::state::StateLockGuard::acquire(&conv_dir, Duration::from_secs(1))
+        && let Ok(Some(mut st2)) = agy_advisor::state::load_state(&conv_dir)
+    {
+        st2.enabled_override = Some(false);
+        let _ = agy_advisor::state::persist_state(&conv_dir, &mut st2);
+    }
+    wait_until_reviewer_idle(&data, conv_id, Duration::from_secs(4));
+}
+
+#[test]
+fn mid_turn_steer_caps_at_two_concerns_with_one_turn_immunity() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(&spec, r#"{"responses":[]}"#).unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    let conv_id = "conv-mid-turn-steer-cap";
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nDo work\n</USER_REQUEST>"}"#,
+        ],
+    );
+    // inv 1 (turn start)
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "executionNum": 1,
+            "lastUserInput": "Do work"
+        }),
+    );
+
+    // Queue 3 Concerns + 1 Nit mid-turn
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    let mut st = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    for i in 1..=3 {
+        let c = agy_advisor::outbox::Outbox::make_note(
+            &mut st,
+            0,
+            i,
+            agy_advisor::config::Severity::Concern,
+            format!("Mid-turn concern #{i}"),
+            false,
+        );
+        ob.enqueue_pending(&c).unwrap();
+    }
+    let nit = agy_advisor::outbox::Outbox::make_note(
+        &mut st,
+        0,
+        4,
+        agy_advisor::config::Severity::Nit,
+        "Mid-turn nit never shown".into(),
+        false,
+    );
+    ob.enqueue_pending(&nit).unwrap();
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    // inv 2 (mid-turn): delivers at most 2 Concerns (never Nit!)
+    let (pre2, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 1,
+            "executionNum": 1,
+            "lastUserInput": "Do work"
+        }),
+    );
+    let msg2 = pre2["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert_eq!(msg2.matches("[CONCERN]").count(), 2);
+    assert!(!msg2.contains("Mid-turn nit never shown"));
+
+    // Model completes step -> PostInvocation commits the 2 concerns & latches immune_start_inv = 2
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"a.rs\""}}]}"#,
+        ],
+    );
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "post-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 1,
+            "executionNum": 1,
+            "lastUserInput": "Do work"
+        }),
+    );
+
+    // inv 3 (immediately after inv 2): immune_turns = 1 blocks the 3rd Concern!
+    let (pre3, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 2,
+            "executionNum": 1,
+            "lastUserInput": "Do work"
+        }),
+    );
+    assert_eq!(pre3, json!({}));
+
+    // inv 4 (immune window expired: 4 - 2 = 2 > 1): 3rd Concern is now delivered!
+    let (pre4, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 3,
+            "executionNum": 1,
+            "lastUserInput": "Do work"
+        }),
+    );
+    let msg4 = pre4["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert_eq!(msg4.matches("[CONCERN]").count(), 1);
+    assert!(!msg4.contains("Mid-turn nit never shown"));
+}
+
+#[test]
+fn stop_not_fully_idle_discards_optimistic_final_review_as_async_pause() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        r#"{"responses":[{"delay_ms":2000,"notes":[{"severity":"concern","note":"Premature optimistic final note that must be discarded."}]},{"notes":[]}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nreview_interval = 1\nmin_batch_steps = 1\nstop_wait = \"off\"\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    let conv_id = "conv-discard-async-pause";
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Run async workflow"
+        }),
+    );
+
+    // Step 3 has no tool_calls, so PostInvocation spawns an optimistic Final review.
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nRun async workflow\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"a.rs\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"file contents"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Waiting on background work..."}"#,
+        ],
+    );
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "post-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 1,
+            "lastUserInput": "Run async workflow"
+        }),
+    );
+
+    // Wait for the slow scripted review to actually start
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    wait_for_review_prompt(&data, &conv_dir, Duration::from_secs(6));
+
+    // Host reports Stop with fullyIdle=false BEFORE the optimistic Final review commits!
+    // This does not bump generation, so the review finishes, then MUST discard as DiscardedAsyncPause.
+    let (stop_out, _) = run_hook_bin(
+        &data,
+        &spec,
+        "stop",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false
+        }),
+    );
+    assert_eq!(stop_out, json!({}));
+
+    wait_until_reviewer_idle(&data, conv_id, Duration::from_secs(8));
+
+    let st = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    assert!(
+        ob.list_pending(st.generation).is_empty() && ob.list_cards().is_empty(),
+        "optimistic Final note must be discarded when Stop(fullyIdle=false) intervened"
+    );
+    let audit_log = fs::read_to_string(conv_dir.join("advisor.jsonl")).unwrap();
+    assert!(
+        audit_log.contains("discarded_async_pause"),
+        "expected DiscardedAsyncPause in advisor.jsonl, got:\n{audit_log}"
+    );
+    assert!(
+        audit_log.contains("paused_awaiting_async"),
+        "expected second pass to re-evaluate batch as paused_awaiting_async, got:\n{audit_log}"
+    );
+    assert!(
+        st.final_reviewed.is_none(),
+        "final_reviewed must NOT be marked for a discarded async pause"
+    );
+}
+
+#[test]
+fn prompt_version_upgrade_rotates_once_and_preserves_confirmed_delivered_guard() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        json!({
+            "responses": [
+                {
+                    "notes": [
+                        {
+                            "severity": "concern",
+                            "note": "In src/auth.rs:42 missing null check on user token validation before dereferencing session."
+                        },
+                        {
+                            "severity": "concern",
+                            "note": "Add exponential retry backoff in src/http.rs:88 for transient 503 gateway timeouts."
+                        }
+                    ]
+                },
+                {
+                    "notes": []
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nmin_batch_steps = 1\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nInitial auth work\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done initial work."}"#,
+        ],
+    );
+
+    let conv_id = "conv-prompt-ver-rotate";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Initial auth work"
+        }),
+    );
+
+    // Seed an older prompt_version=1 session AND a ConfirmedDelivered guard entry
+    let mut st = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    st.backend_session = Some(agy_advisor::state::SessionHandle {
+        backend: "script".into(),
+        session_id: "old-script-sess-v1".into(),
+        model: None,
+        effort: None,
+        created_at_ms: 1000,
+        reviews: 2,
+        last_input_tokens: 1000,
+        raw_cum_input_tokens: 1000,
+        raw_cum_cached_tokens: 0,
+        raw_cum_output_tokens: 100,
+        prompt_version: 1,
+    });
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    let mut g = agy_advisor::guard::AdvisorEmissionGuard::load(&conv_dir);
+    g.record_confirmed_delivered(
+        "n_old_1".to_string(),
+        agy_advisor::config::Severity::Concern,
+        1,
+        "Missing null check in src/auth.rs:42 on user token validation before dereferencing session.",
+    );
+    g.save(&conv_dir).unwrap();
+
+    // Append new steps and run `ctl ask`
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nFollow up\n</USER_REQUEST>"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Updated."}"#,
+        ],
+    );
+    let ask1 = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        ask1.status.success(),
+        "ask #1 failed: {}",
+        String::from_utf8_lossy(&ask1.stderr)
+    );
+
+    // Verify 1: session rotated with reason prompt_version_upgrade
+    let rev_log = fs::read_to_string(conv_dir.join("reviewer.jsonl")).unwrap();
+    assert_eq!(
+        rev_log.matches("prompt_version_upgrade").count(),
+        1,
+        "expected exactly one prompt_version_upgrade rotation:\n{rev_log}"
+    );
+    let st_after = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert_eq!(
+        st_after.backend_session.as_ref().map(|s| s.prompt_version),
+        Some(agy_advisor::prompt::PROMPT_PROTOCOL_VERSION)
+    );
+
+    // Verify 2: paraphrased duplicate of ConfirmedDelivered note was STILL blocked by guard after rotation,
+    // while the distinct http.rs note was admitted!
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    let cards = ob.list_cards();
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0].note.note.contains("src/http.rs:88"));
+    let audit_log = fs::read_to_string(conv_dir.join("advisor.jsonl")).unwrap();
+    assert!(audit_log.contains("dropped_duplicate"));
+
+    // Verify 3: second `ctl ask` does NOT rotate again
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nCheck again\n</USER_REQUEST>"}"#,
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"All clear."}"#,
+        ],
+    );
+    let ask2 = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(ask2.status.success());
+    let rev_log2 = fs::read_to_string(conv_dir.join("reviewer.jsonl")).unwrap();
+    assert_eq!(
+        rev_log2.matches("prompt_version_upgrade").count(),
+        1,
+        "must not rotate a second time once prompt_version is current"
+    );
+}
+
+#[test]
+fn guard_atomic_undelivered_replacement_and_4096_entry_scaling() {
+    use agy_advisor::config::Severity;
+    use agy_advisor::guard::{
+        AdvisorEmissionGuard, GuardDecision, RawAdvisorNote, UndeliveredCandidate,
+    };
+    use agy_advisor::outbox::Outbox;
+
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    // Part A: End-to-end atomic replacement of an undelivered Concern by an escalated Blocker via `ctl ask`
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        json!({
+            "responses": [
+                {
+                    "notes": [
+                        {
+                            "severity": "blocker",
+                            "note": "In src/db.rs:77 SQL query string concatenates untrusted user filter directly causing SQL injection."
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nmin_batch_steps = 1\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nWrite DB query\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Wrote query."}"#,
+        ],
+    );
+    let conv_id = "conv-atomic-replace";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Write DB query"
+        }),
+    );
+
+    let ob = Outbox::new(&conv_dir);
+    let mut st = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    let old_card = Outbox::make_note(
+        &mut st,
+        0,
+        1,
+        Severity::Concern,
+        "SQL query string in src/db.rs:77 concatenates untrusted user filter directly causing injection risk.".into(),
+        true,
+    );
+    let old_id = old_card.id.clone();
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+    ob.enqueue_card(&old_card).unwrap();
+
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nVerify DB query\n</USER_REQUEST>"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Looks fine."}"#,
+        ],
+    );
+    let ask_out = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        ask_out.status.success(),
+        "ctl ask failed: {}",
+        String::from_utf8_lossy(&ask_out.stderr)
+    );
+
+    let cards = ob.list_cards();
+    assert_eq!(
+        cards.len(),
+        1,
+        "old concern card must be atomically replaced"
+    );
+    assert_ne!(cards[0].note.id, old_id);
+    assert_eq!(cards[0].note.severity, Severity::Blocker);
+    let audit_log = fs::read_to_string(conv_dir.join("advisor.jsonl")).unwrap();
+    assert!(
+        audit_log.contains("replaced_undelivered"),
+        "expected replaced_undelivered in advisor.jsonl, got:\n{audit_log}"
+    );
+
+    // Part B: 4096-entry guard performance budget (must complete quickly even in debug builds)
+    let mut big_guard = AdvisorEmissionGuard::default();
+    for i in 0..4096u32 {
+        big_guard.record_confirmed_delivered(
+            format!("n_{i}"),
+            Severity::Concern,
+            i as i64,
+            &format!(
+                "In src/mod_{}/file_{}.rs:{} error handler swallows io timeout during batch {}",
+                i % 64,
+                i % 256,
+                10 + (i % 500),
+                i
+            ),
+        );
+    }
+    let undelivered: Vec<UndeliveredCandidate> = Vec::new();
+    let inflight: Vec<UndeliveredCandidate> = Vec::new();
+    let candidates: Vec<RawAdvisorNote> = (0..8)
+        .map(|k| RawAdvisorNote {
+            severity: Severity::Concern,
+            note: format!("Distinct new regression in src/extra_{k}.rs:99 missing lock release."),
+        })
+        .collect();
+    let t0 = Instant::now();
+    let decisions = big_guard.admit_for_review(candidates, &undelivered, &inflight, 4);
+    let elapsed = t0.elapsed();
+    assert_eq!(decisions.len(), 8);
+    assert!(
+        decisions
+            .iter()
+            .take(4)
+            .all(|d| matches!(d.decision, GuardDecision::Admitted)),
+        "first 4 distinct candidates must be admitted under max_non_blockers=4"
+    );
+    assert!(
+        decisions
+            .iter()
+            .skip(4)
+            .all(|d| matches!(d.decision, GuardDecision::DroppedBudgetOverflow)),
+        "remaining 4 non-blockers must hit budget overflow"
+    );
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "4096-entry guard admission took too long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn ctl_reset_target_generation_preserves_newer_generation_inflight_attempt() {
+    use agy_advisor::config::Severity;
+    use agy_advisor::hook::{ReconcileContext, ReconcileOutcome, reconcile_active_attempt};
+    use agy_advisor::outbox::Outbox;
+    use agy_advisor::state::{AttemptItem, AttemptOrigin, AttemptPhase, DeliveryAttempt, State};
+    use agy_advisor::transcript::SyncReport;
+
+    let tmp = TempDir::new().unwrap();
+    let conv_dir = tmp.path().join("conv");
+    let ob = Outbox::new(&conv_dir);
+    ob.ensure_dirs().unwrap();
+
+    let mut st = State {
+        conv_id: "conv-reset-gen-guard".into(),
+        generation: 5,
+        human_turn_seq: 3,
+        ..State::default()
+    };
+    let note = Outbox::make_note(
+        &mut st,
+        5,
+        20,
+        Severity::Concern,
+        "New-generation inflight card must NOT be rolled back by older ctl reset.".into(),
+        true,
+    );
+    ob.enqueue_card(&note).unwrap();
+    let item = AttemptItem {
+        note_id: note.id.clone(),
+        orig_is_card: true,
+        severity: note.severity,
+        source_step: note.source_step,
+        created_turn: note.created_turn,
+        norm_key: agy_advisor::guard::normalize_note(&note.note),
+        raw_excerpt: note.note.clone(),
+        invalidated_by_rewind: false,
+    };
+    ob.stage_attempt_to_inflight(std::slice::from_ref(&item))
+        .unwrap();
+    st.active_attempt = Some(DeliveryAttempt {
+        attempt_id: "att_gen5".into(),
+        origin: AttemptOrigin::TurnStartCards,
+        phase: AttemptPhase::AwaitingEvidence,
+        generation: 5,
+        branch_epoch: 0,
+        human_turn_seq: 3,
+        items: vec![item],
+        ..DeliveryAttempt::default()
+    });
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    // Older ctl reset with target_gen = 4 MUST leave generation-5 attempt untouched!
+    let outcome = reconcile_active_attempt(
+        &conv_dir,
+        &mut st,
+        &ob,
+        &SyncReport::default(),
+        ReconcileContext::ControlReset { target_gen: 4 },
+    )
+    .unwrap();
+    assert_eq!(outcome, ReconcileOutcome::StillAwaiting);
+    assert!(st.active_attempt.is_some());
+    assert_eq!(ob.list_inflight().len(), 1);
+    assert!(ob.list_cards().is_empty());
+
+    // A ctl reset with target_gen = 6 (> 5) DOES roll back generation-5 attempt safely!
+    let outcome2 = reconcile_active_attempt(
+        &conv_dir,
+        &mut st,
+        &ob,
+        &SyncReport::default(),
+        ReconcileContext::ControlReset { target_gen: 6 },
+    )
+    .unwrap();
+    assert_eq!(
+        outcome2,
+        ReconcileOutcome::RolledBack {
+            requeue_turn_cards: true
+        }
+    );
+    assert!(st.active_attempt.is_none());
+    assert!(ob.list_inflight().is_empty());
+    assert_eq!(ob.list_cards().len(), 1);
+}
+
+#[test]
+fn inflight_rolls_back_when_older_cancel_and_newer_done_arrive_in_same_sync_batch() {
+    use agy_advisor::config::Severity;
+    use agy_advisor::hook::{ReconcileContext, ReconcileOutcome, reconcile_active_attempt};
+    use agy_advisor::outbox::Outbox;
+    use agy_advisor::state::{AttemptItem, AttemptOrigin, AttemptPhase, DeliveryAttempt, State};
+
+    let tmp = TempDir::new().unwrap();
+    let conv_dir = tmp.path().join("conv");
+    let ob = Outbox::new(&conv_dir);
+    ob.ensure_dirs().unwrap();
+    let tr = tmp.path().join("transcript.jsonl");
+
+    // Seed Turn 1 completed
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nTurn 1\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Turn 1 done."}"#,
+        ],
+    );
+    let mut st = State {
+        conv_id: "conv-same-batch-cancel-done".into(),
+        ..State::default()
+    };
+    let _ = agy_advisor::transcript::sync_transcript(&mut st, &ob, &tr).unwrap();
+    assert_eq!(st.human_turn_seq, 1);
+
+    // Stage a card at the start of Turn 2 (anchor right before Turn 2 rows)
+    let anchor_off = st.meta.byte_offset;
+    let anchor_step = st.branch_max_step;
+    st.human_turn_seq = 2;
+    let card = Outbox::make_note(
+        &mut st,
+        0,
+        1,
+        Severity::Concern,
+        "Turn 1 card injected into canceled Turn 2".into(),
+        true,
+    );
+    ob.enqueue_card(&card).unwrap();
+    let item = AttemptItem {
+        note_id: card.id.clone(),
+        orig_is_card: true,
+        severity: card.severity,
+        source_step: card.source_step,
+        created_turn: card.created_turn,
+        norm_key: agy_advisor::guard::normalize_note(&card.note),
+        raw_excerpt: card.note.clone(),
+        invalidated_by_rewind: false,
+    };
+    ob.stage_attempt_to_inflight(std::slice::from_ref(&item))
+        .unwrap();
+    st.active_attempt = Some(DeliveryAttempt {
+        attempt_id: "att_turn2".into(),
+        origin: AttemptOrigin::TurnStartCards,
+        phase: AttemptPhase::AwaitingEvidence,
+        generation: 0,
+        branch_epoch: st.branch_epoch,
+        human_turn_seq: 2,
+        execution_num: 2,
+        invocation_num: 0,
+        anchor_byte_offset: anchor_off,
+        anchor_step,
+        items: vec![item],
+        ..DeliveryAttempt::default()
+    });
+    // Mark Turn 2 USER_INPUT as pre-counted so Turn 2 USER_INPUT matches human_turn_seq=2
+    st.pre_counted_user_hash = Some(agy_advisor::state::sha256_hex(b"Turn 2 canceled prompt"));
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    // ONE SINGLE sync batch now receives BOTH:
+    //   1) Turn 2 USER_INPUT + Turn 2 PLANNER_RESPONSE(CANCELED)
+    //   2) Turn 3 USER_INPUT + Turn 3 PLANNER_RESPONSE(DONE)
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nTurn 2 canceled prompt\n</USER_REQUEST>"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","content":"Canceled partial."}"#,
+            r#"{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nTurn 3 fresh prompt\n</USER_REQUEST>"}"#,
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Turn 3 completed."}"#,
+        ],
+    );
+
+    let report = agy_advisor::transcript::sync_transcript(&mut st, &ob, &tr).unwrap();
+    assert_eq!(st.human_turn_seq, 3);
+    assert_eq!(report.planner_events.len(), 2);
+
+    // Reconciler MUST roll back Turn 2's card instead of falsely committing it on Turn 3's DONE!
+    let outcome = reconcile_active_attempt(
+        &conv_dir,
+        &mut st,
+        &ob,
+        &report,
+        ReconcileContext::Stop {
+            termination_reason: "NO_TOOL_CALL",
+            execution_num: 3,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        outcome,
+        ReconcileOutcome::RolledBack {
+            requeue_turn_cards: true
+        }
+    );
+    assert!(st.active_attempt.is_none());
+    assert!(ob.list_inflight().is_empty());
+    assert!(ob.list_delivered().is_empty());
+    assert_eq!(ob.list_cards().len(), 1);
+    assert_eq!(ob.list_cards()[0].note.id, card.id);
+}
+
+#[test]
+fn reviewer_leaves_cursor_unadvanced_when_outbox_write_fails_and_retries_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        r#"{"responses":[{"notes":[{"severity":"concern","note":"Critical finding that must not be dropped on outbox write error."}]}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nmin_batch_steps = 1\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nInitial task\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}"#,
+        ],
+    );
+    let conv_id = "conv-outbox-write-fail";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Initial task"
+        }),
+    );
+
+    let cursor_before = agy_advisor::state::load_state(&conv_dir)
+        .unwrap()
+        .unwrap()
+        .review_cursor
+        .byte_offset;
+
+    // Append a new turn to review, then sabotage outbox/cards by replacing it with a regular file!
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nCheck change\n</USER_REQUEST>"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Checked."}"#,
+        ],
+    );
+    let cards_path = conv_dir.join("outbox/cards");
+    if cards_path.is_dir() {
+        fs::remove_dir_all(&cards_path).unwrap();
+    }
+    fs::create_dir_all(conv_dir.join("outbox")).unwrap();
+    fs::write(&cards_path, "not a directory").unwrap();
+
+    // `ctl ask` MUST fail instead of advancing review_cursor and silently losing the finding!
+    let ask_fail = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        !ask_fail.status.success(),
+        "ctl ask MUST return non-zero when outbox/cards write fails"
+    );
+
+    let st_after_fail = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert_eq!(
+        st_after_fail.review_cursor.byte_offset, cursor_before,
+        "review_cursor MUST NOT advance when outbox write fails!"
+    );
+
+    // Recover outbox/cards and retry -> batch is still eligible and note is durably written!
+    fs::remove_file(&cards_path).unwrap();
+    let ask_ok = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        ask_ok.status.success(),
+        "retry after recovery failed: {}",
+        String::from_utf8_lossy(&ask_ok.stderr)
+    );
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    let cards = ob.list_cards();
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0].note.note.contains("Critical finding"));
+    let st_after_ok = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert!(st_after_ok.review_cursor.byte_offset > cursor_before);
 }

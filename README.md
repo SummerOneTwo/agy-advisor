@@ -43,11 +43,11 @@ That is why we built **`agy-advisor`** — an independent second pair of eyes ru
 
 - **Independent, Read-Only Trajectory Auditing**: Spawns a detached background reviewer (`review`) per conversation that reads incremental raw transcripts (user intent, internal thinking, tool calls, tool outputs, and inline edits) and independently fact-checks claims with read-only tools. It never edits workspace files, strips external MCP/hooks/plugins (`--strict-config`), and enforces `AGY_ADVISOR_CHILD=1` recursion protection.
 - **Mid-Turn Steering & Premature-Exit Gating**:
-  - **During work (`PreInvocation` / `PostInvocation`)**: delivers genuine `blocker`s immediately via an atomic two-phase outbox (`pending` -> `inflight` -> `done`), while deferring `concern`/`nit` items (`wip_concern = "defer"`) so in-progress work is never derailed.
-  - **Before sign-off (`Stop`)**: non-blocking by default (`stop_wait = "off"`, `< 10 ms`) so follow-up messages are never delayed — immediately gates already-detected blockers and runs the detached final review in the background for next-turn delivery, with opt-in synchronous pre-stop waiting (`stop_wait = "<N>s"` or `"strict"`).
-- **Default-Silent & Anti-Noise**: Strictly restrained prompting, `AdvisorEmissionGuard` (NFKC normalization, deduplication, non-blocker budgets), `immune_turns` cooldown, and `max_continuations` caps keep the advisor quiet unless there is a concrete technical issue.
+  - **During work (`PreInvocation` / `PostInvocation`)**: delivers genuine `blocker`s and up to `max_mid_turn_concerns` (default `2`) actionable `concern`s mid-turn (`wip_concern = "steer"`, `immune_turns = 1`) via a recoverable `DeliveryAttempt` transaction over `outbox/inflight/` (`Staging -> AwaitingEvidence -> Committing / RollingBack`), while keeping `nit` lowest priority (turn-start piggyback only, 1-turn TTL).
+  - **Before sign-off (`Stop`)**: non-blocking by default (`stop_wait = "off"`, `< 10 ms`) so follow-up messages are never delayed — immediately gates ready `blocker`s and ready `concern`s (under `wip_concern = "steer"`, never `nit`) and runs the detached final review in the background for next-turn delivery with turn-based card TTL (`card_ttl_turns = 2`), with opt-in synchronous pre-stop waiting (`stop_wait = "<N>s"` or `"strict"`).
+- **Default-Silent & Anti-Noise**: Three-state boundary detection (`in_progress` / `paused_awaiting_async` / `final`) prevents false warnings during async waits; strictly restrained prompting, semantic `AdvisorEmissionGuard` (confirmed-delivered tracking, 3-gram similarity + hard-conflict veto, atomic undelivered replacement), `immune_turns` cooldown, and `max_continuations` caps keep the advisor quiet unless there is a concrete technical issue.
 - **Custom Guardrails (`WATCHDOG.md`)**: Drop global or repo-level `WATCHDOG.md` rules (e.g., never weaken assertions, never merge with pending CI, always run full verification) that the advisor actively enforces.
-- **Codex & Inherit-First Models**: Uses the `codex` CLI as its read-only reviewer backend. Defaults to `inherit` so model and reasoning effort automatically follow Codex's live settings, with global, workspace, and session overrides.
+- **Codex & Fast Defaults**: Uses the `codex` CLI as its read-only reviewer backend (`--strict-config`, model defaults to `inherit`, reasoning effort defaults to `"low"`), with global, workspace, and session overrides.
 - **Zero-Harm Security & Full Observability**: Fail-open hooks (`p99 < 25 ms`, silent panic hook), outbound secret scrubbing & path redaction (`safety::scrub`), untrusted workspace config sanitization (strips executable overrides like `backends.*.bin`), output-only prompt-injection quarantine, plus `/advisor` controls (`status`, `ask`, `logs`, `dump`, `diag`), `doctor`, and offline `replay`.
 
 ---
@@ -141,11 +141,11 @@ Inside Antigravity, use the installed `/advisor` skill, or invoke `agy-advisor c
 ### Offline Replay & Diagnostics
 
 ```bash
-# Dry-render transcript without calling an LLM backend
-agy-advisor replay --transcript /path/to/transcript.jsonl --dry-render
+# Dry-render a step slice without calling an LLM backend
+agy-advisor replay --transcript /path/to/transcript.jsonl --step-range 10..25 --dry-render
 
-# Replay a transcript with a different model offline
-agy-advisor replay --transcript /path/to/transcript.jsonl --backend codex --model gpt-6.2-sol
+# Replay a transcript with a different model offline (optionally against a read-only workspace)
+agy-advisor replay --transcript /path/to/transcript.jsonl --step-range 10..25 --workspace /path/to/repo --backend codex --model gpt-6.2-sol --effort low
 
 # Inspect host/backend isolation and capabilities
 agy-advisor doctor

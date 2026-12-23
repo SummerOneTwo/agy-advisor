@@ -7,14 +7,15 @@ use uuid::Uuid;
 
 use crate::backend::{HostEnv, ReviewOutcome, ReviewRequest, create_backend};
 use crate::config::{Config, SessionMode, ensure_private_dir, resolve_data_dir};
-use crate::context::LoadedContext;
+use crate::context::{self, LoadedContext};
 use crate::model;
 use crate::outbox::Outbox;
 use crate::probe::discover_local_transcripts;
-use crate::prompt::{self, UpdateRenderInput};
+use crate::prompt::{self, BatchBoundary, UpdateRenderInput};
 use crate::state::{ModelPref, State};
-use crate::transcript;
+use crate::transcript::{self, StepRange, TranscriptBatch};
 
+/// RAII cleanup guard ONLY for program-created temporary directories (NEVER wrap user `--workspace`!).
 struct TempDirGuard(PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
@@ -34,11 +35,17 @@ pub struct ReplaySummary {
     pub total_rendered_bytes: usize,
 }
 
-pub fn dry_render_single_transcript(
+pub struct RenderedReplayBatch {
+    pub batch: TranscriptBatch,
+    pub boundary: BatchBoundary,
+}
+
+fn collect_replay_batches(
     transcript_path: &Path,
     cfg: &Config,
+    step_range: Option<StepRange>,
     summary: &mut ReplaySummary,
-) -> Result<Vec<String>, String> {
+) -> Result<(State, Vec<RenderedReplayBatch>), String> {
     let tmp_root =
         TempDirGuard(env::temp_dir().join(format!("agy-replay-{}", Uuid::new_v4().simple())));
     let ob = Outbox::new(&tmp_root.0);
@@ -61,33 +68,83 @@ pub fn dry_render_single_transcript(
     let mut rendered_batches = Vec::new();
     let mut cursor = st.review_cursor.clone();
     loop {
-        let batch = transcript::read_batch(&cursor, &st.dead_ranges, transcript_path, cfg)?;
+        let batch = transcript::read_batch_filtered(
+            &cursor,
+            &st.dead_ranges,
+            transcript_path,
+            cfg,
+            step_range,
+        )?;
         let advanced = batch.end_offset > cursor.byte_offset;
         if batch.meaningful_steps > 0 {
+            let boundary =
+                prompt::classify_batch_boundary(&batch, false, None, None, st.branch_epoch);
             summary.total_batches += 1;
             summary.total_meaningful_steps += batch.meaningful_steps as u64;
             summary.total_rendered_bytes += batch.rendered_text.len();
-            rendered_batches.push(batch.rendered_text);
+            rendered_batches.push(RenderedReplayBatch {
+                batch: batch.clone(),
+                boundary,
+            });
         }
+        let capped = batch.capped_mid_stream;
         cursor = batch.next_cursor;
-        if !advanced || !batch.capped_mid_stream {
+        if !advanced || !capped {
             break;
         }
     }
 
-    Ok(rendered_batches)
+    Ok((st, rendered_batches))
 }
 
+pub fn dry_render_single_transcript(
+    transcript_path: &Path,
+    cfg: &Config,
+    summary: &mut ReplaySummary,
+) -> Result<Vec<String>, String> {
+    let (_, batches) = collect_replay_batches(transcript_path, cfg, None, summary)?;
+    Ok(batches.into_iter().map(|b| b.batch.rendered_text).collect())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run_replay(
     transcript_opt: Option<&Path>,
     scan_all_local: bool,
     dry_render: bool,
+    step_range_opt: Option<&str>,
+    workspace_opt: Option<&Path>,
     backend_opt: Option<&str>,
     model_opt: Option<&str>,
     effort_opt: Option<&str>,
 ) -> Result<(), String> {
+    if scan_all_local && (step_range_opt.is_some() || workspace_opt.is_some()) {
+        return Err(
+            "--scan-all-local cannot be combined with --step-range or --workspace".to_string(),
+        );
+    }
+
+    let parsed_range = match step_range_opt {
+        Some(raw) => Some(StepRange::parse(raw)?),
+        None => None,
+    };
+
+    let borrowed_workspace: Option<PathBuf> = match workspace_opt {
+        Some(ws) => {
+            if !ws.is_dir() {
+                return Err(format!(
+                    "--workspace is not an existing directory: {}",
+                    ws.display()
+                ));
+            }
+            let canon = fs::canonicalize(ws)
+                .map_err(|e| format!("canonicalize --workspace {}: {e}", ws.display()))?;
+            Some(canon)
+        }
+        None => None,
+    };
+
     let data_dir = resolve_data_dir(None);
-    let loaded_cfg = Config::load(&data_dir, None);
+    let loaded_cfg = Config::load(&data_dir, borrowed_workspace.as_deref());
     let cfg = &loaded_cfg.config;
 
     if scan_all_local {
@@ -124,7 +181,7 @@ pub fn run_replay(
 
     if dry_render {
         let mut sum = ReplaySummary::default();
-        let batches = dry_render_single_transcript(tr_path, cfg, &mut sum)?;
+        let (_, batches) = collect_replay_batches(tr_path, cfg, parsed_range, &mut sum)?;
         println!(
             "Dry-render {} ({} lines, {} rewinds, {} batches, {} meaningful steps):",
             tr_path.display(),
@@ -133,19 +190,42 @@ pub fn run_replay(
             sum.total_batches,
             sum.total_meaningful_steps
         );
-        for (i, b) in batches.iter().enumerate() {
-            println!("\n=== Batch #{} ({} bytes) ===\n{}", i + 1, b.len(), b);
+        if batches.is_empty()
+            && let Some(r) = parsed_range
+        {
+            println!(
+                "No live meaningful steps matched --step-range {}..{}.",
+                r.start, r.end
+            );
+            return Ok(());
+        }
+        for (i, item) in batches.iter().enumerate() {
+            println!(
+                "\n=== Batch #{} (steps {}..{}, {} bytes, boundary={} [transcript-inferred]) ===\n{}",
+                i + 1,
+                item.batch.first_step,
+                item.batch.max_step,
+                item.batch.rendered_text.len(),
+                item.boundary.as_label(),
+                item.batch.rendered_text
+            );
         }
         return Ok(());
     }
 
-    // Live `--transcript-only` offline evaluation inside an isolated RAII empty TempDir (docs/development.md)
+    // Isolated RAII TempDir owns ONLY program-created eval scratch dirs (NEVER user --workspace!)
     let eval_root =
         TempDirGuard(env::temp_dir().join(format!("agy-eval-{}", Uuid::new_v4().simple())));
-    let empty_ws = eval_root.0.join("empty_ws");
     let conv_dir = eval_root.0.join("conv");
-    ensure_private_dir(&empty_ws).map_err(|e| format!("create empty_ws: {e}"))?;
     ensure_private_dir(&conv_dir).map_err(|e| format!("create conv: {e}"))?;
+
+    let effective_ws: PathBuf = if let Some(ref user_ws) = borrowed_workspace {
+        user_ws.clone()
+    } else {
+        let empty_ws = eval_root.0.join("empty_ws");
+        ensure_private_dir(&empty_ws).map_err(|e| format!("create empty_ws: {e}"))?;
+        empty_ws
+    };
 
     let mut eval_cfg = cfg.clone();
     eval_cfg.backends.codex.session_mode = SessionMode::Ephemeral;
@@ -153,12 +233,10 @@ pub fn run_replay(
     let backend = create_backend(backend_id)?;
     let host_env = HostEnv {
         data_dir: data_dir.clone(),
-        workspace_root: empty_ws.clone(),
+        workspace_root: effective_ws.clone(),
         cfg: eval_cfg.clone(),
     };
 
-    let ob = Outbox::new(&conv_dir);
-    let _ = ob.ensure_dirs();
     let mut st = State::default();
     if model_opt.is_some() || effort_opt.is_some() {
         st.model_overrides.insert(
@@ -172,8 +250,33 @@ pub fn run_replay(
     }
     let resolved = model::resolve_for_backend(backend.as_ref(), &host_env, &loaded_cfg, &st);
 
-    transcript::sync_transcript(&mut st, &ob, tr_path)?;
-    let mut cursor = st.review_cursor.clone();
+    let mut sum = ReplaySummary::default();
+    let (synced_st, batches) = collect_replay_batches(tr_path, &eval_cfg, parsed_range, &mut sum)?;
+    if batches.is_empty()
+        && let Some(r) = parsed_range
+    {
+        println!(
+            "No live meaningful steps matched --step-range {}..{}.",
+            r.start, r.end
+        );
+        return Ok(());
+    }
+
+    let redact_globs = eval_cfg.build_redact_globset();
+    let (loaded_ctx, tools_prompt, focus_note) = if let Some(ref user_ws) = borrowed_workspace {
+        (
+            context::load_project_only_context(user_ws, &redact_globs),
+            backend.caps().verification_tools_prompt,
+            "Offline replay against provided read-only workspace snapshot: verify claims against this workspace only.",
+        )
+    } else {
+        (
+            LoadedContext::default(),
+            "NO filesystem tools (transcript-only offline replay; do not read host files)",
+            "Offline --transcript-only evaluation replay: judge ONLY from the transcript excerpt; DO NOT inspect files on the host filesystem (they may reflect a different point in time).",
+        )
+    };
+
     let mut run_seq = 0u64;
     let mut total_notes = 0usize;
     let mut total_in = 0u64;
@@ -181,76 +284,64 @@ pub fn run_replay(
     let t_all = Instant::now();
     let noop_spawn = |_| {};
 
-    loop {
-        let batch = transcript::read_batch(&cursor, &st.dead_ranges, tr_path, &eval_cfg)?;
-        let advanced = batch.end_offset > cursor.byte_offset;
-        if batch.meaningful_steps > 0 {
-            run_seq += 1;
-            let is_final = !batch.capped_mid_stream;
-            let update_in = UpdateRenderInput {
-                batch: &batch,
-                is_final,
-                pending_notes: &[],
-                receipts: &[],
-                reconcile_note: None,
-                rewind: None,
-                digest: None,
-                ephemeral_prior_notes: &[],
-                focus: Some(
-                    "Offline --transcript-only evaluation replay: judge ONLY from the transcript excerpt; DO NOT inspect files on the host filesystem (they may reflect a different point in time).",
-                ),
-                state: &st,
-                workspace_root: &empty_ws,
-                cfg: &eval_cfg,
-            };
-            let full_prompt = prompt::compose_full_prompt(
-                true,
-                "NO filesystem tools (transcript-only offline replay; do not read host files)",
-                &LoadedContext::default(),
-                &update_in,
-            );
+    for item in batches {
+        run_seq += 1;
+        let update_in = UpdateRenderInput {
+            batch: &item.batch,
+            boundary: item.boundary,
+            pending_notes: &[],
+            inflight_notes: &[],
+            receipts: &[],
+            reconcile_note: None,
+            rewind: None,
+            digest: None,
+            ephemeral_prior_notes: &[],
+            focus: Some(focus_note),
+            state: &synced_st,
+            workspace_root: &effective_ws,
+            cfg: &eval_cfg,
+        };
+        let full_prompt = prompt::compose_full_prompt(true, tools_prompt, &loaded_ctx, &update_in);
 
-            match backend.review(ReviewRequest {
-                env: &host_env,
-                conv_dir: &conv_dir,
-                run_seq,
-                session: None,
-                model: resolved.model.clone(),
-                effort: resolved.effort.clone(),
-                prompt: &full_prompt,
-                timeout: eval_cfg.backend_timeout(backend.id()),
-                expected_generation: 0,
-                on_spawn: &noop_spawn,
-            }) {
-                ReviewOutcome::Succeeded(res) => {
-                    total_in += res.usage.input_tokens;
-                    total_out += res.usage.output_tokens;
-                    total_notes += res.output.notes.len();
-                    println!(
-                        "Batch #{run_seq} OK ({:.1}s, tok={}in/{}out, notes={}):",
-                        res.elapsed_ms as f64 / 1000.0,
-                        res.usage.input_tokens,
-                        res.usage.output_tokens,
-                        res.output.notes.len()
-                    );
-                    for n in res.output.notes {
-                        println!("  - [{}] {}", n.severity.as_str(), n.note);
-                    }
-                }
-                ReviewOutcome::Failed(e) => {
-                    return Err(format!(
-                        "replay batch #{run_seq} failed ({:?}): {}",
-                        e.kind, e.message
-                    ));
-                }
-                ReviewOutcome::Preempted { .. } => {
-                    return Err(format!("replay batch #{run_seq} unexpectedly preempted"));
+        match backend.review(ReviewRequest {
+            env: &host_env,
+            conv_dir: &conv_dir,
+            run_seq,
+            session: None,
+            model: resolved.model.clone(),
+            effort: resolved.effort.clone(),
+            prompt: &full_prompt,
+            timeout: eval_cfg.backend_timeout(backend.id()),
+            expected_generation: 0,
+            on_spawn: &noop_spawn,
+        }) {
+            ReviewOutcome::Succeeded(res) => {
+                total_in += res.usage.input_tokens;
+                total_out += res.usage.output_tokens;
+                total_notes += res.output.notes.len();
+                println!(
+                    "Batch #{run_seq} OK (steps {}..{}, boundary={}, {:.1}s, tok={}in/{}out, notes={}):",
+                    item.batch.first_step,
+                    item.batch.max_step,
+                    item.boundary.as_label(),
+                    res.elapsed_ms as f64 / 1000.0,
+                    res.usage.input_tokens,
+                    res.usage.output_tokens,
+                    res.output.notes.len()
+                );
+                for n in res.output.notes {
+                    println!("  - [{}] {}", n.severity.as_str(), n.note);
                 }
             }
-        }
-        cursor = batch.next_cursor;
-        if !advanced || !batch.capped_mid_stream {
-            break;
+            ReviewOutcome::Failed(e) => {
+                return Err(format!(
+                    "replay batch #{run_seq} failed ({:?}): {}",
+                    e.kind, e.message
+                ));
+            }
+            ReviewOutcome::Preempted { .. } => {
+                return Err(format!("replay batch #{run_seq} unexpectedly preempted"));
+            }
         }
     }
 

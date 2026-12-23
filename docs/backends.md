@@ -42,7 +42,7 @@ The profile is regenerated only when those source configs change (an mtime check
 
 `build_codex_exec_args` builds the command line. In summary:
 
-- `codex exec -p agy-advisor …` for a new session, or `codex exec -p agy-advisor resume <thread-id> …` for a persistent one. `-p` must come before `resume`.
+- `codex exec --strict-config -p agy-advisor …` for a new session, or `codex exec --strict-config -p agy-advisor resume <thread-id> …` for a persistent one. `--strict-config` and `-p` come before `resume`, matching `doctor`.
 - `--json`, `--skip-git-repo-check`, `--ignore-rules`, read-only sandbox, `approval_policy="never"`. For new sessions also `-C <workspace>` and `--ephemeral` when `session_mode = "ephemeral"`.
 - When a custom model provider is active, its request / stream retries are capped through `-c model_providers.<provider>.…` overrides, so an offline gateway fails within seconds instead of minutes.
 - One inline `mcp_servers={…}` override that disables every discovered MCP key, including dotted and scoped names.
@@ -79,7 +79,7 @@ Model and effort are resolved **per backend id**, because model names from diffe
 1. per-conversation override (`ctl model` / `ctl effort`);
 2. workspace config `[backends.<id>]`;
 3. global config `[backends.<id>]`;
-4. `inherit` (default): the backend's own current default, read live (for Codex, the active `model` / `model_reasoning_effort` in `config.toml`).
+4. built-in backend default: model defaults to `inherit` (following the backend's current model), while Codex effort defaults to `"low"` for lower mid-turn review latency ([ADR 0010](./adr/0010-default-live-concern-steering-ttl-and-low-effort.md)). Setting `"inherit"` explicitly at any layer follows the backend's own `model_reasoning_effort` live from `config.toml`.
 
 **Model validation**: a model listed in the catalog is used together with its supported efforts and context window. An unlisted model is rejected by `ctl model` unless `--allow-unlisted` is given. If a previously saved model disappears from the catalog (for example after switching gateways), the advisor falls back to `inherit` and reports this in `ctl status`.
 
