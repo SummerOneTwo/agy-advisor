@@ -150,12 +150,17 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
             };
 
             let transcript_path = PathBuf::from(&snap.transcript_path);
-            let batch = transcript::read_batch(
+            let mut batch = transcript::read_batch(
                 &snap.review_cursor,
                 &snap.dead_ranges,
                 &transcript_path,
                 cfg,
             )?;
+            // Anchor `source_turn` & `next_cursor.current_turn_seq` to `state.user_turn_steps`
+            // so pre-v0.2.0 upgraded cursors self-heal immediately and never misroute notes!
+            let resolved_turn = snap.resolve_batch_turn_seq(batch.max_step, batch.last_user_step);
+            batch.source_turn = resolved_turn;
+            batch.next_cursor.current_turn_seq = resolved_turn;
             last_scanned_end_offset = batch.end_offset;
             last_scanned_branch_epoch = snap.branch_epoch;
 
@@ -444,12 +449,15 @@ pub fn run_on_demand_review(
 
     let backend = create_backend(snap.active_backend_id(cfg))?;
     let transcript_path = PathBuf::from(&snap.transcript_path);
-    let batch = transcript::read_batch(
+    let mut batch = transcript::read_batch(
         &snap.review_cursor,
         &snap.dead_ranges,
         &transcript_path,
         cfg,
     )?;
+    let resolved_turn = snap.resolve_batch_turn_seq(batch.max_step, batch.last_user_step);
+    batch.source_turn = resolved_turn;
+    batch.next_cursor.current_turn_seq = resolved_turn;
 
     let batch_snap = BatchSnapshot {
         generation: snap.generation,
@@ -1066,6 +1074,14 @@ fn apply_outcome(
     cfg: &Config,
 ) -> OutcomePlan {
     let is_final = boundary.is_final();
+    let source_step = if batch.max_step >= 0 {
+        batch.max_step
+    } else if batch.last_step >= 0 {
+        batch.last_step
+    } else {
+        state.branch_max_step.max(0)
+    };
+    let effective_source_turn = state.resolve_batch_turn_seq(source_step, batch.last_user_step);
     let mut plan = OutcomePlan {
         audit: AdvisorAudit {
             ts_ms: now_ms(),
@@ -1075,7 +1091,7 @@ fn apply_outcome(
             model: model_label.to_string(),
             effort: effort_label.to_string(),
             effort_clamped_from: prep.resolved_model.effort_clamped_from.clone(),
-            turn: batch.source_turn,
+            turn: effective_source_turn,
             generation: prep.expected_gen,
             step_first: batch.first_step,
             step_last: batch.last_step,
@@ -1236,7 +1252,7 @@ fn apply_outcome(
                 && state.host_async_signal.is_some_and(|sig| {
                     sig.kind == HostAsyncKind::NotFullyIdle
                         && sig.branch_epoch == state.branch_epoch
-                        && sig.human_turn_seq == batch.source_turn
+                        && sig.human_turn_seq == effective_source_turn
                         && batch.end_offset <= sig.transcript_offset
                 });
             if invalidated_by_async_pause {
@@ -1378,15 +1394,8 @@ fn apply_outcome(
                 &inflight_cands,
                 cfg.max_notes_per_update,
             );
-            let source_step = if batch.max_step >= 0 {
-                batch.max_step
-            } else if batch.last_step >= 0 {
-                batch.last_step
-            } else {
-                state.branch_max_step.max(0)
-            };
             let send_to_cards =
-                force_cards || state.turn_settled || state.human_turn_seq > batch.source_turn;
+                force_cards || state.turn_settled || state.human_turn_seq > effective_source_turn;
 
             for item in guarded {
                 let preview = safety::truncate_utf8(&item.note.note, 140).to_string();
@@ -1426,7 +1435,7 @@ fn apply_outcome(
                             state,
                             prep.expected_gen,
                             source_step,
-                            Some(batch.source_turn),
+                            Some(effective_source_turn),
                             merged_severity,
                             item.note.note,
                             is_card_dst,
@@ -1461,7 +1470,7 @@ fn apply_outcome(
                             state,
                             prep.expected_gen,
                             source_step,
-                            Some(batch.source_turn),
+                            Some(effective_source_turn),
                             item.note.severity,
                             item.note.note,
                             send_to_cards,
@@ -1485,7 +1494,9 @@ fn apply_outcome(
             }
 
             if state.review_cursor.cursor_version == prep.expected_cursor_version {
-                state.review_cursor = batch.next_cursor.clone();
+                let mut next_cursor = batch.next_cursor.clone();
+                next_cursor.current_turn_seq = effective_source_turn;
+                state.review_cursor = next_cursor;
                 state.prune_dead_ranges_before(batch.end_offset);
             }
             state.last_reviewed_was_wip = !is_final;

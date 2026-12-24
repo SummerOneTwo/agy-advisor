@@ -55,6 +55,8 @@ pub struct TranscriptBatch {
     pub max_step: i64,
     /// Human turn index in transcript order for the reviewed steps.
     pub source_turn: u64,
+    /// Highest non-control `USER_INPUT` step index observed inside this batch, if any.
+    pub last_user_step: Option<i64>,
     pub meaningful_steps: u32,
     pub skipped_dead_bytes: u64,
     pub skipped_control_or_meta_steps: u32,
@@ -806,6 +808,7 @@ pub fn read_batch_filtered(
         last_step: cursor.max_reviewed_step,
         max_step: cursor.max_reviewed_step,
         source_turn: cursor.current_turn_seq,
+        last_user_step: None,
         meaningful_steps: 0,
         skipped_dead_bytes: 0,
         skipped_control_or_meta_steps: 0,
@@ -895,6 +898,12 @@ pub fn read_batch_filtered(
                 next_cursor.in_control_turn = false;
                 next_cursor.current_turn_seq = next_cursor.current_turn_seq.saturating_add(1);
                 next_cursor.clear_async();
+                batch.last_user_step = Some(
+                    batch
+                        .last_user_step
+                        .map(|prev| prev.max(idx))
+                        .unwrap_or(idx),
+                );
             }
         }
         if next_cursor.in_control_turn {
@@ -1223,6 +1232,49 @@ mod tests {
         let more = [
             r#"{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] timestamp=2026-12-23T00:00:30Z sender=conv-abc/task-2 content=Check deploy"}"#,
             r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Deploy verified."}"#,
+        ];
+        fs::write(&tr, format!("{}\n{}\n", lines.join("\n"), more.join("\n"))).unwrap();
+
+        let b2 = read_batch(&b1.next_cursor, &[], &tr, &cfg).unwrap();
+        assert!(!b2.next_cursor.has_open_async());
+        assert_eq!(
+            classify_batch_boundary(&b2, false, None, None, 0),
+            BatchBoundary::Final
+        );
+    }
+
+    #[test]
+    fn send_message_reopens_subagent_async_handle_and_closes_on_reply() {
+        use crate::prompt::{BatchBoundary, classify_batch_boundary};
+
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript.jsonl");
+        let cfg = Config::default();
+
+        // Main agent wakes an already-idle browser subagent via send_message, then yields waiting for reply.
+        let lines = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nVerify layout in browser\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"send_message","args":{"Recipient":"\"sub-browser-1\"","Message":"\"Reload page and check header\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Message sent to \"sub-browser-1\"."}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Waiting for browser subagent verification..."}"#,
+        ];
+        fs::write(&tr, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let b1 = read_batch(&ReviewCursor::default(), &[], &tr, &cfg).unwrap();
+        assert!(
+            b1.next_cursor
+                .pending_async
+                .contains_key("subagent:sub-browser-1")
+        );
+        assert_eq!(
+            classify_batch_boundary(&b1, false, None, None, 0),
+            BatchBoundary::PausedAwaitingAsync { active_count: 1 }
+        );
+
+        // Once the subagent replies via [Message] sender=sub-browser-1, the handle closes cleanly!
+        let more = [
+            r#"{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] timestamp=2026-12-24T00:00:00Z sender=sub-browser-1 content=Header single row verified"}"#,
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"All verified."}"#,
         ];
         fs::write(&tr, format!("{}\n{}\n", lines.join("\n"), more.join("\n"))).unwrap();
 

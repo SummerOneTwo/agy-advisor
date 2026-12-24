@@ -2594,3 +2594,120 @@ fn reviewer_leaves_cursor_unadvanced_when_outbox_write_fails_and_retries_cleanly
     let st_after_ok = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
     assert!(st_after_ok.review_cursor.byte_offset > cursor_before);
 }
+
+#[test]
+fn upgraded_cursor_turn_drift_self_heals_and_steers_mid_turn_blocker_without_ttl_drop() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        r#"{"responses":[{"notes":[{"severity":"blocker","note":"Do not batch-submit without user authorization."},{"severity":"concern","note":"Verify missing edge case in parser."}]}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nreview_interval = 1\nmin_batch_steps = 1\nwip_concern = \"steer\"\ncard_ttl_turns = 2\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":100,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nContinue long session\n</USER_REQUEST>"}"#,
+            r#"{"step_index":101,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"src/lib.rs\""}}]}"#,
+            r#"{"step_index":102,"source":"MODEL","type":"GENERIC","status":"DONE","content":"lib content"}"#,
+        ],
+    );
+
+    let conv_id = "conv-upgraded-cursor-drift";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Continue long session"
+        }),
+    );
+
+    // Simulate a pre-v0.2.0 upgraded state where human_turn_seq=20 but review_cursor.current_turn_seq=2!
+    {
+        let mut st = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+        st.human_turn_seq = 20;
+        st.user_turn_steps = vec![100];
+        st.review_cursor.current_turn_seq = 2;
+        st.turn_settled = false;
+        st.turn_substantive_tools = 1;
+        agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+    }
+
+    // Append mid-turn work inside turn 20 and trigger PostInvocation -> detached reviewer
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":103,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/lib.rs\""}}]}"#,
+            r#"{"step_index":104,"source":"MODEL","type":"GENERIC","status":"DONE","content":"edited"}"#,
+        ],
+    );
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "post-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 1,
+            "lastUserInput": "Continue long session"
+        }),
+    );
+    wait_for_review_prompt(&data, &conv_dir, Duration::from_secs(6));
+    wait_until_reviewer_idle(&data, conv_id, Duration::from_secs(6));
+
+    // Verify 1: review_cursor.current_turn_seq self-healed from 2 -> 20!
+    let st_healed = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert_eq!(st_healed.review_cursor.current_turn_seq, 20);
+
+    // Verify 2: BOTH notes landed in pending/ (NOT misrouted to cards/!) with created_turn=Some(20)
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    let pending = ob.list_pending(st_healed.generation);
+    assert_eq!(pending.len(), 2, "mid-turn notes must land in pending/");
+    assert!(ob.list_cards().is_empty());
+    assert!(pending.iter().all(|n| n.note.created_turn == Some(20)));
+
+    // Verify 3: Next mid-turn PreInvocation immediately steers BOTH notes (neither dropped by TTL!)
+    let (pre_mid, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 2,
+            "lastUserInput": "Continue long session"
+        }),
+    );
+    let msg = pre_mid["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(msg.contains("Do not batch-submit without user authorization."));
+    assert!(msg.contains("Verify missing edge case in parser."));
+    assert!(msg.contains("origin=\"mid-turn\""));
+}

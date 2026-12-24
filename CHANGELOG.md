@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-24
+
+### Fixed
+- **reviewer**: anchored `batch.source_turn` and `review_cursor.current_turn_seq` to `state.user_turn_steps` (`State::resolve_batch_turn_seq`) so pre-`v0.2.0` conversations whose `current_turn_seq` defaulted to `0` self-heal immediately instead of misrouting live mid-turn `blocker`/`concern` notes to `cards/`, breaking `NotFullyIdle` turn matching, or expiring newly emitted cards under `card_ttl_turns`.
+- **async-boundary**: `send_message` to an existing idle subagent now re-opens its `subagent:<Recipient>` handle in `pending_async` until the subagent replies (`[Message] sender=<Recipient>`) or is closed, preventing premature `final` boundary classification while awaiting a resumed subagent.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

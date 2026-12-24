@@ -445,6 +445,7 @@ mod tests {
             last_step: 5,
             max_step: 5,
             source_turn: 1,
+            last_user_step: None,
             meaningful_steps: 2,
             skipped_dead_bytes: 0,
             skipped_control_or_meta_steps: 0,

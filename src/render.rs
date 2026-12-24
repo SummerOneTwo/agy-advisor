@@ -563,6 +563,7 @@ fn classify_async_tool(name: &str) -> Option<AsyncToolKind> {
         "run_command" => Some(AsyncToolKind::RunCommand),
         "schedule" => Some(AsyncToolKind::Schedule),
         "invoke_subagent" => Some(AsyncToolKind::InvokeSubagent),
+        "send_message" => Some(AsyncToolKind::SendMessage),
         "manage_task" => Some(AsyncToolKind::ManageTask),
         "manage_subagents" => Some(AsyncToolKind::ManageSubagents),
         _ => None,
@@ -610,6 +611,15 @@ fn extract_subagent_conv_id(content: &str) -> Option<String> {
     let after_quote = after.strip_prefix('"')?;
     let end = after_quote.find('"')?;
     let id = after_quote[..end].trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+fn extract_sent_message_recipient(content: &str) -> Option<String> {
+    let needle = "Message sent to \"";
+    let pos = content.find(needle)?;
+    let rest = &content[pos + needle.len()..];
+    let end = rest.find('"')?;
+    let id = rest[..end].trim();
     (!id.is_empty()).then(|| id.to_string())
 }
 
@@ -707,6 +717,28 @@ fn extract_generic_async_events(
                     timer_condition: None,
                 },
             }]
+        }
+        Some(AsyncToolKind::SendMessage) => {
+            // Waking an existing idle subagent (e.g. `browser`) re-opens its async wait handle
+            // until `[Message] sender=<recipient>` arrives or `manage_subagents(kill/kill_all)` runs.
+            let recipient = tref
+                .async_target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| extract_sent_message_recipient(&step.content));
+            if let Some(id) = recipient {
+                return vec![AsyncStepEvent::Open {
+                    key: format!("subagent:{id}"),
+                    handle: AsyncHandle {
+                        kind: AsyncToolKind::InvokeSubagent,
+                        opened_step: step_idx,
+                        timer_condition: None,
+                    },
+                }];
+            }
+            Vec::new()
         }
         Some(AsyncToolKind::ManageTask) => {
             if tref.async_action.as_deref() == Some("kill")
@@ -821,6 +853,7 @@ pub fn render_step(
                 let async_target = match async_kind {
                     Some(AsyncToolKind::Schedule) => decode_arg_string(&tc.args, "TimerCondition"),
                     Some(AsyncToolKind::ManageTask) => decode_arg_string(&tc.args, "TaskId"),
+                    Some(AsyncToolKind::SendMessage) => decode_arg_string(&tc.args, "Recipient"),
                     _ => None,
                 };
                 let async_targets = if async_kind == Some(AsyncToolKind::ManageSubagents) {

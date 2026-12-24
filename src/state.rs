@@ -104,6 +104,7 @@ pub enum AsyncToolKind {
     RunCommand,
     Schedule,
     InvokeSubagent,
+    SendMessage,
     ManageTask,
     ManageSubagents,
 }
@@ -634,6 +635,46 @@ impl State {
         self.final_reviewed.is_some_and(|fr| {
             fr.generation == fb.generation && fr.transcript_size >= fb.transcript_size
         })
+    }
+
+    /// Resolve the authoritative `human_turn_seq` for a step on the live branch using
+    /// `user_turn_steps`, eliminating drift when pre-v0.2.0 states lacked `current_turn_seq`.
+    pub fn turn_seq_for_step(&self, step_idx: i64) -> u64 {
+        let latest_scanned_turn = if self.pre_counted_user_hash.is_some() {
+            self.human_turn_seq.saturating_sub(1)
+        } else {
+            self.human_turn_seq
+        };
+        if step_idx < 0 {
+            return latest_scanned_turn;
+        }
+        let newer_turns = self
+            .user_turn_steps
+            .iter()
+            .filter(|&&u| u > step_idx)
+            .count() as u64;
+        latest_scanned_turn.saturating_sub(newer_turns)
+    }
+
+    /// Resolve the authoritative `human_turn_seq` for a scanned batch, handling both upgraded
+    /// cursors and the race where a brand-new `USER_INPUT` hits disk between `sync_transcript`
+    /// and `read_batch`.
+    pub fn resolve_batch_turn_seq(
+        &self,
+        batch_max_step: i64,
+        batch_last_user_step: Option<i64>,
+    ) -> u64 {
+        let last_known_user = self.user_turn_steps.last().copied();
+        let batch_saw_unsynced_user =
+            batch_last_user_step.is_some_and(|u| last_known_user.is_none_or(|lk| u > lk));
+        if batch_saw_unsynced_user {
+            return if self.pre_counted_user_hash.is_some() {
+                self.human_turn_seq
+            } else {
+                self.human_turn_seq.saturating_add(1)
+            };
+        }
+        self.turn_seq_for_step(batch_max_step)
     }
 
     /// True during the `immune_turns` invocations following an injection or continuation.
@@ -1206,5 +1247,29 @@ mod tests {
         h.record_failure(5000, "429 quota".into(), true);
         assert!(!h.can_run(5001));
         assert!(h.can_run(5000 + PAUSE_DURATION_MS));
+    }
+
+    #[test]
+    fn resolve_batch_turn_seq_handles_drifted_cursor_late_turns_and_pre_counted_turn() {
+        let mut st = State {
+            human_turn_seq: 23,
+            user_turn_steps: vec![650, 670, 685],
+            ..State::default()
+        };
+        // Live turn 23 step (even if review_cursor.current_turn_seq drifted to 5)
+        assert_eq!(st.resolve_batch_turn_seq(705, None), 23);
+        assert_eq!(st.resolve_batch_turn_seq(705, Some(685)), 23);
+        // Real late batch belonging to turn 22 (before USER_INPUT at step 685)
+        assert_eq!(st.resolve_batch_turn_seq(684, None), 22);
+        // Real late batch belonging to turn 21 (before step 670 and step 685)
+        assert_eq!(st.resolve_batch_turn_seq(660, None), 21);
+
+        // PreInvocation(0) pre-counted turn 24 before step 720 hit disk
+        st.human_turn_seq = 24;
+        st.pre_counted_user_hash = Some("abc".into());
+        // Batch from turn 23 is legitimately late (< 24)
+        assert_eq!(st.resolve_batch_turn_seq(711, None), 23);
+        // Batch that raced ahead and read unsynced turn 24 USER_INPUT at step 720 resolves to 24
+        assert_eq!(st.resolve_batch_turn_seq(722, Some(720)), 24);
     }
 }
