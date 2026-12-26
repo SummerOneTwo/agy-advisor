@@ -12,7 +12,7 @@ use crate::backend::{
 };
 use crate::config::{
     Config, create_private_file, default_plugin_dir, ensure_private_dir, resolve_data_dir,
-    upsert_toml_value, user_home_dir,
+    strip_windows_verbatim_prefix, upsert_toml_value, user_home_dir,
 };
 use crate::state::load_state;
 
@@ -34,29 +34,65 @@ fn atomic_write_file(
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join(format!(".{fname}.tmp.{}", std::process::id()));
-    {
-        let mut f = if private {
-            create_private_file(&tmp)
-        } else {
-            File::create(&tmp)
+    let write_result: Result<(), String> = (|| {
+        {
+            let mut f = if private {
+                create_private_file(&tmp)
+            } else {
+                File::create(&tmp)
+            }
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+            f.write_all(content)
+                .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+            f.sync_all()
+                .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
         }
-        .map_err(|e| format!("create {}: {e}", tmp.display()))?;
-        f.write_all(content)
-            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
-    }
-    #[cfg(unix)]
-    if executable {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod 0755 {}: {e}", tmp.display()))?;
-    }
-    #[cfg(not(unix))]
-    let _ = executable;
+        #[cfg(unix)]
+        if executable {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("chmod 0755 {}: {e}", tmp.display()))?;
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
 
-    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
-    Ok(())
+        fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_result
+}
+
+#[cfg(windows)]
+fn is_stale_old_binary_name(file_name: &str, stem: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    let stem_lower = stem.to_ascii_lowercase();
+    let legacy = format!("{stem_lower}.old.exe");
+    let prefix = format!("{stem_lower}.old.");
+    lower == legacy || (lower.starts_with(&prefix) && lower.ends_with(".exe"))
+}
+
+#[cfg(windows)]
+fn sweep_stale_old_binaries(bin_dir: &Path, stem: &str) {
+    let Ok(entries) = fs::read_dir(bin_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || ft.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if is_stale_old_binary_name(&name, stem) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn install_binary_atomic(src_bin: &Path, dst_bin: &Path) -> Result<(), String> {
@@ -73,13 +109,48 @@ fn install_binary_atomic(src_bin: &Path, dst_bin: &Path) -> Result<(), String> {
     let bytes = fs::read(src_bin).map_err(|e| format!("read {}: {e}", src_bin.display()))?;
 
     #[cfg(windows)]
-    if dst_bin.exists() {
-        let old = dst_bin.with_extension("old.exe");
-        let _ = fs::remove_file(&old);
-        let _ = fs::rename(dst_bin, &old);
+    let moved_backup: Option<PathBuf> = {
+        let parent = dst_bin.parent().unwrap_or_else(|| Path::new("."));
+        let stem = dst_bin
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("agy-advisor");
+        sweep_stale_old_binaries(parent, stem);
+        if dst_bin.exists() {
+            let uuid_hex = uuid::Uuid::new_v4().simple().to_string();
+            let backup = parent.join(format!(
+                "{stem}.old.{}.{}.exe",
+                std::process::id(),
+                &uuid_hex[..8]
+            ));
+            match fs::rename(dst_bin, &backup) {
+                Ok(()) => Some(backup),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(format!(
+                        "move existing {} to {}: {e}",
+                        dst_bin.display(),
+                        backup.display()
+                    ));
+                }
+            }
+        } else {
+            None
+        }
+    };
+
+    let res = atomic_write_file(dst_bin, &bytes, true, false);
+
+    #[cfg(windows)]
+    if let Some(backup) = moved_backup {
+        if res.is_ok() {
+            let _ = fs::remove_file(&backup);
+        } else {
+            let _ = fs::rename(&backup, dst_bin);
+        }
     }
 
-    atomic_write_file(dst_bin, &bytes, true, false)
+    res
 }
 
 pub fn render_hooks_json(cfg: &Config) -> serde_json::Value {
@@ -141,8 +212,8 @@ fn quote_shell_bin_path(raw: &str) -> Result<String, String> {
     }
     #[cfg(windows)]
     {
-        let escaped = raw.replace('"', "\"\"");
-        Ok(format!("\"{escaped}\""))
+        let escaped = raw.replace('\'', "''");
+        Ok(format!("& '{escaped}'"))
     }
     #[cfg(not(windows))]
     {
@@ -172,7 +243,8 @@ fn markdown_code_span(code: &str) -> String {
 }
 
 pub fn render_skill_md(abs_bin: &Path) -> Result<String, String> {
-    let quoted_bin = quote_shell_bin_path(&abs_bin.to_string_lossy())?;
+    let normalized = strip_windows_verbatim_prefix(abs_bin);
+    let quoted_bin = quote_shell_bin_path(&normalized.to_string_lossy())?;
     let cmd_span = markdown_code_span(&format!("{quoted_bin} ctl <args>"));
     Ok(format!(
         "---\n\
@@ -247,23 +319,18 @@ pub fn run_install(
         false,
     )?;
 
-    let abs_bin = fs::canonicalize(&installed_bin).unwrap_or_else(|_| installed_bin.clone());
+    let abs_bin = strip_windows_verbatim_prefix(
+        &fs::canonicalize(&installed_bin).unwrap_or_else(|_| installed_bin.clone()),
+    );
+    let skill_path = plugin_dir.join("skills").join("advisor").join("SKILL.md");
     let skill_md = render_skill_md(&abs_bin)?;
-    atomic_write_file(
-        &plugin_dir.join("skills").join("advisor").join("SKILL.md"),
-        skill_md.as_bytes(),
-        false,
-        false,
-    )?;
+    atomic_write_file(&skill_path, skill_md.as_bytes(), false, false)?;
 
     println!("Installed agy-advisor plugin:");
     println!("  plugin_dir : {}", plugin_dir.display());
     println!("  binary     : {}", abs_bin.display());
     println!("  hooks.json : {}", plugin_dir.join("hooks.json").display());
-    println!(
-        "  skill      : {}",
-        plugin_dir.join("skills/advisor/SKILL.md").display()
-    );
+    println!("  skill      : {}", skill_path.display());
     println!("  data_dir   : {}", data_dir.display());
     if disabled {
         println!("  status     : installed with advisor.toml enabled = false");
@@ -306,7 +373,7 @@ fn verify_is_advisor_data_dir(data_dir: &Path) -> Result<(), String> {
         return Err("refusing to purge user home directory".to_string());
     }
     let has_marker = canon.join("advisor.toml").is_file()
-        || canon.join("schema/notes.schema.json").is_file()
+        || canon.join("schema").join("notes.schema.json").is_file()
         || canon.join("conversations").is_dir()
         || canon.join("global-error.jsonl").is_file();
     if !has_marker {
@@ -425,4 +492,140 @@ pub fn run_uninstall(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn render_skill_md_strips_verbatim_prefix_and_quotes_for_platform() {
+        #[cfg(windows)]
+        {
+            let rendered = render_skill_md(Path::new(
+                r"\\?\C:\Users\Alice O'Brien\my plugin\bin\agy-advisor.exe",
+            ))
+            .unwrap();
+            assert!(!rendered.contains(r"\\?\"));
+            assert!(
+                rendered.contains(
+                    "`& 'C:\\Users\\Alice O''Brien\\my plugin\\bin\\agy-advisor.exe' ctl <args>`"
+                ),
+                "unexpected SKILL.md:\n{rendered}"
+            );
+
+            let unc =
+                render_skill_md(Path::new(r"\\?\UNC\srv\team share\bin\agy-advisor.exe")).unwrap();
+            assert!(!unc.contains(r"\\?\"));
+            assert!(
+                unc.contains("`& '\\\\srv\\team share\\bin\\agy-advisor.exe' ctl <args>`"),
+                "unexpected UNC SKILL.md:\n{unc}"
+            );
+        }
+
+        #[cfg(not(windows))]
+        {
+            let rendered = render_skill_md(Path::new("/opt/Alice's dir/bin/agy-advisor")).unwrap();
+            assert!(rendered.contains("`'/opt/Alice'\\''s dir/bin/agy-advisor' ctl <args>`"));
+        }
+
+        assert!(render_skill_md(Path::new("bad\npath")).is_err());
+    }
+
+    #[test]
+    fn atomic_write_file_removes_tmp_on_rename_failure() {
+        let tmp = TempDir::new().unwrap();
+        let target_dir = tmp.path().join("occupied_dir");
+        fs::create_dir_all(&target_dir).unwrap();
+
+        assert!(atomic_write_file(&target_dir, b"payload", false, false).is_err());
+
+        let leftovers: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn install_binary_atomic_hot_upgrade_handles_locked_old_sweeps_and_cleans_tmp() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let dst = bin_dir.join("agy-advisor.exe");
+
+        let src_v1 = tmp.path().join("v1.exe");
+        let src_v2 = tmp.path().join("v2.exe");
+        let src_v3 = tmp.path().join("v3.exe");
+        fs::write(&src_v1, b"binary-v1").unwrap();
+        fs::write(&src_v2, b"binary-v2").unwrap();
+        fs::write(&src_v3, b"binary-v3").unwrap();
+
+        install_binary_atomic(&src_v1, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"binary-v1");
+
+        // 模拟前一次热升级残留且仍被占用的 .old 备份文件
+        let locked_legacy_old = bin_dir.join("agy-advisor.old.exe");
+        fs::write(&locked_legacy_old, b"legacy-old").unwrap();
+        let locked_unique_old = bin_dir.join("agy-advisor.old.99999.deadbeef.exe");
+        fs::write(&locked_unique_old, b"unique-old").unwrap();
+
+        let lock_h1 = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&locked_legacy_old)
+            .unwrap();
+        let lock_h2 = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&locked_unique_old)
+            .unwrap();
+
+        // 旧备份被锁定时仍可重复升级并替换主文件
+        install_binary_atomic(&src_v2, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"binary-v2");
+        assert!(locked_legacy_old.is_file());
+        assert!(locked_unique_old.is_file());
+
+        // 释放旧备份占用后，再次升级应清理所有过期 .old 备份
+        drop(lock_h1);
+        drop(lock_h2);
+        install_binary_atomic(&src_v3, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"binary-v3");
+
+        let remaining_old: Vec<_> = fs::read_dir(&bin_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                is_stale_old_binary_name(&name, "agy-advisor")
+            })
+            .collect();
+        assert!(
+            remaining_old.is_empty(),
+            "unlocked stale backups should be swept: {remaining_old:?}"
+        );
+
+        // 主文件被禁止删除或重命名时，失败后不得残留任何 .tmp.* 文件且主文件保持原样
+        let dst_lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&dst)
+            .unwrap();
+        assert!(install_binary_atomic(&src_v1, &dst).is_err());
+        drop(dst_lock);
+
+        assert_eq!(fs::read(&dst).unwrap(), b"binary-v3");
+        let leftovers: Vec<_> = fs::read_dir(&bin_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
 }

@@ -58,10 +58,10 @@ Changes to the system prompt, delivery rules or the guard affect noise and usefu
 | Concern | macOS / Linux | Windows |
 |---|---|---|
 | Detached reviewer spawn | `setsid`, stdio to null | `CREATE_NO_WINDOW \| CREATE_NEW_PROCESS_GROUP \| CREATE_BREAKAWAY_FROM_JOB`; std handles are made non-inheritable before spawning so the hook's pipes are not held open |
-| Backend process tree | Own process group; terminated with `killpg` (SIGTERM, then SIGKILL) | Only the direct child is killed (`Child::kill`); there is no process-tree kill yet |
-| PID reuse protection | Process start time via `proc_pidinfo` (macOS) or `/proc/<pid>/stat` (Linux) | Process start time via Win32 API |
-| Codex binary | Bundled native binary resolved behind the Node wrapper; GUI `PATH` extended | `.cmd` shim resolved to native `codex.exe`; arguments never pass through `cmd.exe` |
-| Binary upgrade on `install` | Atomic rename of a new inode (overwriting a signed Mach-O in place can get it killed) | Running `.exe` renamed to `.old.exe`, then the new one is moved in |
+| Backend process tree | Own process group; terminated with `killpg` (SIGTERM, then SIGKILL) | Spawned with `CREATE_NO_WINDOW` and assigned to a Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, falling back to `Child::kill` if assignment fails) so timeouts and preemptions terminate the full process tree |
+| PID reuse protection | Process start time via `proc_pidinfo` (macOS) or `/proc/<pid>/stat` (Linux) | Process start time via Win32 `GetProcessTimes` (verified with `GetExitCodeProcess` before `TerminateProcess`) |
+| Codex binary | Bundled native binary (`vendor/<triple>/bin/codex` or legacy `codex/codex`) resolved behind the Node wrapper; GUI `PATH` extended | Extended `PATH` covers npm, pnpm, Volta, Scoop, Cargo, Bun, and `.local/bin`; `.cmd` / `.bat` / `.ps1` / `.js` shims resolve directly to native `codex.exe` (`vendor/<triple>/bin/codex.exe` or legacy `codex/codex.exe`) with `\\?\` stripped so arguments never pass through `cmd.exe` |
+| Binary upgrade on `install` | Atomic rename of a new inode (overwriting a signed Mach-O in place can get it killed) | Stale `agy-advisor.old*.exe` files are swept best-effort; running `.exe` is renamed to a unique `agy-advisor.old.<pid>.<uuid8>.exe`, the new binary is written via temp-file + `rename` (cleaning up `.tmp.*` on error), and the backup is removed best-effort. `SKILL.md` strips `\\?\` and uses PowerShell `& '...'` call syntax |
 | Locks and atomic writes | `flock`-style file locks; temp file + `rename` | Equivalent file locking; file handles closed before `rename` to avoid sharing violations |
 
 Hooks use relative commands (`./bin/agy-advisor` / `bin\agy-advisor.exe`) from the plugin directory. Never assume the host's `cwd` or `PATH` when spawning other tools.

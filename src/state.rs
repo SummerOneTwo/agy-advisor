@@ -1055,12 +1055,9 @@ pub fn current_proc_ref() -> ProcRef {
     }
 }
 
-/// Safely terminate a dedicated process group ONLY if:
-/// - `pid > 1 && pid <= pid_t::MAX` (never `kill(-1, ...)` or signed overflow!)
-/// - `start_time_secs != 0` and still matches OS start time
-/// - `getpgid(pid) == pid` (confirms it is a process group leader we created)
-///
-/// Re-verifies identity immediately before `SIGKILL`.
+/// Safely terminate a tracked process/process group ONLY if:
+/// - Unix: `pid > 1 && pid <= pid_t::MAX`, `start_time_secs != 0`, OS start time matches, and `getpgid(pid) == pid`
+/// - Windows: `pid > 1`, `start_time_secs != 0`, `GetExitCodeProcess == STILL_ACTIVE`, and `GetProcessTimes` creation ticks match
 pub fn safe_kill_proc_group(proc_ref: ProcRef) -> bool {
     #[cfg(unix)]
     {
@@ -1104,7 +1101,59 @@ pub fn safe_kill_proc_group(proc_ref: ProcRef) -> bool {
         }
         unsafe { libc::killpg(pid_t, libc::SIGKILL) == 0 }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_TERMINATE, TerminateProcess,
+        };
+
+        if proc_ref.pid <= 1 || proc_ref.start_time_secs == 0 {
+            return false;
+        }
+        unsafe {
+            let handle = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                0,
+                proc_ref.pid,
+            );
+            if handle.is_null() {
+                return false;
+            }
+            let mut exit_code: u32 = 0;
+            let alive =
+                GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code == STILL_ACTIVE as u32;
+            let zero_ft = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let (mut creation, mut exit, mut kernel, mut user) =
+                (zero_ft, zero_ft, zero_ft, zero_ft);
+            let got_times = alive
+                && GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0;
+            let ticks = ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+            if !got_times || ticks != proc_ref.start_time_secs {
+                CloseHandle(handle);
+                return false;
+            }
+
+            let killed = TerminateProcess(handle, 1) != 0;
+            if killed {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    let mut code: u32 = 0;
+                    if GetExitCodeProcess(handle, &mut code) == 0 || code != STILL_ACTIVE as u32 {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            CloseHandle(handle);
+            killed
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = proc_ref;
         false
@@ -1193,6 +1242,73 @@ mod tests {
         assert!(!safe_kill_proc_group(ProcRef {
             pid: std::process::id(),
             start_time_secs: 0
+        }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn safe_kill_proc_group_verifies_start_time_and_terminates_live_child_on_windows() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Child, Command, Stdio};
+
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let ps_exe = std::env::var_os("SystemRoot")
+            .map(|sr| {
+                Path::new(&sr)
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe")
+            })
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let child = Command::new(ps_exe)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[System.Threading.Thread]::Sleep(30000)",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn sleeping child");
+        let mut guard = ChildGuard(child);
+        let pid = guard.0.id();
+        let start = proc_start_time_secs(pid).expect("live child must report start time");
+
+        // 启动时间不匹配时拒绝终止，子进程必须保持运行
+        assert!(!safe_kill_proc_group(ProcRef {
+            pid,
+            start_time_secs: start.wrapping_add(1),
+        }));
+        assert!(guard.0.try_wait().unwrap().is_none());
+        assert_eq!(proc_start_time_secs(pid), Some(start));
+
+        // 精确匹配 ProcRef 时终止子进程
+        assert!(safe_kill_proc_group(ProcRef {
+            pid,
+            start_time_secs: start,
+        }));
+        let status = guard.0.wait().unwrap();
+        assert!(!status.success());
+        assert_eq!(proc_start_time_secs(pid), None);
+
+        // 进程退出后再次调用应返回 false
+        assert!(!safe_kill_proc_group(ProcRef {
+            pid,
+            start_time_secs: start,
         }));
     }
 

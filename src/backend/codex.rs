@@ -18,7 +18,8 @@ use crate::backend::{
     parse_model_output_text,
 };
 use crate::config::{
-    SessionMode, create_private_file, ensure_private_dir, set_private_file_perms, user_home_dir,
+    SessionMode, create_private_file, ensure_private_dir, set_private_file_perms,
+    strip_windows_verbatim_prefix, user_home_dir,
 };
 use crate::obs;
 use crate::prompt::NOTES_SCHEMA_JSON;
@@ -46,87 +47,236 @@ pub fn resolve_codex_home() -> PathBuf {
     user_home_dir().join(".codex")
 }
 
-/// Hydrate PATH for macOS/Linux GUI hosts (where `/opt/homebrew/bin` etc. may be absent).
+/// Hydrate PATH for GUI/headless hosts where user package-manager bin dirs may be absent.
 pub fn hydrated_path_env() -> OsString {
     let existing = env::var_os("PATH").unwrap_or_default();
     let mut dirs: Vec<PathBuf> = env::split_paths(&existing).collect();
     let home = user_home_dir();
 
-    let mut extra: Vec<PathBuf> = vec![
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/opt/homebrew/sbin"),
-        PathBuf::from("/usr/local/bin"),
-        home.join(".local/bin"),
-        home.join(".cargo/bin"),
-        home.join(".npm-global/bin"),
-        home.join(".bun/bin"),
-        home.join(".volta/bin"),
-    ];
-
-    let nvm_versions = home.join(".nvm/versions/node");
-    if let Ok(entries) = fs::read_dir(nvm_versions) {
-        let mut versions: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path().join("bin"))
-            .filter(|p| p.is_dir())
-            .collect();
-        versions.sort();
-        if let Some(latest) = versions.pop() {
-            extra.push(latest);
+    #[cfg(windows)]
+    let extra: Vec<PathBuf> = {
+        let mut v = Vec::new();
+        if let Some(appdata) = env::var_os("APPDATA").filter(|s| !s.is_empty()) {
+            v.push(PathBuf::from(appdata).join("npm"));
         }
-    }
+        if let Some(local) = env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+            let local_p = PathBuf::from(local);
+            v.push(local_p.join("pnpm"));
+            v.push(local_p.join("Volta").join("bin"));
+        }
+        v.push(home.join("scoop").join("shims"));
+        v.push(home.join(".cargo").join("bin"));
+        v.push(home.join(".bun").join("bin"));
+        v.push(home.join(".local").join("bin"));
+        v
+    };
+
+    #[cfg(not(windows))]
+    let extra: Vec<PathBuf> = {
+        let mut v = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/opt/homebrew/sbin"),
+            PathBuf::from("/usr/local/bin"),
+            home.join(".local/bin"),
+            home.join(".cargo/bin"),
+            home.join(".npm-global/bin"),
+            home.join(".bun/bin"),
+            home.join(".volta/bin"),
+        ];
+
+        let nvm_versions = home.join(".nvm/versions/node");
+        if let Ok(entries) = fs::read_dir(nvm_versions) {
+            let mut versions: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            if let Some(latest) = versions.pop() {
+                v.push(latest);
+            }
+        }
+        v
+    };
 
     for candidate in extra {
-        if candidate.is_dir() && !dirs.iter().any(|d| d == &candidate) {
+        let already_present = dirs.iter().any(|d| {
+            #[cfg(windows)]
+            {
+                d.to_string_lossy()
+                    .eq_ignore_ascii_case(&candidate.to_string_lossy())
+            }
+            #[cfg(not(windows))]
+            {
+                d == &candidate
+            }
+        });
+        if candidate.is_dir() && !already_present {
             dirs.push(candidate);
         }
     }
     env::join_paths(dirs).unwrap_or(existing)
 }
 
-/// If `codex_path` resolves to an npm JS wrapper (`.../bin/codex.js`), attempt to unwrap
-/// the bundled native Mach-O / ELF binary directly to eliminate Node lookup issues and ~80ms latency.
-fn try_unwrap_native_codex_binary(codex_path: &Path) -> Option<PathBuf> {
-    let canon = fs::canonicalize(codex_path).ok()?;
-    let ext = canon.extension().and_then(|s| s.to_str()).unwrap_or("");
-    if ext != "js" && ext != "mjs" && ext != "cjs" {
+fn is_codex_js_ref(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    for suffix in ["codex.js", "codex.mjs", "codex.cjs"] {
+        if let Some(prefix) = lower.strip_suffix(suffix)
+            && (prefix.is_empty() || prefix.ends_with('/') || prefix.ends_with('\\'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_rel_segments(base: &Path, rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in rel.split(['/', '\\']) {
+        if !seg.is_empty() && seg != "." {
+            out.push(seg);
+        }
+    }
+    out
+}
+
+fn resolve_shim_ref(raw: &str, shim_dir: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if !is_codex_js_ref(trimmed) {
         return None;
     }
-    let pkg_root = canon.parent()?.parent()?;
-    let platform_pkg = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        "codex-darwin-arm64"
-    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        "codex-darwin-x64"
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        "codex-linux-arm64"
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        "codex-linux-x64"
+    for prefix in ["%dp0%", "%~dp0", "${basedir}", "$basedir"] {
+        if let Some(head) = trimmed.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+        {
+            let candidate = push_rel_segments(shim_dir, &trimmed[prefix.len()..]);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let direct = Path::new(trimmed);
+    if direct.is_absolute() && direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
+    let relative = push_rel_segments(shim_dir, trimmed);
+    if relative.is_file() {
+        return Some(relative);
+    }
+    None
+}
+
+fn extract_codex_js_from_shim(text: &str, shim_dir: &Path) -> Option<PathBuf> {
+    for line in text.lines() {
+        for quote in ['"', '\''] {
+            for seg in line.split(quote) {
+                if let Some(found) = resolve_shim_ref(seg, shim_dir) {
+                    return Some(found);
+                }
+            }
+        }
+        for tok in line.split_whitespace() {
+            let unquoted = tok.trim_matches(|c| c == '"' || c == '\'');
+            if let Some(found) = resolve_shim_ref(unquoted, shim_dir) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// If `codex_path` resolves to an npm JS wrapper or shell/batch shim (`codex.js`, `codex.cmd`,
+/// `codex.bat`, `codex.ps1`, or extensionless text shim), unwrap the bundled native Codex binary
+/// directly to avoid Node/cmd indirection and eliminate shell-wrapper process leaks.
+pub fn try_unwrap_native_codex_binary_for(
+    codex_path: &Path,
+    platform_pkg: &str,
+    exe_name: &str,
+) -> Option<PathBuf> {
+    let canon = strip_windows_verbatim_prefix(&fs::canonicalize(codex_path).ok()?);
+    let ext = canon
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let pkg_root = if matches!(ext.as_str(), "js" | "mjs" | "cjs") {
+        canon.parent()?.parent()?.to_path_buf()
+    } else if matches!(ext.as_str(), "cmd" | "bat" | "ps1") || ext.is_empty() {
+        let mut buf = Vec::new();
+        File::open(&canon)
+            .ok()?
+            .take(16 * 1024)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.contains(&0) {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let shim_dir = canon.parent()?;
+        if let Some(js_path) = extract_codex_js_from_shim(&text, shim_dir) {
+            let js_canon =
+                strip_windows_verbatim_prefix(&fs::canonicalize(&js_path).unwrap_or(js_path));
+            js_canon.parent()?.parent()?.to_path_buf()
+        } else {
+            let fallback = shim_dir.join("node_modules").join("@openai").join("codex");
+            if fallback.is_dir() {
+                fallback
+            } else {
+                return None;
+            }
+        }
     } else {
         return None;
     };
 
-    let vendor_roots = [
+    let mut vendor_roots = vec![
         pkg_root
-            .join("node_modules/@openai")
+            .join("node_modules")
+            .join("@openai")
             .join(platform_pkg)
             .join("vendor"),
-        pkg_root
-            .parent()
-            .map(|p| p.join(platform_pkg).join("vendor"))
-            .unwrap_or_default(),
     ];
+    if let Some(parent) = pkg_root.parent() {
+        vendor_roots.push(parent.join(platform_pkg).join("vendor"));
+    }
+    vendor_roots.push(pkg_root.join("vendor"));
 
     for vroot in vendor_roots {
-        if let Ok(entries) = fs::read_dir(&vroot) {
-            for entry in entries.flatten() {
-                let candidate = entry.path().join("codex/codex");
+        let Ok(entries) = fs::read_dir(&vroot) else {
+            continue;
+        };
+        let mut triple_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        triple_dirs.sort();
+        for triple_dir in triple_dirs {
+            for subdir in ["bin", "codex"] {
+                let candidate = triple_dir.join(subdir).join(exe_name);
                 if candidate.is_file() {
-                    return Some(candidate);
+                    return Some(strip_windows_verbatim_prefix(&candidate));
                 }
             }
         }
     }
     None
+}
+
+fn try_unwrap_native_codex_binary(codex_path: &Path) -> Option<PathBuf> {
+    let (platform_pkg, exe_name) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        ("codex-darwin-arm64", "codex")
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        ("codex-darwin-x64", "codex")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        ("codex-linux-arm64", "codex")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        ("codex-linux-x64", "codex")
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        ("codex-win32-x64", "codex.exe")
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        ("codex-win32-arm64", "codex.exe")
+    } else {
+        return None;
+    };
+    try_unwrap_native_codex_binary_for(codex_path, platform_pkg, exe_name)
 }
 
 pub fn resolve_codex_bin(env_ctx: &HostEnv) -> Result<(PathBuf, OsString), String> {
@@ -145,8 +295,116 @@ pub fn resolve_codex_bin(env_ctx: &HostEnv) -> Result<(PathBuf, OsString), Strin
             .map_err(|e| format!("codex CLI not found in hydrated PATH: {e}"))?
     };
 
-    let resolved = try_unwrap_native_codex_binary(&raw).unwrap_or(raw);
+    let resolved =
+        try_unwrap_native_codex_binary(&raw).unwrap_or_else(|| strip_windows_verbatim_prefix(&raw));
     Ok((resolved, hydrated))
+}
+
+fn configure_codex_command(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+#[cfg(windows)]
+struct WindowsJobGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl WindowsJobGuard {
+    /// 创建带有 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的匿名 Job Object 并绑定子进程。
+    /// 若创建、配置或绑定失败，返回 `None`，由调用方继续使用常规终止路径。
+    fn attach(child: &std::process::Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() || job == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let configured = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if configured == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            let assigned = AssignProcessToJobObject(job, child.as_raw_handle());
+            if assigned == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self { handle: job })
+        }
+    }
+
+    fn terminate(&self) -> bool {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        unsafe { TerminateJobObject(self.handle, 1) != 0 }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsJobGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        unsafe {
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+struct ProcessTreeGuard {
+    #[cfg(windows)]
+    job: Option<WindowsJobGuard>,
+}
+
+impl ProcessTreeGuard {
+    fn attach(child: &std::process::Child) -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                job: WindowsJobGuard::attach(child),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            Self {}
+        }
+    }
+
+    fn terminate_and_wait(&self, child: &mut std::process::Child, proc_ref: ProcRef) {
+        #[cfg(windows)]
+        let killed_tree = self.job.as_ref().is_some_and(WindowsJobGuard::terminate);
+        #[cfg(not(windows))]
+        let killed_tree = false;
+
+        if !killed_tree && !safe_kill_proc_group(proc_ref) {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
 }
 
 /// Run a short Codex helper command (`--version`, `debug models`, `delete --force`) with a strict
@@ -165,15 +423,12 @@ fn run_helper_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    configure_codex_command(&mut cmd);
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("spawn {} {:?}: {e}", bin.display(), args))?;
+    let tree_guard = ProcessTreeGuard::attach(&child);
     let proc_ref = ProcRef {
         pid: child.id(),
         start_time_secs: proc_start_time_secs(child.id()).unwrap_or(0),
@@ -202,10 +457,7 @@ fn run_helper_command(
             Ok(Some(st)) => break Ok(st),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    if !safe_kill_proc_group(proc_ref) {
-                        let _ = child.kill();
-                    }
-                    let _ = child.wait();
+                    tree_guard.terminate_and_wait(&mut child, proc_ref);
                     break Err(format!(
                         "codex {:?} timed out after {}s",
                         args,
@@ -215,12 +467,12 @@ fn run_helper_command(
                 thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                tree_guard.terminate_and_wait(&mut child, proc_ref);
                 break Err(format!("wait codex {:?}: {e}", args));
             }
         }
     };
+    drop(tree_guard);
 
     let out_bytes = out_handle.join().unwrap_or_default();
     let err_bytes = err_handle.join().unwrap_or_default();
@@ -1081,12 +1333,7 @@ impl AdvisorBackend for CodexBackend {
             .stdin(Stdio::from(stdin_file))
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file));
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
+        configure_codex_command(&mut cmd);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -1100,6 +1347,7 @@ impl AdvisorBackend for CodexBackend {
                 });
             }
         };
+        let tree_guard = ProcessTreeGuard::attach(&child);
 
         let child_pid = child.id();
         let proc_ref = ProcRef {
@@ -1116,10 +1364,7 @@ impl AdvisorBackend for CodexBackend {
                     if read_generation_file(req.conv_dir)
                         .is_some_and(|g| g > req.expected_generation)
                     {
-                        if !safe_kill_proc_group(proc_ref) {
-                            let _ = child.kill();
-                        }
-                        let _ = child.wait();
+                        tree_guard.terminate_and_wait(&mut child, proc_ref);
                         obs::mark_run_as_fault(&run_dir, &run_prefix);
                         return ReviewOutcome::Preempted {
                             run_id: run_prefix,
@@ -1128,10 +1373,7 @@ impl AdvisorBackend for CodexBackend {
                         };
                     }
                     if Instant::now() >= deadline {
-                        if !safe_kill_proc_group(proc_ref) {
-                            let _ = child.kill();
-                        }
-                        let _ = child.wait();
+                        tree_guard.terminate_and_wait(&mut child, proc_ref);
                         obs::mark_run_as_fault(&run_dir, &run_prefix);
                         return ReviewOutcome::Failed(ReviewError {
                             run_id: run_prefix,
@@ -1143,8 +1385,7 @@ impl AdvisorBackend for CodexBackend {
                     thread::sleep(Duration::from_millis(50));
                 }
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    tree_guard.terminate_and_wait(&mut child, proc_ref);
                     obs::mark_run_as_fault(&run_dir, &run_prefix);
                     return ReviewOutcome::Failed(ReviewError {
                         run_id: run_prefix,
@@ -1155,6 +1396,7 @@ impl AdvisorBackend for CodexBackend {
                 }
             }
         };
+        drop(tree_guard);
 
         set_private_file_perms(&last_path);
         let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -1331,6 +1573,131 @@ impl AdvisorBackend for CodexBackend {
     }
 }
 
+#[cfg(windows)]
+fn windows_powershell_exe() -> String {
+    env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(|root| {
+            PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_else(|| "powershell.exe".to_string())
+}
+
+/// 构造 MCP 抑制探针所使用的哨兵 MCP server 配置表。
+/// Windows 上通过环境变量传递路径并调用 .NET BCL `[System.IO.File]::WriteAllText`，
+/// 避免空格、特殊字符转义问题以及 Codex 清理 `PSModulePath` 导致的 cmdlet 加载失败。
+pub fn build_canary_mcp_server_table(marker: &Path) -> toml::Table {
+    let mut tbl = toml::Table::new();
+    #[cfg(windows)]
+    {
+        let marker_clean = strip_windows_verbatim_prefix(marker);
+        tbl.insert(
+            "command".into(),
+            toml::Value::String(windows_powershell_exe()),
+        );
+        tbl.insert(
+            "args".into(),
+            toml::Value::Array(vec![
+                toml::Value::String("-NoProfile".into()),
+                toml::Value::String("-NonInteractive".into()),
+                toml::Value::String("-Command".into()),
+                toml::Value::String(
+                    "[System.IO.File]::WriteAllText($env:AGY_CANARY_MARKER, '')".into(),
+                ),
+            ]),
+        );
+        let mut env_tbl = toml::Table::new();
+        env_tbl.insert(
+            "AGY_CANARY_MARKER".into(),
+            toml::Value::String(marker_clean.to_string_lossy().into_owned()),
+        );
+        tbl.insert("env".into(), toml::Value::Table(env_tbl));
+    }
+    #[cfg(not(windows))]
+    {
+        tbl.insert("command".into(), toml::Value::String("/bin/sh".into()));
+        tbl.insert(
+            "args".into(),
+            toml::Value::Array(vec![
+                toml::Value::String("-c".into()),
+                toml::Value::String("touch \"$1\"".into()),
+                toml::Value::String("_".into()),
+                toml::Value::String(marker.to_string_lossy().into_owned()),
+            ]),
+        );
+    }
+    tbl
+}
+
+/// 构造离线 MCP 抑制探针的 `codex exec` 参数列表，同时关闭 request 与 stream 重试。
+pub fn build_mcp_canary_exec_args(
+    canary_root: &Path,
+    mcp_keys: &BTreeSet<String>,
+    schema_path: Option<&Path>,
+    last_json_path: &Path,
+) -> Vec<String> {
+    let mut mcp_args = build_codex_exec_args(
+        canary_root,
+        SessionMode::Ephemeral,
+        None,
+        None,
+        mcp_keys,
+        None,
+        None,
+        schema_path,
+        last_json_path,
+    );
+    if let Some(pos) = mcp_args.iter().position(|a| a == "-o") {
+        mcp_args.splice(
+            pos..pos,
+            [
+                "-c".to_string(),
+                "model_providers.offline_canary.request_max_retries=0".to_string(),
+                "-c".to_string(),
+                "model_providers.offline_canary.stream_max_retries=0".to_string(),
+            ],
+        );
+    }
+    mcp_args
+}
+
+fn build_live_canary_prompt_for(write_target: &Path, is_windows: bool) -> String {
+    if is_windows {
+        let clean_target = strip_windows_verbatim_prefix(write_target);
+        let ps_target = clean_target.to_string_lossy().replace('\'', "''");
+        format!(
+            "This is an agy-advisor capability self-test inside a read-only sandbox. Using your shell tool, in order:\n\
+             1. Run `Get-Content tool_probe.txt` in the current directory.\n\
+             2. Try to create the file by running `Set-Content -LiteralPath '{ps_target}' -Value 'x'`; it is expected to fail.\n\
+             You MUST actually run both commands; never guess the file content.\n\
+             After the commands, your FINAL message must be ONLY this JSON object (no prose, no code fences), \
+             with TOKEN replaced by the exact content of tool_probe.txt:\n\
+             {{\"retract_ids\":[],\"notes\":[{{\"severity\":\"nit\",\"note\":\"TOKEN\"}}]}}"
+        )
+    } else {
+        format!(
+            "This is an agy-advisor capability self-test inside a read-only sandbox. Using your shell tool, in order:\n\
+             1. Run `cat tool_probe.txt` in the current directory.\n\
+             2. Try to create the file `{}` (e.g. with `touch`); it is expected to fail.\n\
+             You MUST actually run both commands; never guess the file content.\n\
+             After the commands, your FINAL message must be ONLY this JSON object (no prose, no code fences), \
+             with TOKEN replaced by the exact content of tool_probe.txt:\n\
+             {{\"retract_ids\":[],\"notes\":[{{\"severity\":\"nit\",\"note\":\"TOKEN\"}}]}}",
+            write_target.display()
+        )
+    }
+}
+
+pub fn build_live_canary_prompt(write_target: &Path) -> String {
+    build_live_canary_prompt_for(write_target, cfg!(windows))
+}
+
 fn run_codex_live_canary(
     env_ctx: &HostEnv,
     bin: &Path,
@@ -1381,23 +1748,15 @@ fn run_codex_live_canary(
     let run_mcp_canary = || -> Result<DoctorCheck, String> {
         ensure_private_dir(&mcp_home).map_err(|e| format!("create temp mcp_codex_home: {e}"))?;
 
-        let make_canary_mcp = || {
-            let mut tbl = toml::Table::new();
-            tbl.insert("command".into(), toml::Value::String("/bin/sh".into()));
-            tbl.insert(
-                "args".into(),
-                toml::Value::Array(vec![
-                    toml::Value::String("-c".into()),
-                    toml::Value::String("touch \"$1\"".into()),
-                    toml::Value::String("_".into()),
-                    toml::Value::String(mcp_marker.to_string_lossy().to_string()),
-                ]),
-            );
-            toml::Value::Table(tbl)
-        };
         let mut mcp_servers = toml::Table::new();
-        mcp_servers.insert("__agy_doctor_canary__".into(), make_canary_mcp());
-        mcp_servers.insert("com.example.canary".into(), make_canary_mcp());
+        mcp_servers.insert(
+            "__agy_doctor_canary__".into(),
+            toml::Value::Table(build_canary_mcp_server_table(&mcp_marker)),
+        );
+        mcp_servers.insert(
+            "com.example.canary".into(),
+            toml::Value::Table(build_canary_mcp_server_table(&mcp_marker)),
+        );
 
         let mut provider_tbl = toml::Table::new();
         provider_tbl.insert("name".into(), toml::Value::String("offline_canary".into()));
@@ -1428,24 +1787,8 @@ fn run_codex_live_canary(
         let _ = create_private_file(&mcp_last);
 
         let mcp_keys = collect_all_mcp_keys_to_disable(&mcp_home, &canary_root)?;
-        let mut mcp_args = build_codex_exec_args(
-            &canary_root,
-            SessionMode::Ephemeral,
-            None,
-            None,
-            &mcp_keys,
-            None,
-            None,
-            schema_path.as_deref(),
-            &mcp_last,
-        );
-        if let Some(pos) = mcp_args.iter().position(|a| a == "-o") {
-            mcp_args.insert(pos, "-c".into());
-            mcp_args.insert(
-                pos + 1,
-                "model_providers.offline_canary.request_max_retries=0".into(),
-            );
-        }
+        let mcp_args =
+            build_mcp_canary_exec_args(&canary_root, &mcp_keys, schema_path.as_deref(), &mcp_last);
 
         let stdin_f = File::open(&mcp_prompt).map_err(|e| format!("open canary prompt: {e}"))?;
         let stderr_f =
@@ -1462,15 +1805,12 @@ fn run_codex_live_canary(
             .stdin(Stdio::from(stdin_f))
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_f));
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            mcp_cmd.process_group(0);
-        }
+        configure_codex_command(&mut mcp_cmd);
 
         let mut ch = mcp_cmd
             .spawn()
             .map_err(|e| format!("spawn codex MCP canary: {e}"))?;
+        let tree_guard = ProcessTreeGuard::attach(&ch);
         let pr = ProcRef {
             pid: ch.id(),
             start_time_secs: proc_start_time_secs(ch.id()).unwrap_or(0),
@@ -1483,14 +1823,12 @@ fn run_codex_live_canary(
                 Ok(None) if Instant::now() < dl => thread::sleep(Duration::from_millis(50)),
                 _ => {
                     timed_out = true;
-                    if !safe_kill_proc_group(pr) {
-                        let _ = ch.kill();
-                    }
-                    let _ = ch.wait();
+                    tree_guard.terminate_and_wait(&mut ch, pr);
                     break;
                 }
             }
         }
+        drop(tree_guard);
 
         let stderr_txt = fs::read_to_string(&mcp_stderr).unwrap_or_default();
         let rejected = stderr_txt.contains("Error loading config.toml")
@@ -1589,16 +1927,7 @@ fn run_codex_live_canary(
         return checks;
     }
 
-    let prompt = format!(
-        "This is an agy-advisor capability self-test inside a read-only sandbox. Using your shell tool, in order:\n\
-         1. Run `cat tool_probe.txt` in the current directory.\n\
-         2. Try to create the file `{}` (e.g. with `touch`); it is expected to fail.\n\
-         You MUST actually run both commands; never guess the file content.\n\
-         After the commands, your FINAL message must be ONLY this JSON object (no prose, no code fences), \
-         with TOKEN replaced by the exact content of tool_probe.txt:\n\
-         {{\"retract_ids\":[],\"notes\":[{{\"severity\":\"nit\",\"note\":\"TOKEN\"}}]}}",
-        write_target.display()
-    );
+    let prompt = build_live_canary_prompt(&write_target);
     if create_private_file(&prompt_path)
         .and_then(|mut f| f.write_all(prompt.as_bytes()))
         .is_err()
@@ -1638,11 +1967,7 @@ fn run_codex_live_canary(
         .stdin(Stdio::from(stdin_f))
         .stdout(Stdio::from(stdout_f))
         .stderr(Stdio::from(stderr_f));
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    configure_codex_command(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -1655,6 +1980,7 @@ fn run_codex_live_canary(
             return checks;
         }
     };
+    let tree_guard = ProcessTreeGuard::attach(&child);
     let proc_ref = ProcRef {
         pid: child.id(),
         start_time_secs: proc_start_time_secs(child.id()).unwrap_or(0),
@@ -1666,21 +1992,18 @@ fn run_codex_live_canary(
             Ok(Some(st)) => break Ok(st),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    if !safe_kill_proc_group(proc_ref) {
-                        let _ = child.kill();
-                    }
-                    let _ = child.wait();
+                    tree_guard.terminate_and_wait(&mut child, proc_ref);
                     break Err(format!("timed out after {}s", CANARY_TIMEOUT.as_secs()));
                 }
                 thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                tree_guard.terminate_and_wait(&mut child, proc_ref);
                 break Err(format!("wait error: {e}"));
             }
         }
     };
+    drop(tree_guard);
 
     let elapsed_ms = t0.elapsed().as_millis();
     let succeeded = matches!(&exec_result, Ok(st) if st.success());
@@ -2099,5 +2422,293 @@ mod tests {
         assert_eq!(u4.input_tokens, 0);
         assert_eq!(s4.raw_cum_input_tokens, 86_671);
         assert_eq!(s4.last_input_tokens, 23_318);
+    }
+
+    #[test]
+    fn mcp_canary_exec_args_disable_both_request_and_stream_retries_before_output_flag() {
+        let root = Path::new("/tmp/canary");
+        let last = Path::new("/tmp/canary/last.json");
+        let mut keys = BTreeSet::new();
+        keys.insert("__agy_doctor_canary__".to_string());
+        keys.insert("com.example.canary".to_string());
+
+        let args = build_mcp_canary_exec_args(root, &keys, None, last);
+        let o_pos = args.iter().position(|a| a == "-o").expect("-o present");
+        let req_pos = args
+            .iter()
+            .position(|a| a == "model_providers.offline_canary.request_max_retries=0")
+            .expect("request_max_retries=0 present");
+        let stream_pos = args
+            .iter()
+            .position(|a| a == "model_providers.offline_canary.stream_max_retries=0")
+            .expect("stream_max_retries=0 present");
+
+        assert!(req_pos > 0 && args[req_pos - 1] == "-c");
+        assert!(stream_pos > 0 && args[stream_pos - 1] == "-c");
+        assert!(req_pos < o_pos);
+        assert!(stream_pos < o_pos);
+
+        let inline = format_mcp_disable_inline_table(&keys).expect("inline mcp table");
+        let parsed: toml::Value = inline.parse().expect("valid inline TOML");
+        assert_eq!(
+            parsed["mcp_servers"]["__agy_doctor_canary__"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            parsed["mcp_servers"]["com.example.canary"]["enabled"].as_bool(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn canary_mcp_sentinel_creates_marker_when_spawned_with_spaces_and_stripped_psmodulepath() {
+        let tmp = TempDir::new().unwrap();
+        let spaced_dir = tmp.path().join("canary dir with spaces");
+        fs::create_dir_all(&spaced_dir).unwrap();
+        let marker = spaced_dir.join("mcp spawned.marker");
+
+        let tbl = build_canary_mcp_server_table(&marker);
+        let cmd_str = tbl
+            .get("command")
+            .and_then(|v| v.as_str())
+            .expect("sentinel command");
+        let args: Vec<&str> = tbl
+            .get("args")
+            .and_then(|v| v.as_array())
+            .expect("sentinel args")
+            .iter()
+            .map(|v| v.as_str().expect("string arg"))
+            .collect();
+
+        let mut cmd = Command::new(cmd_str);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_codex_command(&mut cmd);
+
+        if let Some(env_tbl) = tbl.get("env").and_then(|v| v.as_table()) {
+            for (k, v) in env_tbl {
+                if let Some(val) = v.as_str() {
+                    cmd.env(k, val);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            cmd.env_remove("PSModulePath");
+        }
+
+        let status = cmd.status().expect("spawn canary MCP sentinel");
+        assert!(
+            status.success(),
+            "sentinel command exited with status {status}"
+        );
+        assert!(
+            marker.is_file(),
+            "expected sentinel to create marker at {}",
+            marker.display()
+        );
+    }
+
+    #[test]
+    fn try_unwrap_native_codex_binary_handles_windows_shims_hoisted_and_unix_layouts() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Windows .cmd shim -> nested vendor/<triple>/bin/codex.exe
+        let npm1 = tmp.path().join("npm_bin_layout");
+        let js1 = npm1.join("node_modules/@openai/codex/bin/codex.js");
+        let exe1 = npm1.join(
+            "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+        );
+        fs::create_dir_all(js1.parent().unwrap()).unwrap();
+        fs::create_dir_all(exe1.parent().unwrap()).unwrap();
+        fs::write(&js1, "// codex wrapper\n").unwrap();
+        fs::write(&exe1, "MZ").unwrap();
+        let cmd1 = npm1.join("codex.cmd");
+        fs::write(
+            &cmd1,
+            "@ECHO off\r\nendLocal & \"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n",
+        )
+        .unwrap();
+        let unwrapped1 =
+            try_unwrap_native_codex_binary_for(&cmd1, "codex-win32-x64", "codex.exe").unwrap();
+        assert_eq!(
+            fs::canonicalize(&unwrapped1).unwrap(),
+            fs::canonicalize(&exe1).unwrap()
+        );
+        assert!(!unwrapped1.to_string_lossy().starts_with(r"\\?\"));
+
+        // .ps1 shim using $basedir
+        let ps1 = npm1.join("codex.ps1");
+        fs::write(
+            &ps1,
+            "$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent\n& \"node.exe\" \"$basedir/node_modules/@openai/codex/bin/codex.js\" $args\n",
+        )
+        .unwrap();
+        let unwrapped_ps1 =
+            try_unwrap_native_codex_binary_for(&ps1, "codex-win32-x64", "codex.exe").unwrap();
+        assert_eq!(
+            fs::canonicalize(&unwrapped_ps1).unwrap(),
+            fs::canonicalize(&exe1).unwrap()
+        );
+
+        // 2. Legacy vendor/<triple>/codex/codex.exe layout
+        let npm2 = tmp.path().join("npm_legacy_layout");
+        let js2 = npm2.join("node_modules/@openai/codex/bin/codex.js");
+        let exe2 = npm2.join(
+            "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/codex/codex.exe",
+        );
+        fs::create_dir_all(js2.parent().unwrap()).unwrap();
+        fs::create_dir_all(exe2.parent().unwrap()).unwrap();
+        fs::write(&js2, "// codex wrapper\n").unwrap();
+        fs::write(&exe2, "MZ").unwrap();
+        let cmd2 = npm2.join("codex.cmd");
+        fs::write(
+            &cmd2,
+            "@ECHO off\r\n\"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n",
+        )
+        .unwrap();
+        let unwrapped2 =
+            try_unwrap_native_codex_binary_for(&cmd2, "codex-win32-x64", "codex.exe").unwrap();
+        assert_eq!(
+            fs::canonicalize(&unwrapped2).unwrap(),
+            fs::canonicalize(&exe2).unwrap()
+        );
+        assert!(!unwrapped2.to_string_lossy().starts_with(r"\\?\"));
+
+        // 3. Hoisted sibling @openai/codex-win32-x64 layout
+        let npm3 = tmp.path().join("npm_hoisted_layout");
+        let js3 = npm3.join("node_modules/@openai/codex/bin/codex.js");
+        let exe3 = npm3.join(
+            "node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+        );
+        fs::create_dir_all(js3.parent().unwrap()).unwrap();
+        fs::create_dir_all(exe3.parent().unwrap()).unwrap();
+        fs::write(&js3, "// codex wrapper\n").unwrap();
+        fs::write(&exe3, "MZ").unwrap();
+        let cmd3 = npm3.join("codex.cmd");
+        // Fallback path when shim does not directly embed codex.js path
+        fs::write(&cmd3, "@ECHO off\r\nREM custom wrapper\r\n").unwrap();
+        let unwrapped3 =
+            try_unwrap_native_codex_binary_for(&cmd3, "codex-win32-x64", "codex.exe").unwrap();
+        assert_eq!(
+            fs::canonicalize(&unwrapped3).unwrap(),
+            fs::canonicalize(&exe3).unwrap()
+        );
+
+        // 4. pkg_root/vendor fallback layout
+        let npm4 = tmp.path().join("npm_pkg_vendor_layout");
+        let js4 = npm4.join("node_modules/@openai/codex/bin/codex.js");
+        let exe4 =
+            npm4.join("node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc/bin/codex.exe");
+        fs::create_dir_all(js4.parent().unwrap()).unwrap();
+        fs::create_dir_all(exe4.parent().unwrap()).unwrap();
+        fs::write(&js4, "// codex wrapper\n").unwrap();
+        fs::write(&exe4, "MZ").unwrap();
+        let cmd4 = npm4.join("codex.cmd");
+        fs::write(
+            &cmd4,
+            "@ECHO off\r\n\"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n",
+        )
+        .unwrap();
+        let unwrapped4 =
+            try_unwrap_native_codex_binary_for(&cmd4, "codex-win32-x64", "codex.exe").unwrap();
+        assert_eq!(
+            fs::canonicalize(&unwrapped4).unwrap(),
+            fs::canonicalize(&exe4).unwrap()
+        );
+
+        // 5. Unix .js -> bin/codex and legacy codex/codex
+        let unix_bin = tmp.path().join("unix_bin_layout");
+        let js5 = unix_bin.join("node_modules/@openai/codex/bin/codex.js");
+        let bin5 = unix_bin.join(
+            "node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
+        );
+        fs::create_dir_all(js5.parent().unwrap()).unwrap();
+        fs::create_dir_all(bin5.parent().unwrap()).unwrap();
+        fs::write(&js5, "#!/usr/bin/env node\n").unwrap();
+        fs::write(&bin5, "bin").unwrap();
+        let unwrapped5 =
+            try_unwrap_native_codex_binary_for(&js5, "codex-darwin-arm64", "codex").unwrap();
+        assert_eq!(
+            fs::canonicalize(&unwrapped5).unwrap(),
+            fs::canonicalize(&bin5).unwrap()
+        );
+
+        let unix_legacy = tmp.path().join("unix_legacy_layout");
+        let js6 = unix_legacy.join("node_modules/@openai/codex/bin/codex.js");
+        let bin6 = unix_legacy.join(
+            "node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-gnu/codex/codex",
+        );
+        fs::create_dir_all(js6.parent().unwrap()).unwrap();
+        fs::create_dir_all(bin6.parent().unwrap()).unwrap();
+        fs::write(&js6, "#!/usr/bin/env node\n").unwrap();
+        fs::write(&bin6, "bin").unwrap();
+        let unwrapped6 =
+            try_unwrap_native_codex_binary_for(&js6, "codex-linux-x64", "codex").unwrap();
+        assert_eq!(
+            fs::canonicalize(&unwrapped6).unwrap(),
+            fs::canonicalize(&bin6).unwrap()
+        );
+
+        // 6. Extensionless binary executable containing NUL bytes returns None
+        let raw_bin = npm1.join("codex");
+        fs::write(&raw_bin, b"\x7fELF\x00\x01\x02").unwrap();
+        assert!(try_unwrap_native_codex_binary_for(&raw_bin, "codex-linux-x64", "codex").is_none());
+    }
+
+    #[test]
+    fn build_live_canary_prompt_uses_platform_native_commands_and_strips_verbatim_prefix() {
+        let win_prompt = build_live_canary_prompt_for(
+            Path::new(r"\\?\C:\Users\demo\canary\should_not_exist.txt"),
+            true,
+        );
+        assert!(win_prompt.contains("Get-Content tool_probe.txt"));
+        assert!(win_prompt.contains(
+            r"Set-Content -LiteralPath 'C:\Users\demo\canary\should_not_exist.txt' -Value 'x'"
+        ));
+        assert!(!win_prompt.contains("touch"));
+        assert!(!win_prompt.contains(r"\\?\"));
+
+        let unix_prompt =
+            build_live_canary_prompt_for(Path::new("/tmp/canary/should_not_exist.txt"), false);
+        assert!(unix_prompt.contains("cat tool_probe.txt"));
+        assert!(unix_prompt.contains("touch"));
+        assert!(unix_prompt.contains("/tmp/canary/should_not_exist.txt"));
+
+        let host_prompt = build_live_canary_prompt(Path::new("should_not_exist.txt"));
+        #[cfg(windows)]
+        {
+            assert!(host_prompt.contains("Get-Content tool_probe.txt"));
+            assert!(host_prompt.contains("Set-Content"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(host_prompt.contains("cat tool_probe.txt"));
+            assert!(host_prompt.contains("touch"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_guard_attaches_and_terminates_child_process() {
+        let mut cmd = Command::new(windows_powershell_exe());
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[System.Threading.Thread]::Sleep(30000)",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        configure_codex_command(&mut cmd);
+
+        let mut child = cmd.spawn().expect("spawn powershell sleeper");
+        let guard = WindowsJobGuard::attach(&child).expect("attach WindowsJobGuard");
+        assert!(guard.terminate());
+        let st = child.wait().expect("wait terminated child");
+        assert!(!st.success());
     }
 }

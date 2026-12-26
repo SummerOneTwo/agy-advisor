@@ -69,12 +69,68 @@ fn install_and_uninstall_in_isolated_tempdir_writes_valid_flat_hooks_and_manifes
     }
 
     // Verify SKILL.md references installed binary path
-    let skill = fs::read_to_string(plugin_dir.join("skills/advisor/SKILL.md")).unwrap();
+    let skill =
+        fs::read_to_string(plugin_dir.join("skills").join("advisor").join("SKILL.md")).unwrap();
     assert!(skill.contains("ctl <args>"));
     assert!(skill.contains("agy-advisor"));
     assert!(skill.contains("ui,"));
     assert!(data_dir.join("advisor.toml").is_file());
-    assert!(data_dir.join("schema/notes.schema.json").is_file());
+    assert!(data_dir.join("schema").join("notes.schema.json").is_file());
+
+    #[cfg(windows)]
+    {
+        assert!(
+            !stdout.contains(r"\\?\"),
+            "install stdout leaked verbatim prefix:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("skills/advisor/SKILL.md"),
+            "install stdout used mixed path separators:\n{stdout}"
+        );
+        assert!(
+            !skill.contains(r"\\?\"),
+            "SKILL.md leaked verbatim prefix:\n{skill}"
+        );
+        let installed_bin = agy_advisor::config::strip_windows_verbatim_prefix(
+            &fs::canonicalize(plugin_dir.join("bin").join("agy-advisor.exe")).unwrap(),
+        );
+        let ps_escaped = installed_bin.to_string_lossy().replace('\'', "''");
+        assert!(
+            skill.contains(&format!("& '{ps_escaped}' ctl <args>")),
+            "expected PowerShell call quoting in SKILL.md, got:\n{skill}"
+        );
+
+        let ps_exe = std::env::var_os("SystemRoot")
+            .map(|sr| {
+                Path::new(&sr)
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe")
+            })
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from("powershell.exe"));
+        let ps_out = Command::new(ps_exe)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("& '{ps_escaped}' --version"),
+            ])
+            .output()
+            .expect("spawn powershell.exe");
+        assert!(
+            ps_out.status.success(),
+            "PowerShell invocation failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&ps_out.stdout),
+            String::from_utf8_lossy(&ps_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&ps_out.stdout).contains("agy-advisor"),
+            "unexpected PowerShell --version stdout: {}",
+            String::from_utf8_lossy(&ps_out.stdout)
+        );
+    }
 
     // Uninstall removes plugin dir and generated codex profile while preserving data_dir
     let (ok2, _, stderr2) = run_cmd(

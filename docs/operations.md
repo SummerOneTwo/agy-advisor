@@ -44,9 +44,9 @@ From an external terminal, select a conversation with `--conv <id-prefix>` or `-
 | `data_dir`, `global_config_toml`, `plugin_hooks_json` | Paths resolve, the config validates, hooks use flat arrays. |
 | `reasoning_privacy_setting` | Informational: whether agent thinking is sent to the reviewer. |
 | `codex_binary`, `codex_profile`, `codex_models` | Codex found, overlay profile written, catalog readable. |
-| `codex_mcp_suppression_canary` | In a throwaway `CODEX_HOME`, configured MCP servers (bare and dotted keys) are **not** started under `--strict-config`. |
-| `codex_tool_call_canary` | With the production model, effort (resolved via the same `model::resolve_for_backend` path as live reviews), `--strict-config`, and `output_schema`, the model ran a shell command and echoed a random token it could only get by reading a file. **If this fails, the reviewer cannot verify anything.** |
-| `codex_readonly_write_refusal_canary` | The model attempted a write and the sandbox refused it. Reported as inconclusive if no tool call happened. |
+| `codex_mcp_suppression_canary` | In a throwaway `CODEX_HOME` (with both request and stream retries disabled on the offline canary provider), configured MCP servers (bare and dotted keys) are **not** started under `--strict-config`. Uses a platform-native sentinel (`/bin/sh` on Unix; `powershell.exe` calling .NET `System.IO.File::WriteAllText` via an environment variable on Windows, requiring no PowerShell modules). |
+| `codex_tool_call_canary` | With the production model, effort (resolved via the same `model::resolve_for_backend` path as live reviews), `--strict-config`, and `output_schema`, the model ran a platform-native read command (`cat` on Unix; `Get-Content` on Windows) and echoed a random token from a probe file. **If this fails, the reviewer cannot verify anything.** |
+| `codex_readonly_write_refusal_canary` | The model attempted a platform-native file write (`touch` on Unix; `Set-Content` on Windows) and the read-only sandbox refused it. Reported as inconclusive if no tool call happened. |
 | `codex_strict_config_and_schema` | The run succeeded under `--strict-config` and produced a parseable JSON reply. |
 
 The live canaries call your real model provider and take a few seconds each.

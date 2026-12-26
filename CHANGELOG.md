@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-26
+
+### Fixed
+- **codex**: `codex_mcp_suppression_canary` now disables both `request_max_retries` and `stream_max_retries` on the offline canary provider to prevent Windows loopback retry timeouts, and uses a Windows-native `powershell.exe` sentinel invoking .NET `System.IO.File::WriteAllText` via an environment variable (with no `PSModulePath` dependency) so MCP suppression failures are reliably detected.
+- **codex**: `try_unwrap_native_codex_binary` now unwraps Windows `.cmd` / `.bat` / `.ps1` and extensionless shims alongside `.js` wrappers across nested, hoisted sibling, and package-root `vendor/` layouts (`vendor/<triple>/bin/codex[.exe]` and legacy `vendor/<triple>/codex/codex[.exe]`, stripping Windows `\\?\` prefixes), and `hydrated_path_env` includes standard Windows user bin directories (`%APPDATA%\npm`, `%LOCALAPPDATA%\pnpm`, `%LOCALAPPDATA%\Volta\bin`, `%USERPROFILE%\scoop\shims`, Cargo, Bun, and `.local/bin`).
+- **codex**: live `doctor` tool-call and read-only write-refusal canaries now use PowerShell `Get-Content` and `Set-Content` (with normalized non-verbatim paths) on Windows; all Windows Codex child processes spawn with `CREATE_NO_WINDOW` and attach to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object (with `Child::kill` fallback) for process-tree termination on timeout or preemption.
+- **install**: `agy-advisor install` strips Windows `\\?\` verbatim prefixes, writes PowerShell-safe `& '...'` call syntax in `SKILL.md` with native path separators in output, sweeps stale `agy-advisor.old*.exe` backups, rotates running binaries to unique `agy-advisor.old.<pid>.<uuid8>.exe` names for repeatable hot-upgrades, and removes temporary `.tmp.*` files on write or rename failure.
+- **state**: implemented Windows `safe_kill_proc_group` using `OpenProcess`, `GetExitCodeProcess`, and `GetProcessTimes` verification before `TerminateProcess` so `reap_stale_backend`, `ctl off`, and `ctl reset` reap orphaned processes without terminating recycled PIDs.
+- **config & hooks**: `user_home_dir` (`resolve_home_dir`) skips empty environment variables and prefers `USERPROFILE` over `HOME` on Windows; `resolve_workspace_root` matches multi-workspace roots case-insensitively on Windows.
+- **probe**: implemented a Windows detached child survival check (`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB`, with non-breakaway fallback) in `agy-advisor probe`.
+
 ## [0.2.1] - 2026-12-24
 
 ### Fixed

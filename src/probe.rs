@@ -41,7 +41,7 @@ pub fn discover_local_transcripts() -> Vec<PathBuf> {
     paths
 }
 
-/// Probe: Verify a `setsid()` detached child process survives parent exit on this OS.
+/// Probe: Verify a detached child process survives parent handle drop on this OS.
 fn probe_detached_setsid_survival() -> Result<String, String> {
     #[cfg(unix)]
     {
@@ -86,9 +86,81 @@ fn probe_detached_setsid_survival() -> Result<String, String> {
         let _ = fs::remove_file(&marker);
         Err("detached setsid probe timed out waiting for marker".to_string())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        Ok("non-unix host: Windows Job breakaway probe runs via Windows integration suite".into())
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::thread;
+        use std::time::Instant;
+
+        use crate::config::strip_windows_verbatim_prefix;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+        let ps_exe = env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(|root| {
+                PathBuf::from(root)
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe")
+            })
+            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+
+        let marker = strip_windows_verbatim_prefix(&env::temp_dir())
+            .join(format!("agy-probe-detached-{}", Uuid::new_v4().simple()));
+
+        let build_cmd = |flags: u32| {
+            let mut cmd = Command::new(&ps_exe);
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[System.Threading.Thread]::Sleep(600); [System.IO.File]::WriteAllText($env:AGY_PROBE_MARKER, 'alive')",
+            ])
+            .env("AGY_PROBE_MARKER", &marker)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(flags);
+            cmd
+        };
+
+        let (child, mode) = match build_cmd(
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+        )
+        .spawn()
+        {
+            Ok(c) => (c, "breakaway"),
+            Err(_) => {
+                let c = build_cmd(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+                    .spawn()
+                    .map_err(|e| format!("spawn detached Windows probe: {e}"))?;
+                (c, "new-process-group")
+            }
+        };
+        let pid = child.id();
+        drop(child);
+
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            if marker.is_file() {
+                let _ = fs::remove_file(&marker);
+                return Ok(format!(
+                    "detached Windows child (pid={pid}, mode={mode}) survived & wrote marker"
+                ));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = fs::remove_file(&marker);
+        Err("detached Windows probe timed out waiting for marker".to_string())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok("detached child probe unsupported on this target".into())
     }
 }
 
@@ -212,5 +284,16 @@ pub fn run_probe(data_dir_opt: Option<&Path>) -> Result<(), String> {
         Ok(())
     } else {
         Err("one or more probes failed".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detached_child_survival_probe_writes_marker() {
+        let msg = probe_detached_setsid_survival().expect("detached survival probe should pass");
+        assert!(msg.contains("survived & wrote marker"), "got: {msg}");
     }
 }

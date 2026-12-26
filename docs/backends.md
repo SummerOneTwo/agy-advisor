@@ -24,7 +24,7 @@ A backend provides:
 
 ### Binary resolution
 
-`backends.codex.bin` if set; otherwise `codex` on a `PATH` extended with the usual user install locations (Homebrew, `~/.local/bin`, `~/.cargo/bin`, npm / bun / volta / nvm). If the hit is the Node wrapper script, the adapter runs the bundled native binary directly. This avoids `env: node` failures in GUI-launched hosts and `cmd.exe` argument parsing on Windows.
+`backends.codex.bin` if set; otherwise `codex` on a `PATH` extended with common user install locations (Homebrew, `~/.local/bin`, `~/.cargo/bin`, npm / bun / volta / nvm on Unix; `%APPDATA%\npm`, `%LOCALAPPDATA%\pnpm`, `%LOCALAPPDATA%\Volta\bin`, `%USERPROFILE%\scoop\shims`, `~/.cargo/bin`, `~/.bun/bin`, and `~/.local/bin` on Windows). If the hit is a Node wrapper (`.js` / `.mjs` / `.cjs`) or shell shim (`.cmd` / `.bat` / `.ps1` or extensionless script), the adapter resolves and runs the bundled native binary directly (`vendor/<triple>/bin/codex[.exe]`, falling back to legacy `vendor/<triple>/codex/codex[.exe]`, across nested, hoisted sibling, and package-root `vendor/` directories, with any Windows `\\?\` prefix stripped). This avoids `env: node` failures in GUI-launched hosts and `cmd.exe` argument parsing on Windows.
 
 ### Isolated profile
 
@@ -51,7 +51,7 @@ The profile is regenerated only when those source configs change (an mtime check
 - `--output-schema <schema>` **only** when `output_schema = true` (next section).
 - `-o <run>.last.json` (the last agent message) and the prompt on stdin.
 
-The child runs with `current_dir = workspace`, `AGY_ADVISOR_CHILD=1` and `CODEX_THREAD_ID` removed, in its own process group. Its stdio is redirected to `run/<seq>-<pid>.{prompt.md,stdout.jsonl,stderr.log}`, which avoids pipe deadlocks. The adapter parses the JSONL event stream for the thread id, token usage (converted from thread-cumulative to per-call), tool-call count and errors.
+The child runs with `current_dir = workspace`, `AGY_ADVISOR_CHILD=1`, and `CODEX_THREAD_ID` removed. On Unix it runs in its own process group; on Windows Codex child processes spawn with `CREATE_NO_WINDOW` and are assigned to a Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, falling back to `Child::kill` if assignment fails) so timeouts and preemptions terminate the full process tree without flashing console windows. Its stdio is redirected to `run/<seq>-<pid>.{prompt.md,stdout.jsonl,stderr.log}`, which avoids pipe deadlocks. The adapter parses the JSONL event stream for the thread id, token usage (converted from thread-cumulative to per-call), tool-call count and errors.
 
 ### Structured output (`output_schema`)
 

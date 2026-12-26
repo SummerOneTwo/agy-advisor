@@ -69,19 +69,70 @@ pub struct HookInput {
     pub parent_conversation_id: Option<String>,
 }
 
+#[cfg(windows)]
+fn normalize_windows_components(path: &Path) -> Vec<String> {
+    use std::path::Component;
+
+    let stripped = crate::config::strip_windows_verbatim_prefix(path);
+    stripped
+        .components()
+        .filter_map(|c| match c {
+            Component::Prefix(p) => Some(format!(
+                "p:{}",
+                p.as_os_str().to_string_lossy().to_ascii_lowercase()
+            )),
+            Component::RootDir => Some("r:".to_string()),
+            Component::CurDir => None,
+            Component::ParentDir => Some("..".to_string()),
+            Component::Normal(s) => Some(format!("n:{}", s.to_string_lossy().to_ascii_lowercase())),
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn windows_path_starts_with(cwd: &Path, ws: &Path) -> bool {
+    let ws_comps = normalize_windows_components(ws);
+    if ws_comps.is_empty() {
+        return false;
+    }
+    let cwd_comps = normalize_windows_components(cwd);
+    cwd_comps.len() >= ws_comps.len() && cwd_comps[..ws_comps.len()] == ws_comps[..]
+}
+
+fn path_is_within_workspace(cwd: &Path, cwd_canon: Option<&Path>, ws: &Path) -> bool {
+    if ws.as_os_str().is_empty() {
+        return false;
+    }
+    if let (Some(cc), Ok(wc)) = (cwd_canon, std::fs::canonicalize(ws))
+        && cc.starts_with(&wc)
+    {
+        return true;
+    }
+    if cwd.starts_with(ws) {
+        return true;
+    }
+    #[cfg(windows)]
+    if windows_path_starts_with(cwd, ws) {
+        return true;
+    }
+    false
+}
+
 fn resolve_workspace_root(input: &HookInput) -> PathBuf {
     let cwd = Path::new(&input.cwd);
     if !input.cwd.is_empty() {
+        let cwd_canon = std::fs::canonicalize(cwd).ok();
         for ws in &input.workspace_paths {
+            if ws.is_empty() {
+                continue;
+            }
             let p = Path::new(ws);
-            if cwd.starts_with(p) {
+            if path_is_within_workspace(cwd, cwd_canon.as_deref(), p) {
                 return p.to_path_buf();
             }
         }
     }
-    if let Some(first) = input.workspace_paths.first()
-        && !first.is_empty()
-    {
+    if let Some(first) = input.workspace_paths.iter().find(|s| !s.is_empty()) {
         return PathBuf::from(first);
     }
     if !input.cwd.is_empty() {
@@ -1893,4 +1944,78 @@ fn handle_stop(
 
     flush_hook_logs(conv_dir, "Stop", t0, exit_logs);
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn resolve_workspace_root_matches_multi_workspace_and_windows_case_insensitively() {
+        let tmp = TempDir::new().unwrap();
+        let ws_a = tmp.path().join("ProjA");
+        let ws_b = tmp.path().join("ProjB");
+        let sub_b = ws_b.join("SubDir");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+
+        let input_exact = HookInput {
+            workspace_paths: vec![
+                ws_a.to_string_lossy().into_owned(),
+                ws_b.to_string_lossy().into_owned(),
+            ],
+            cwd: sub_b.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_workspace_root(&input_exact), ws_b);
+
+        #[cfg(windows)]
+        {
+            // 实际目录存在时，驱动器盘符与目录大小写不一致仍应匹配到第二个 workspace
+            let ws_a_str = ws_a.to_string_lossy().into_owned();
+            let ws_b_str = ws_b.to_string_lossy().into_owned();
+            let flipped_cwd = sub_b.to_string_lossy().to_ascii_lowercase();
+            let input_real_case = HookInput {
+                workspace_paths: vec![ws_a_str, ws_b_str.clone()],
+                cwd: flipped_cwd,
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_workspace_root(&input_real_case),
+                PathBuf::from(&ws_b_str)
+            );
+
+            // 目录不存在时走 Windows 分段大小写不敏感匹配，且遵循路径分段边界
+            let input_virtual = HookInput {
+                workspace_paths: vec![r"C:\projA".into(), r"C:\projB".into(), r"C:\projB2".into()],
+                cwd: r"c:\PROJB2\sub\leaf".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_workspace_root(&input_virtual),
+                PathBuf::from(r"C:\projB2")
+            );
+
+            let input_slashes = HookInput {
+                workspace_paths: vec![r"C:\projA".into(), r"\\?\C:\projB".into()],
+                cwd: "c:/projb/nested/".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_workspace_root(&input_slashes),
+                PathBuf::from(r"\\?\C:\projB")
+            );
+
+            let input_unc = HookInput {
+                workspace_paths: vec![r"\\SRV\ShareA".into(), r"\\SRV\ShareB\Repo".into()],
+                cwd: r"\\srv\shareb\repo\src".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_workspace_root(&input_unc),
+                PathBuf::from(r"\\SRV\ShareB\Repo")
+            );
+        }
+    }
 }

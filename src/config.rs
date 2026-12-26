@@ -602,11 +602,42 @@ fn deep_merge_toml(base: &mut toml::Value, overlay: toml::Value) {
     }
 }
 
-pub fn user_home_dir() -> PathBuf {
-    env::var("HOME")
-        .or_else(|_| env::var("USERPROFILE"))
+pub fn resolve_home_dir(home_env: Option<&str>, userprofile_env: Option<&str>) -> PathBuf {
+    fn clean(opt: Option<&str>) -> Option<&str> {
+        opt.map(str::trim).filter(|s| !s.is_empty())
+    }
+    #[cfg(windows)]
+    let chosen = clean(userprofile_env).or_else(|| clean(home_env));
+    #[cfg(not(windows))]
+    let chosen = clean(home_env).or_else(|| clean(userprofile_env));
+    chosen
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn user_home_dir() -> PathBuf {
+    let home = env::var("HOME").ok();
+    let userprofile = env::var("USERPROFILE").ok();
+    resolve_home_dir(home.as_deref(), userprofile.as_deref())
+}
+
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let Some(rest) = raw.strip_prefix(r"\\?\") else {
+        return path.to_path_buf();
+    };
+    if rest
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+    {
+        return PathBuf::from(format!(r"\\{}", &rest[4..]));
+    }
+    if rest.len() >= 2 && rest.as_bytes()[0].is_ascii_alphabetic() && rest.as_bytes()[1] == b':' {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
 }
 
 /// Pure 5-tier data directory resolution so Hooks (`PLUGIN_DATA`), `run_command` shells
@@ -1117,6 +1148,58 @@ spec_path = "./evil_spec.json"
         assert_eq!(
             resolve_data_dir_with(None, None, None, &[], &home),
             ide_dir.join("plugin_data/agy-advisor")
+        );
+    }
+
+    #[test]
+    fn resolve_home_dir_skips_empty_and_respects_platform_precedence() {
+        assert_eq!(
+            resolve_home_dir(Some(""), Some(r"C:\Users\alice")),
+            PathBuf::from(r"C:\Users\alice")
+        );
+        assert_eq!(
+            resolve_home_dir(Some("   "), Some(r"C:\Users\alice")),
+            PathBuf::from(r"C:\Users\alice")
+        );
+        assert_eq!(
+            resolve_home_dir(Some("/home/alice"), Some("")),
+            PathBuf::from("/home/alice")
+        );
+        assert_eq!(resolve_home_dir(Some(""), Some("  ")), PathBuf::from("."));
+        assert_eq!(resolve_home_dir(None, None), PathBuf::from("."));
+
+        let both = resolve_home_dir(Some("/msys/home/alice"), Some(r"C:\Users\alice"));
+        #[cfg(windows)]
+        assert_eq!(both, PathBuf::from(r"C:\Users\alice"));
+        #[cfg(not(windows))]
+        assert_eq!(both, PathBuf::from("/msys/home/alice"));
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_and_plain_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\foo\bar.exe")),
+            PathBuf::from(r"C:\foo\bar.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\srv\share\foo")),
+            PathBuf::from(r"\\srv\share\foo")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\unc\srv\share\foo")),
+            PathBuf::from(r"\\srv\share\foo")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"C:\foo\bar.exe")),
+            PathBuf::from(r"C:\foo\bar.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new("/usr/local/bin/agy-advisor")),
+            PathBuf::from("/usr/local/bin/agy-advisor")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\Volume{01234567}\foo")),
+            PathBuf::from(r"\\?\Volume{01234567}\foo")
         );
     }
 }
