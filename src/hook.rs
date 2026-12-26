@@ -108,14 +108,14 @@ fn path_is_within_workspace(cwd: &Path, cwd_canon: Option<&Path>, ws: &Path) -> 
     {
         return true;
     }
-    if cwd.starts_with(ws) {
-        return true;
-    }
     #[cfg(windows)]
-    if windows_path_starts_with(cwd, ws) {
-        return true;
+    {
+        cwd.starts_with(ws) || windows_path_starts_with(cwd, ws)
     }
-    false
+    #[cfg(not(windows))]
+    {
+        cwd.starts_with(ws)
+    }
 }
 
 fn resolve_workspace_root(input: &HookInput) -> PathBuf {

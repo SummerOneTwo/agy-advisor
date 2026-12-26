@@ -405,6 +405,8 @@ impl ProcessTreeGuard {
         }
         let _ = child.wait();
     }
+
+    fn release(self) {}
 }
 
 /// Run a short Codex helper command (`--version`, `debug models`, `delete --force`) with a strict
@@ -472,7 +474,7 @@ fn run_helper_command(
             }
         }
     };
-    drop(tree_guard);
+    tree_guard.release();
 
     let out_bytes = out_handle.join().unwrap_or_default();
     let err_bytes = err_handle.join().unwrap_or_default();
@@ -1396,7 +1398,7 @@ impl AdvisorBackend for CodexBackend {
                 }
             }
         };
-        drop(tree_guard);
+        tree_guard.release();
 
         set_private_file_perms(&last_path);
         let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -1828,7 +1830,7 @@ fn run_codex_live_canary(
                 }
             }
         }
-        drop(tree_guard);
+        tree_guard.release();
 
         let stderr_txt = fs::read_to_string(&mcp_stderr).unwrap_or_default();
         let rejected = stderr_txt.contains("Error loading config.toml")
@@ -2003,7 +2005,7 @@ fn run_codex_live_canary(
             }
         }
     };
-    drop(tree_guard);
+    tree_guard.release();
 
     let elapsed_ms = t0.elapsed().as_millis();
     let succeeded = matches!(&exec_result, Ok(st) if st.success());
