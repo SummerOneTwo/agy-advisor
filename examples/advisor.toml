@@ -13,19 +13,19 @@ min_batch_steps = 4              # Minimum steps before batch review
 max_reviews_per_turn = 12
 max_notes_per_update = 4
 max_mid_turn_concerns = 2
+max_wip_concerns_per_turn = 2
 card_ttl_turns = 2
 
 continue_severity = "concern"    # "concern" | "blocker"
 immune_turns = 1
 max_continuations = 2
 stop_wait = "off"                # "off" | "<N>s" | "strict"
-stop_wait_on = "tools"           # "tools" | "mutations" | "all"
+stop_wait_on = "tools"           # "file_edits" | "mutations" | "tools" | "all"
 review_pure_chat = false
 
 include_reasoning = true
 wip_concern = "steer"            # "defer" | "steer"
 show_ui = true                   # show collapsible System Message row in UI (false = hidden)
-notify_desktop = false
 
 rotate_input_tokens = 96000
 rotate_max_reviews = 30

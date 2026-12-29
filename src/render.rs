@@ -122,6 +122,107 @@ impl RawStep {
     }
 }
 
+pub const EXPLICIT_EDIT_TOOLS: &[&str] = &[
+    "edit_file",
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "apply_patch",
+];
+
+pub fn is_explicit_edit_tool(name: &str) -> bool {
+    EXPLICIT_EDIT_TOOLS.contains(&name)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RowSignal {
+    pub substantive_tool_count: u32,
+    pub is_substantive: bool,
+    pub is_non_read_only: bool,
+    pub is_edit: bool,
+    pub is_priority: bool,
+}
+
+/// Shared row signal classification predicate used identically by `sync_transcript`,
+/// `seed_state_from_tail` (updating persisted `ReviewSignals`), and `read_batch` (building
+/// page-local `PageFacts`). Explicitly excludes control turns, `SYSTEM_SDK`, and `<advisor-feedback>`.
+pub fn classify_row_signal(step: &RawStep, in_control_turn: bool) -> RowSignal {
+    if in_control_turn || step.valid_step_index().is_none() {
+        return RowSignal::default();
+    }
+    match step.step_type.as_str() {
+        "PLANNER_RESPONSE" => {
+            if step.status != "DONE" || step.tool_calls.is_empty() {
+                return RowSignal::default();
+            }
+            let substantive_tool_count = step
+                .tool_calls
+                .iter()
+                .filter(|tc| !is_non_substantive_tool(&tc.name))
+                .count() as u32;
+            let is_non_read_only = step
+                .tool_calls
+                .iter()
+                .any(|tc| !is_read_only_tool(&tc.name));
+            let is_edit = step
+                .tool_calls
+                .iter()
+                .any(|tc| is_explicit_edit_tool(&tc.name));
+            RowSignal {
+                substantive_tool_count,
+                is_substantive: substantive_tool_count > 0,
+                is_non_read_only,
+                is_edit,
+                is_priority: false,
+            }
+        }
+        "ERROR_MESSAGE" => RowSignal {
+            substantive_tool_count: 0,
+            is_substantive: true,
+            is_non_read_only: false,
+            is_edit: false,
+            is_priority: true,
+        },
+        "GENERIC" => {
+            let is_priority = matches!(step.status.as_str(), "INVALID" | "ERROR")
+                || !step.error_text().is_empty();
+            let is_substantive = is_priority
+                || step.status == "RUNNING"
+                || (step.status != "CANCELED" && !matches!(step.content.trim(), "" | "OK"));
+            RowSignal {
+                substantive_tool_count: 0,
+                is_substantive,
+                is_non_read_only: false,
+                is_edit: false,
+                is_priority,
+            }
+        }
+        "SYSTEM_MESSAGE" => {
+            if step.source == "SYSTEM_SDK" || step.content.contains("<advisor-feedback") {
+                return RowSignal::default();
+            }
+            let is_priority = step.content.contains("Task finished with result:")
+                || (step.content.contains("[Message]") && step.content.contains("sender="));
+            RowSignal {
+                substantive_tool_count: 0,
+                is_substantive: is_priority,
+                is_non_read_only: false,
+                is_edit: false,
+                is_priority,
+            }
+        }
+        "CHECKPOINT" => RowSignal {
+            substantive_tool_count: 0,
+            is_substantive: true,
+            is_non_read_only: false,
+            is_edit: false,
+            is_priority: false,
+        },
+        _ => RowSignal::default(),
+    }
+}
+
 pub fn is_render_meta_tool(name: &str) -> bool {
     RENDER_META_TOOLS.contains(&name)
 }

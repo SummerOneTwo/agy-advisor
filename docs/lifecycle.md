@@ -32,55 +32,45 @@ sequenceDiagram
 7. **Disabled**: when off, `PostInvocation` and `Stop` print `{}`. `PreInvocation` still flushes leftover cards once, at the start of a new human turn.
 8. **Logging**: after `state.lock` is released, append one structured event to `hook.jsonl` with `action`, `reason`, `elapsed_ms` and details. Errors raised before the conversation is known go to `global-error.jsonl`.
 
-`sync_transcript` runs under `state.lock` at the start of each hook. It reads new complete rows and updates turn counters, plan mode (`enter_plan_mode` / `exit_plan_mode`), substantive-tool and mutation flags, ordered `PLANNER_RESPONSE` evidence for inflight reconciliation, rewind / dead ranges ([ADR 0002](./adr/0002-dead-ranges-for-history-rewind.md)), and the step→offset index. It also invalidates `ConfirmedDelivered` guard entries from rewound branches.
+`sync_transcript` runs under `state.lock` at the start of each hook. It reads new complete rows and updates turn counters, plan mode (`enter_plan_mode` / `exit_plan_mode`), substantive-tool / mutation / explicit-edit watermarks, structured `ReviewSignals`, `AwaitingHostStop`, ordered `PLANNER_RESPONSE` evidence for inflight reconciliation, segmented maximal contiguous dead ranges for out-of-order history rewinds ([ADR 0002](./adr/0002-dead-ranges-for-history-rewind.md)), and the step→offset/meta index. On rewind it resets `turn_settled = false`, restores physical `review_cursor.current_turn_seq`, rebuilds unread `ReviewSignals` and surviving turn watermarks, rebinds surviving `FinalTarget` slots, restores invalidated WIP concern charges, and on large rewinds (`≥ 6` reviewed steps) bumps `session_epoch` while invalidating only `source_step ≥ rewind_to_step` `ConfirmedDelivered` guard entries.
 
 ## PreInvocation
 
 Lock timeout 300 ms. No network calls (target p99 < 25 ms).
 
-- Before selecting new notes, `reconcile_active_attempt` reconciles any active `DeliveryAttempt` in `outbox/inflight/` using ordered transcript evidence ([ADR 0009](./adr/0009-delivery-transactions-async-ownership-and-guard.md)). Expired cards are pruned by elapsed human turns (`nit > 1` turn, `concern > card_ttl_turns`, `blocker` never expires by turn TTL).
-- A **fresh execution loop** is `invocationNum == 0` and not the resume after a `Stop → continue`. If the new `USER_INPUT` row is not flushed yet, a change in the hash of `lastUserInput` still counts as a new human turn. The hash is remembered so the row is not counted again when it does appear.
-- **Cards are flushed only when a fresh loop starts a new human turn.** This keeps cards from appearing in the first step after a continue, in a step woken by a background task, or in the middle of a turn after a queued message.
+- Before selecting new notes, `reconcile_active_attempt` reconciles any active `DeliveryAttempt` in `outbox/inflight/` using ordered transcript evidence ([ADR 0009](./adr/0009-delivery-transactions-async-ownership-and-guard.md)). Committed non-`Final` concerns from `MidTurn` or `StopContinue` charge `state.wip_concern_charges` for the current turn, and immunity latches strictly within `(generation, branch_epoch, human_turn_seq)`.
+- Lifecycle edges (`FlushKind::HumanStart` on a new human turn, `FlushKind::SettledWake` when a background task or timer wakes an already-settled turn on the same human turn) are consumed once even if an `active_attempt` temporarily defers injection, preserving `pending_flush` until the attempt settles.
+- **`HumanStart`** flushes live `cards/` + pending `blocker`s; standalone `nit` cards are suppressed (`nit` only piggybacks behind a `concern` or `blocker` in both enabled and disabled paths).
+- **`SettledWake`** (tracked under `AttemptOrigin::MidTurn`) rescues all live `blocker`s plus real same-turn (`!unknown_origin_turn && created_turn == Some(human_turn_seq)`) `concern` cards (subject to `wip_concern`, immunity, and per-item `remaining_wip_concerns` countdown for non-`Final` concerns), and retires the prior `loop_seq` `FinalSlot` as `ReopenedOrSuperseded` ([ADR 0011](./adr/0011-event-driven-scheduling-two-slot-finals-and-wip-budget.md)).
 - What gets delivered (via unified selectors in [src/outbox.rs](../src/outbox.rs)):
 
 | Situation | `nit` | `concern` | `blocker` |
 |---|---|---|---|
-| Fresh loop of a new human turn | `cards/` (piggybacks behind higher-severity notes, within `max_notes_per_update`; expires after 1 turn) | `cards/` (up to `max_notes_per_update`; expires after `card_ttl_turns`) | all `cards/` + pending blockers |
-| Mid-turn, continuation, background wake (not plan mode) | stays pending | injected up to `max_mid_turn_concerns` when `wip_concern = "steer"` (default) and not immune; stays pending when `"defer"` | injected immediately (immune-exempt) |
+| Fresh loop of a new human turn (`HumanStart`) | `cards/` (piggybacks behind higher-severity notes only; never standalone; expires after 1 turn) | `cards/` (up to `max_notes_per_update`; expires by provenance TTL) | all `cards/` + pending blockers |
+| Post-settlement same-turn wake (`SettledWake`) | never injected | same-turn real-origin `Final` (single-update cap) + non-`Final` (obeys `wip_concern`, immunity, and `remaining_wip_concerns`) | all live `cards/` + pending blockers |
+| Mid-turn / continuation (not plan mode) | stays pending | same-turn `pending/` up to `max_mid_turn_concerns` and remaining `max_wip_concerns_per_turn` when `wip_concern = "steer"` and not immune | injected immediately (immune-exempt) |
 | Plan mode | stays pending | stays pending | stays pending |
 
-- Non-blocker notes are capped at `max_notes_per_update` at turn start and `max_mid_turn_concerns` mid-turn; overflow remains queued. Delivering a `concern` or `blocker` latches an **immunity window** of `immune_turns` invocations (only when the attempt commits), during which further concerns do not interrupt.
-- Delivery uses a recoverable `DeliveryAttempt` transaction (`Staging → AwaitingEvidence → Committing / RollingBack`): `state.json` is persisted before moving notes to `outbox/inflight/`, and notes move to `outbox/delivered/` (and enter `ConfirmedDelivered` guard history) only after either a `DONE` `PLANNER_RESPONSE` matching the attempt's `(branch_epoch, human_turn_seq)` confirms execution or `Stop(NO_TOOL_CALL)` independently confirms the matching execution without post-anchor cancellation; cancel, edit-resend, or crash rolls them back without loss ([ADR 0009](./adr/0009-delivery-transactions-async-ownership-and-guard.md)).
-- Output is `injectSteps` with each note tagged `origin="mid-turn|prior-turn|stop-continue"` and wrapped as untrusted advice ([security.md](./security.md#inbound-advice-handling)): a `systemMessage` (collapsible System Message row in the UI, no `metadata`) when `show_ui = true`, or an `ephemeralMessage` (hidden from the UI) when `show_ui = false` ([ADR 0007](./adr/0007-avoid-host-system-message-metadata-panic.md)).
+- Delivery uses a recoverable `DeliveryAttempt` transaction (`Staging → AwaitingEvidence → Committing / RollingBack`), and renders each note with exact `origin` precedence (`stop-continue`, then real `created_turn` vs `human_turn_seq`, then `is_card`), optional `turns_ago`, and severity-specific prior-turn `guidance` ([src/delivery.rs](../src/delivery.rs), [ADR 0007](./adr/0007-avoid-host-system-message-metadata-panic.md)).
 
 ## PostInvocation
 
-Lock timeout 200 ms. Spawns the reviewer only when all of these hold:
+Lock timeout 200 ms. Uses the shared four-tier `evaluate_schedule(state, cfg, inv_watermark, None)` hint ([reviewer.md](./reviewer.md#batch-selection-and-scheduling)):
 
-- advisor enabled, `review_mode = "turn"`, health allows a run;
-- the transcript has unreviewed bytes;
-- at least `review_interval` invocations since the last trigger (`cadence_throttled` otherwise);
-- fewer than `max_reviews_per_turn` reviews this turn (`max_reviews_per_turn_reached` otherwise).
-
-Before spawning, the hook checks whether a reviewer is already running, using a non-blocking shared-lock probe on `reviewer.lock` taken outside `state.lock` (`reviewer_already_running`). It then spawns a detached `agy-advisor review` ([reviewer.md](./reviewer.md)).
+- When a bare `PLANNER_RESPONSE` (`tool_calls = []`) sets `AwaitingHostStop` on the current turn and no earlier `T_{n-1}` `Pending FinalTarget` is waiting, `PostInvocation` returns `{}` immediately (`awaiting_host_stop`) without spawning a speculative final review.
+- Otherwise, if the scheduler indicates runnable work (`MandatoryFinal`, `PriorityImmediate`, `StandardSubstantive`, or `ReadOnlyObservation`), `PostInvocation` probes `reviewer.lock` outside `state.lock` via `kick_reviewer_if_eligible` and spawns a detached `agy-advisor review`.
 
 ## Stop
 
-Lock timeout 400 ms. Always reconciles any active `DeliveryAttempt` first. When `terminationReason == "NO_TOOL_CALL"` and `fullyIdle == false`, `Stop` records a monotonic `HostAsyncKind::NotFullyIdle` signal (so in-flight optimistic final reviews discard cleanly) and allows (`not_fully_idle`). When `fullyIdle == true`, it records `HostAsyncKind::IdleConfirmed` and continues:
+Lock timeout 400 ms. Always verifies physical transcript coverage before clearing matching `AwaitingHostStop` (across **all** normal `Stop` paths) or recording `HostAsyncKind::NotFullyIdle` (no fallback write on failed sync).
 
-1. Record the final boundary (generation + transcript size).
-2. If `terminationReason != "NO_TOOL_CALL"` (for example the user canceled), mark the turn settled, move all pending notes to cards, and allow. A user cancel also suppresses auto-resume for the rest of the turn.
-3. Decide whether to wait for a final review:
-   - by default (`stop_wait = "off"`), `Stop` does zero wait so it never blocks sending the next message, while still spawning the detached background final review ([ADR 0008](./adr/0008-default-stop-wait-off.md));
-   - pure-chat turns (no substantive tools) and plan-mode turns always get zero wait;
-   - when `stop_wait` is `"<n>s"` or `"strict"`, `stop_wait_on` selects which turns qualify: `tools` (any substantive tool), `mutations` (writes or commands), or `all`;
-   - `review_pure_chat` controls whether a background review still runs for pure chat.
-4. Ensure a reviewer is running for the final batch, then poll the state every 80 ms until the final review is done, health stops allowing runs, or the deadline passes. The deadline is `min(stop_wait, Stop hook timeout − 5 s)`, which keeps the hook from being hard-killed while it writes state ([ADR 0003](./adr/0003-bounded-stop-wait.md)). Phase 2 re-validates `generation`, `branch_epoch`, and `human_turn_seq` under `state.lock`.
-5. Partition the pending notes using `select_stop_continue_candidates` (`nit` is strictly excluded from triggering or piggybacking `Stop → continue`):
-   - if the final review is **done**: blockers, plus concerns when `continue_severity ≤ concern` and not immune, may trigger a continue;
-   - if it is **not done**: blockers always qualify; ready concerns already in `pending/` also qualify specifically when `stop_wait = "off"`, `wip_concern = "steer"`, not immune, and the turn is normal zero-wait (`stop_wait_off`) ([ADR 0010](./adr/0010-default-live-concern-steering-ttl-and-low-effort.md)). On a wait timeout (`wait_timeout_allow`), only blockers may resume and unconfirmed concerns become cards.
-6. **Continue** only when: there is a trigger within budget, not in plan mode, auto-resume not suppressed, and `continuations_this_turn < max_continuations`. A continue stages a `StopContinue` `DeliveryAttempt` in `outbox/inflight/`, bumps `generation` (preempting in-flight reviews), and returns `{"decision":"continue","reason":…}`, which Antigravity injects directly as a system message.
-7. Otherwise mark the turn settled, move pending notes to cards, and allow. A review that finishes after the turn settled writes its notes straight to `cards/`.
+- **Async pause (`fullyIdle == false` on normal/empty termination)**: clears matching `AwaitingHostStop`, records scoped `NotFullyIdle`, and immediately calls `kick_reviewer_if_eligible` if `evaluate_schedule` indicates runnable work (bypassing `min_batch_steps` under `PriorityImmediate`).
+- **Duplicate original `Stop`**: never self-confirms an in-flight `AttemptOrigin::StopContinue` without post-anchor `DONE` `PLANNER_RESPONSE` evidence, and never registers a competing `FinalTarget`.
+- **Three-way decoupled normal `Stop` (`NO_TOOL_CALL`)**:
+  1. Check immediate zero-wait ready continuation first (blockers, verified final concerns, or ready same-turn concerns under `stop_wait = "off"` + `wip_concern = "steer"`, honoring per-item `remaining_wip_concerns`). A continue executes the **State-First 5-step atomic transaction** (`Staging` with `held_card_ids` → strict checked move to `inflight/` & `cards/` → atomic `persist_state` bumping `attempt.generation` and `state.generation` + rebinding surviving `T_{n-1}` `FinalTarget` → atomic `generation` barrier file; any failure through Step 4 reloads disk state, recovers items to `cards/`, and settles).
+  2. If `background_review_eligible` (`turn_substantive_tools > 0`, `review_pure_chat`, or `stop_wait != off && stop_wait_on == all`), idempotently upsert the current turn's `FinalTarget` (with `loop_seq`) into the two-slot window `[current-1, current]` before checking `exact_target_is_pending`.
+  3. **Zero-wait settlement** (`!synchronous_wait_eligible`): atomically persists `turn_settled = true`, `FinalTarget`, and strict checked pending→cards migration in one lock, then kicks the detached reviewer outside `state.lock`.
+  4. **Positive wait** (`synchronous_wait_eligible`, when `stop_wait` is `"<n>s"` or `"strict"` and `stop_wait_on` matches): persists `Pending FinalTarget` while keeping `turn_settled = false` and `pending/` candidates intact, kicks the reviewer, polls bounded by `min(stop_wait, Stop hook timeout − 5 s)`, exits immediately as `{}` without mutating newer turns if execution identity changes mid-wait, and on completion/timeout re-verifies exact target identity (`FinalStatus::Verified` for final-concern privilege; `Unverified` falls back to blocker-only) before continuing or settling ([ADR 0011](./adr/0011-event-driven-scheduling-two-slot-finals-and-wip-budget.md)).
 
 | `Stop` situation | `nit` | `concern` | `blocker` |
 |---|---|---|---|

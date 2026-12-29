@@ -139,6 +139,11 @@ pub trait AdvisorBackend: Send + Sync {
     fn caps(&self) -> BackendCaps;
     fn detect(&self, env: &HostEnv) -> Result<BackendInstall, String>;
     fn list_models(&self, env: &HostEnv) -> Result<Vec<ModelInfo>, String>;
+    /// Strictly read-only cached model catalog lookup (zero subprocesses, zero filesystem writes).
+    fn list_models_cached_only(&self, env: &HostEnv) -> Vec<ModelInfo> {
+        let _ = env;
+        Vec::new()
+    }
     fn current_defaults(&self, env: &HostEnv) -> Result<ModelPref, String>;
     fn review(&self, req: ReviewRequest<'_>) -> ReviewOutcome;
     fn end_session(&self, env: &HostEnv, handle: &SessionHandle);

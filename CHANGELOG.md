@@ -5,7 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-29
+
+### Added
+- **scheduling**: shared dual-mode four-tier `evaluate_schedule` (`MandatoryFinal`, `PriorityImmediate`, `StandardSubstantive` with edit-only reserve slots verified by page-local `PageFacts`, and `ReadOnlyObservation`), structured `AwaitingHostStop` to prevent speculative reviews on bare `PLANNER_RESPONSE` yields, and unified lock-holder handoff (`release_reviewer_lock_and_handoff` across daemon exits, `ctl ask`, `ctl reset`, and abandoned `ctl gc` deletions). See [ADR 0011](docs/adr/0011-event-driven-scheduling-two-slot-finals-and-wip-budget.md).
+- **final-targets**: two-slot chronological `FinalTarget` window (`[current-1, current]`, keyed with `loop_seq`) with canonical `read_batch_with_ceiling` byte horizons, strict online `AuthoritativeMode::LiveHost` final authorization, `ReopenedOrSuperseded` vs `AgeExpired` commit handling, bounded automatic drain in `ctl ask`, and post-settlement same-turn wake-up card rescue (`FlushKind::SettledWake`).
+- **config & budget**: added `max_wip_concerns_per_turn` (default `2`, workspace-capped) with per-item cumulative WIP concern charging and rewind restoration, opt-in `stop_wait_on = "file_edits"` (narrowing-only in workspace overlays, decoupled from background final review), provenance-aware card TTL (`card_ttl_turns = 0` disables expiry for all concern provenances), and severity-specific prior-turn delivery guidance with `turns_ago`.
+- **cli**: `ctl list` now ranks conversations with live unresolved `Blocker` cards first (before `--limit` truncation) with a `CARDS` column while keeping `--latest` chronological; `ctl status` renders separate `queued_cards` (Blocker-first), `inflight`, and `recent_delivered` sections using strictly read-only model cache lookup (zero subprocesses, zero disk writes on cold/stale caches).
+
+### Changed
+- **prompt & guard**: bumped `PROMPT_PROTOCOL_VERSION` to `3`, synchronized retraction vs update/replace rules across system and incremental prompts, added the External Waits Rule and four-branch `[delivery policy]` line, protected matched undelivered targets with `protected_ids` prior to downgrade/budget filtering, hardened raw semantic conflict vetoes (longest-extension case-sensitive `Path -> LineRangeSet`, explicit task/subagent handles, compact ordered comparison signatures, HTTP/compiler/exit/size/kv-threshold codes, anchor-gated telemetry-masked 3-gram channel), made `record_confirmed_delivered` `note_id`-independent, and suppressed standalone `Nit` injections at turn start.
+- **config**: removed unused product-side `notify_desktop` configuration while continuing to ignore legacy `notify_desktop` keys in existing TOML files and keeping Codex `notify = []` / Windows `CREATE_NO_WINDOW`.
+
+### Fixed
+- **transactions & rewinds**: hardened `Stop -> continue` with a State-First 5-step atomic transaction (`held_card_ids`, strict error-propagating directory enumeration, disk-reload pre-commit recovery, atomic `generation` barrier file self-healing, and non-self-confirmation of duplicate original `Stop` hooks); fixed positive `stop_wait` to pre-wait upsert `Pending FinalTarget` while keeping `turn_settled = false`; fixed out-of-order parallel rewinds (`12 -> 11 -> rewind(12)`) with segmented maximal contiguous dead ranges, physical `review_cursor.current_turn_seq` restoration, 96 KiB dead-range retention + `trusted_dead_range_floor_offset` digest clipping, and `session_epoch` decoupling so large rewinds reject in-flight new sessions while preserving surviving `ConfirmedDelivered` guard entries.
 
 ## [0.2.2] - 2026-12-26
 

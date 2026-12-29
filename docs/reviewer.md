@@ -8,23 +8,22 @@ The reviewer is a detached background process, `agy-advisor review --conv-id <id
 - **Lock order** is always `reviewer.lock → state.lock` (state lock timeout 500 ms). The reviewer never spawns processes or does heavy I/O while holding `state.lock`.
 - **Startup housekeeping**: record its PID, reap backend processes left over by a crashed predecessor, and end any backend session marked for cleanup.
 - **Idle exit**: when there is nothing to review it polls every 200 ms and exits after 8 idle ticks (about 1.6 s).
-- **No lost wake-ups**: after releasing `reviewer.lock`, the reviewer re-checks state. If new work or a pending final review appeared in the meantime, it loops back and tries to take the lock again (`double_check_reenter`). If a hook already spawned a fresh reviewer, the lock attempt fails and this process exits.
+- **Unified lock handoff**: every exclusive holder of `reviewer.lock` (daemon exits, `ctl ask`, `ctl reset` Phase 2, and `ctl gc` when abandoning deletion of a refreshed live conversation) releases via `release_reviewer_lock_and_handoff`, which compares a full `ExitSnapshot` after dropping `reviewer.lock` and always hands off any valid unserviced `Pending FinalTarget` even when exit and post-unlock snapshots are identical. Non-lock-holders (`PostInvocation`, `Stop`) use `kick_reviewer_if_eligible` ([ADR 0011](./adr/0011-event-driven-scheduling-two-slot-finals-and-wip-budget.md)).
 - **Failure backoff**: a failed backend call sleeps 1 s, then 3 s, so network blips are not counted three times in a row within milliseconds.
 - Panics are caught and written to both `reviewer.jsonl` and `global-error.jsonl`.
 
-## Batch selection
+## Batch selection and scheduling
 
-Each loop snapshots `(generation, branch_epoch, cursor_offset, cursor_version)` under `state.lock`, then reads from `review_cursor` to the last complete line outside the lock, skipping dead ranges ([ADR 0002](./adr/0002-dead-ranges-for-history-rewind.md)). The reviewer cursor is the single owner of `pending_async` (open background commands, subagents, and timers; [ADR 0009](./adr/0009-delivery-transactions-async-ownership-and-guard.md)). Before invoking the backend, the reviewer re-validates the snapshot and aborts with `stale_snapshot` if superseded.
+Each loop runs the shared four-tier `evaluate_schedule` policy ([src/reviewer.rs](../src/reviewer.rs)), reads from `review_cursor` up to the canonical byte horizon (`min(meta.byte_offset, earliest_pending_final.through_byte_offset)` when a `Pending FinalTarget` exists, else `meta.byte_offset`) via `read_batch_with_ceiling` (checking the byte ceiling before the 64 KiB soft cap), skips dead ranges ([ADR 0002](./adr/0002-dead-ranges-for-history-rewind.md)), and re-validates both the 4-field snapshot `(generation, branch_epoch, cursor_offset, cursor_version)` and page-local `PageFacts` under `state.lock` before invoking the backend. Automatic `BatchBoundary::Final` (`AuthoritativeMode::LiveHost`) strictly requires an exact matching `Pending FinalTarget` at `batch.end_offset == target.through_byte_offset` with `!batch.capped_mid_stream`.
 
-| Condition | Result |
-|---|---|
-| No meaningful steps and no final review needed | Advance the cursor over control/meta steps (only if `cursor_version` matches); idle tick. |
-| Final review needed (a `Stop` boundary for the current generation is not reviewed yet) | Always review, regardless of step count or per-turn cap. |
-| `classify_batch_boundary` returns `Final` | `boundary = final` (`final_batch`). |
-| Agent yielded while `pending_async` is non-empty or host signaled `NotFullyIdle` | `boundary = paused_awaiting_async` (treated as non-final; suppresses premature-completion warnings). |
-| Otherwise (`wip_batch`) | Stop if `review_mode = "agent-end"`, fewer than `min_batch_steps` meaningful steps (`min_batch_steps_not_met`), or `reviews_this_turn >= max_reviews_per_turn`. |
+| Tier / Condition | Cadence & Quota | Notes |
+|---|---|---|
+| `MandatoryFinal` (earliest `Pending FinalTarget` in 2-slot `[current-1, current]` window) | `dist ≥ 0`, `min_steps = 0`, exempt from `max_reviews_per_turn` and `last_review_trigger_inv` | Drains ordered 64 KiB prefixes first; `ctl ask` boundedly drains blocking targets before running a manual review. |
+| `PriorityImmediate` (page-local `ERROR_MESSAGE`, failed `GENERIC`, `SYSTEM` task completion / `sender=` report, or scoped `NotFullyIdle` pause) | `dist ≥ 0`, `min_steps = 1`, quota `< M` | Head-of-line prefix draining for later-page priority signals stays within ordinary quota `< M − R`. |
+| `StandardSubstantive` (page-local non-read-only or edit tool) | Ordinary `< M − R` at `dist ≥ I`; edit reserve `R = min(2, floor(M/4))` strictly requires page-local `has_edit` at `dist ≥ 2I` | Requires `meaningful_steps ≥ min_batch_steps`. |
+| `ReadOnlyObservation` (read-only steps only) | Ordinary `< M − R` at `dist ≥ 3I` | Requires `meaningful_steps ≥ min_batch_steps`. |
 
-Large batches are capped mid-stream (`capped_mid_stream`). The remainder is picked up by the next loop.
+All three cursor-advancement sites use `advance_review_cursor`, retaining `digest_scan_window(16 KiB) = 96 KiB` of `dead_ranges` behind the cursor; `build_tail_digest_from` clips strictly above `trusted_dead_range_floor_offset`.
 
 ## What the backend sees
 
@@ -52,8 +51,8 @@ All outbound text passes through `safety::scrub()` ([security.md](./security.md#
   - an optional context digest (on first attach, after rotation, and in ephemeral sessions) and an optional `ctl ask` focus;
   - the rendered steps;
   - `[undelivered deferred notes …]` (excluding inflight notes) with ids the reviewer may retract, plus `[currently inflight …]` notes already injected and awaiting execution confirmation;
-  - on final batches only, a bounded `git --no-optional-locks status --porcelain` with `redact_path_globs` redaction;
-  - a one-line **reply-contract reminder**, then the three-state boundary marker: `[in progress — more steps follow]`, `[paused — awaiting N background task(s)/subagent(s)/timer(s); NOT final]`, or `[final boundary — agent yielded]`.
+  - on current-turn final batches only (omitted for historical turns where `prepared_source_turn < state.human_turn_seq`), a bounded `git --no-optional-locks status --porcelain` with `redact_path_globs` redaction;
+  - a four-branch `[delivery policy]` line (`boundary`, `wip_concern`, `remaining_live_concerns` / `silence_ordinary_wip_concerns`, `max_notes`, `blockers_exempt=true`), followed by a one-line **reply-contract reminder**, then the three-state boundary marker.
 
 Resumed sessions carry the system prompt only in their first message, and the reminder line keeps the reply contract visible in every update.
 
@@ -81,7 +80,8 @@ Under `state.lock`, `apply_outcome` commits the result of each backend call:
 | `Succeeded`, but the generation changed meanwhile | Keep the new session, do not advance the cursor, and send a reconcile note next time ("your previous reply was not delivered; re-raise what still applies"). |
 | `Succeeded`, but the batch overlaps a newly dead branch | Keep the session, drop the notes, and advance the cursor only up to the dead range. |
 | `Succeeded`, but `Stop(fullyIdle = false)` intervened on an optimistic `Final` | Keep the session, drop the notes as `DiscardedAsyncPause`, leave `final_reviewed` unset, and send a reconcile note next time. |
-| `Succeeded` and valid | Apply `retract_ids` (excluding inflight ids) → output-only quarantine check → semantic emission guard (dedupe against `ConfirmedDelivered` and inflight; atomic write-before-unlink replacement for matched undelivered notes; budget) → write to `pending/` (or `cards/` if the turn settled or the batch belongs to a prior turn) → advance cursor (if `cursor_version` still matches) → mark final boundary reviewed if `Final` (skipped for `/advisor ask`) → check rotation. |
+| `Succeeded`, but an in-flight `FinalTarget` retired (`ReopenedOrSuperseded` vs `AgeExpired`) | On `ReopenedOrSuperseded` (e.g. `SettledWake` or continuation), discard all notes/retractions without advancing `review_cursor` and attach a reconcile note; on `AgeExpired` (advanced past `[current-1, current]`), advance the surviving cursor prefix and keep only Guard-admitted historical `blocker`s in `cards/` with zero retractions/replacements. |
+| `Succeeded` and valid | Compute `protected_ids` before downgrade/budget checks so `retract_ids` can never delete a protected `blocker` or truncated replacement → apply independent retractions scoped to `prepared_eligible ∩ live − protected − inflight` → output-only quarantine check (double quarantine taints `had_skipped_prefix` → `FinalStatus::Unverified`) → semantic emission guard (raw case-sensitive `Path → LineRangeSet`, task-handle, comparison-signature, typed-code vetoes + anchor-gated telemetry masking) → write to `pending/` or `cards/` with `NoteProvenance` → `advance_review_cursor` → mark `FinalSlot` `Verified` (unless `had_skipped_prefix`) → check rotation. |
 
 Every run appends one audit line to `advisor.jsonl`: model, effort, step range, boundary, tool calls, tokens, raw notes, and what happened to each note.
 
@@ -92,6 +92,6 @@ Every run appends one audit line to `advisor.jsonl`: model, effort, step range, 
   - estimated per-call input exceeds `min(rotate_input_tokens, 0.4 × context window)`;
   - the session reaches `rotate_max_reviews` reviews;
   - `SessionHandle.prompt_version` lags `PROMPT_PROTOCOL_VERSION` (`prompt_version_upgrade`, preserving `ConfirmedDelivered` guard entries);
-  - the reviewer was killed mid-flight, quarantine hit, or a rewind went back 6 or more already-reviewed steps;
+  - the reviewer was killed mid-flight, quarantine hit, or a rewind went back 6 or more already-reviewed steps (which bumps `session_epoch` to reject even first-time in-flight sessions while keeping `source_step < rewind_to_step` `ConfirmedDelivered` guard history intact);
   - the user ran `ctl reset`, or switched backend (or switched model or effort on a backend that cannot switch on resume).
 - Quarantine hits on 2 consecutive batches skip the batch so the reviewer cannot get stuck in a loop. Routine rotations preserve `ConfirmedDelivered` guard history ([ADR 0009](./adr/0009-delivery-transactions-async-ownership-and-guard.md)).

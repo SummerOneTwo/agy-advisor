@@ -104,6 +104,29 @@ pub fn resolve_for_backend(
     loaded_cfg: &LoadedConfig,
     state: &State,
 ) -> ResolvedModelSelection {
+    let catalog: Vec<ModelInfo> = backend.list_models(env).unwrap_or_default();
+    resolve_for_backend_with_catalog(backend, env, loaded_cfg, state, &catalog)
+}
+
+/// Strictly read-only model/effort resolution (zero subprocesses, zero filesystem writes).
+/// Used by `ctl status` so cold/stale model caches never spawn `codex debug models` or touch disk.
+pub fn resolve_for_backend_readonly(
+    backend: &dyn AdvisorBackend,
+    env: &HostEnv,
+    loaded_cfg: &LoadedConfig,
+    state: &State,
+) -> ResolvedModelSelection {
+    let catalog: Vec<ModelInfo> = backend.list_models_cached_only(env);
+    resolve_for_backend_with_catalog(backend, env, loaded_cfg, state, &catalog)
+}
+
+fn resolve_for_backend_with_catalog(
+    backend: &dyn AdvisorBackend,
+    env: &HostEnv,
+    loaded_cfg: &LoadedConfig,
+    state: &State,
+    catalog: &[ModelInfo],
+) -> ResolvedModelSelection {
     let bid = backend.id();
     let sess_pref = state.model_overrides.get(bid);
 
@@ -120,7 +143,6 @@ pub fn resolve_for_backend(
         .unwrap_or((None, None, None));
 
     let defaults = backend.current_defaults(env).unwrap_or_default();
-    let catalog: Vec<ModelInfo> = backend.list_models(env).unwrap_or_default();
 
     // Determine desired model + source + allow_unlisted (respecting explicit "inherit" override!)
     let (desired_model, model_source, allow_unlisted) =

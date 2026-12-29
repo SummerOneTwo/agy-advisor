@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::config::{
     Config, Severity, WipConcern, create_private_file_exclusive, ensure_private_dir,
 };
-use crate::state::{AttemptItem, State, now_ms};
+use crate::state::{AttemptItem, NoteProvenance, State, now_ms};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxNote {
@@ -26,6 +26,13 @@ pub struct OutboxNote {
     /// Human turn sequence where the reviewed steps originated (`None` for pre-v2 legacy cards).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_turn: Option<u64>,
+    /// Origin boundary provenance for cumulative WIP concern budgeting and card TTL.
+    #[serde(default)]
+    pub provenance: NoteProvenance,
+    /// True when `created_turn` was synthesized during legacy migration so the card is never
+    /// mistaken for a real same-turn card during `SettledWake` rescue.
+    #[serde(default)]
+    pub unknown_origin_turn: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +290,34 @@ impl Outbox {
         note_text: String,
         is_card: bool,
     ) -> OutboxNote {
+        let provenance = if created_turn.is_none() {
+            NoteProvenance::Legacy
+        } else {
+            NoteProvenance::WipOrPaused
+        };
+        Self::make_note_with_provenance(
+            state,
+            generation,
+            source_step,
+            created_turn,
+            provenance,
+            severity,
+            note_text,
+            is_card,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn make_note_with_provenance(
+        state: &mut State,
+        generation: u64,
+        source_step: i64,
+        created_turn: Option<u64>,
+        provenance: NoteProvenance,
+        severity: Severity,
+        note_text: String,
+        is_card: bool,
+    ) -> OutboxNote {
         state.outbox_seq = state.outbox_seq.saturating_add(1);
         let short_id = Uuid::new_v4().simple().to_string();
         let id = format!("n_{}", &short_id[..8]);
@@ -297,6 +332,8 @@ impl Outbox {
             created_at_ms: now_ms(),
             is_card,
             created_turn,
+            provenance,
+            unknown_origin_turn: created_turn.is_none(),
         }
     }
 
@@ -308,6 +345,63 @@ impl Outbox {
         let mut card = note.clone();
         card.is_card = true;
         self.write_note_atomic(&self.cards_dir, &card)
+    }
+
+    /// Strict directory enumeration for generation-closing migrations (`Stop -> continue`,
+    /// `ctl off`, `ctl reset`, zero-wait settlement). Propagates any per-entry IO, symlink,
+    /// or JSON decode failure instead of silently skipping unreadable note files.
+    fn read_dir_notes_strict(&self, dir: &Path) -> Result<Vec<SelectedNote>, String> {
+        if !self.verify_existing_dir_safe(dir)? {
+            return Ok(Vec::new());
+        }
+        let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+        let mut out = Vec::new();
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| format!("read_dir entry {}: {e}", dir.display()))?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            if path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with('.'))
+            {
+                continue;
+            }
+            let meta =
+                fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "refusing symlink or non-regular outbox file: {}",
+                    path.display()
+                ));
+            }
+            let text =
+                fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            let note = serde_json::from_str::<OutboxNote>(&text)
+                .map_err(|e| format!("decode {}: {e}", path.display()))?;
+            out.push(SelectedNote { note, path });
+        }
+        out.sort_by(|a, b| {
+            b.note
+                .source_step
+                .cmp(&a.note.source_step)
+                .then_with(|| b.note.severity.cmp(&a.note.severity))
+                .then_with(|| a.note.seq.cmp(&b.note.seq))
+        });
+        Ok(out)
+    }
+
+    pub fn list_pending_for_gen_close_checked(
+        &self,
+        generation: u64,
+    ) -> Result<Vec<SelectedNote>, String> {
+        Ok(self
+            .read_dir_notes_strict(&self.pending_dir)?
+            .into_iter()
+            .filter(|s| s.note.generation == generation)
+            .collect())
     }
 
     fn read_dir_notes_checked(&self, dir: &Path) -> Result<Vec<SelectedNote>, String> {
@@ -425,8 +519,8 @@ impl Outbox {
     }
 
     /// Select mid-turn notes: NEVER flush cards/; always include blockers (immune-exempt),
-    /// and include concerns only when `wip_concern == Steer` and not immune (capped at
-    /// `max_mid_turn_concerns.min(max_notes_per_update)`). NEVER includes `Nit`.
+    /// and include same-turn concerns only when `wip_concern == Steer`, not immune, and within
+    /// both single-update and cumulative per-turn WIP concern budgets. NEVER includes `Nit`.
     pub fn select_mid_turn(
         &self,
         generation: u64,
@@ -435,8 +529,10 @@ impl Outbox {
     ) -> Vec<SelectedNote> {
         let (sel, _) = select_mid_turn_candidates(
             self.list_pending(generation),
+            state.human_turn_seq,
             cfg.wip_concern,
             state.is_immune(cfg.immune_turns),
+            state.remaining_wip_concerns(cfg.max_wip_concerns_per_turn),
             cfg.max_mid_turn_concerns,
             cfg.max_notes_per_update,
         );
@@ -624,21 +720,57 @@ impl Outbox {
     /// Phase 2 commit: move items into `cards/` with `is_card = true`.
     /// Safe and idempotent even if an item is already inside `cards/`.
     pub fn move_to_cards(&self, items: &[SelectedNote]) {
+        let _ = self.move_to_cards_checked(items);
+    }
+
+    /// Strict error-propagating variant of `move_to_cards` used by generation-closing paths.
+    pub fn move_to_cards_checked(&self, items: &[SelectedNote]) -> Result<(), String> {
         if items.is_empty() {
-            return;
+            return Ok(());
         }
         for item in items {
-            if let Ok(dst) = self.write_note_atomic(
+            let dst = self.write_note_atomic(
                 &self.cards_dir,
                 &OutboxNote {
                     is_card: true,
                     ..item.note.clone()
                 },
-            ) && item.path != dst
-            {
-                let _ = self.remove_note_file_checked(&item.path);
+            )?;
+            if item.path != dst {
+                self.remove_note_file_checked(&item.path)?;
             }
         }
+        Ok(())
+    }
+
+    /// Idempotently ensure notes identified by `ids` are safely materialized in `cards/`
+    /// (cleaning any residual `pending/` or `inflight/` duplicates), propagating errors.
+    pub fn move_ids_to_cards_checked(&self, ids: &[String]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let cards = self.read_dir_notes_checked(&self.cards_dir)?;
+        let pending = self.read_dir_notes_checked(&self.pending_dir)?;
+        let inflight = self.read_dir_notes_checked(&self.inflight_dir)?;
+        for id in ids {
+            if cards.iter().any(|n| n.note.id == *id) {
+                self.remove_copies_by_id(&self.pending_dir, id)?;
+                self.remove_copies_by_id(&self.inflight_dir, id)?;
+                continue;
+            }
+            if let Some(src) = pending
+                .iter()
+                .chain(inflight.iter())
+                .find(|n| n.note.id == *id)
+            {
+                let mut card = src.note.clone();
+                card.is_card = true;
+                self.move_note_checked(src, &self.cards_dir, &card)?;
+                self.remove_copies_by_id(&self.pending_dir, id)?;
+                self.remove_copies_by_id(&self.inflight_dir, id)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn drop_files(&self, items: &[SelectedNote]) {
@@ -675,11 +807,13 @@ impl Outbox {
         Ok(written)
     }
 
-    /// Migrate any legacy pre-v2 cards (`created_turn == None`) to `Some(current_turn)` on disk,
-    /// then partition `cards` into `(live_cards, expired_cards)` by human turn age:
-    /// - `Nit`: expires when `current_turn - created_turn > 1`
-    /// - `Concern`: expires when `card_ttl_turns > 0 && current_turn - created_turn > card_ttl_turns`
+    /// Migrate any legacy pre-v2 cards (`created_turn == None`) to `Some(current_turn)` on disk
+    /// (marking `unknown_origin_turn = true` BEFORE writing the synthetic anchor), then partition
+    /// `cards` into `(live_cards, expired_cards)` by human turn age:
     /// - `Blocker`: never expires by turn TTL.
+    /// - `Concern`: when `card_ttl_turns == 0`, disabled for ALL provenances; when `card_ttl_turns > 0`,
+    ///   expires when `age_turns > 1` for `WipOrPaused` or `age_turns > card_ttl_turns` for `Final`/`Legacy`.
+    /// - `Nit`: expires when `age_turns > 1`.
     pub fn partition_expired_cards(
         &self,
         cards: Vec<SelectedNote>,
@@ -689,30 +823,22 @@ impl Outbox {
         let mut live = Vec::new();
         let mut expired = Vec::new();
         for mut item in cards {
-            let created = match item.note.created_turn {
-                Some(t) => t,
-                None => {
-                    // One-time migration for legacy cards without created_turn so they aren't exempt forever
-                    item.note.created_turn = Some(current_turn);
-                    if let Ok(new_path) = self.write_note_atomic(&self.cards_dir, &item.note) {
-                        if new_path != item.path {
-                            let _ = self.remove_note_file_checked(&item.path);
-                        }
-                        item.path = new_path;
+            if item.note.created_turn.is_none() {
+                // Mark synthetic origin BEFORE writing created_turn so SettledWake never mistakes
+                // a migrated legacy card for a real same-turn card.
+                item.note.unknown_origin_turn = true;
+                item.note.created_turn = Some(current_turn);
+                if let Ok(new_path) = self.write_note_atomic(&self.cards_dir, &item.note) {
+                    if new_path != item.path {
+                        let _ = self.remove_note_file_checked(&item.path);
                     }
-                    current_turn
+                    item.path = new_path;
                 }
-            };
-            let age_turns = current_turn.saturating_sub(created);
-            let is_expired = match item.note.severity {
-                Severity::Blocker => false,
-                Severity::Concern => card_ttl_turns > 0 && age_turns > card_ttl_turns,
-                Severity::Nit => age_turns > 1,
-            };
-            if is_expired {
-                expired.push(item);
-            } else {
+            }
+            if is_card_live_readonly(&item.note, current_turn, card_ttl_turns) {
                 live.push(item);
+            } else {
+                expired.push(item);
             }
         }
         (live, expired)
@@ -776,9 +902,36 @@ impl Outbox {
     }
 }
 
+/// Pure read-only card liveness check (zero disk writes; shared by `partition_expired_cards`
+/// and read-only CLI inspection in `ctl list` / `ctl status`).
+pub fn is_card_live_readonly(note: &OutboxNote, current_turn: u64, card_ttl_turns: u64) -> bool {
+    match note.severity {
+        Severity::Blocker => true,
+        Severity::Concern => {
+            if card_ttl_turns == 0 {
+                return true;
+            }
+            let Some(created) = note.created_turn else {
+                return true;
+            };
+            let age_turns = current_turn.saturating_sub(created);
+            let ttl = match note.provenance {
+                NoteProvenance::WipOrPaused => 1,
+                NoteProvenance::Final | NoteProvenance::Legacy => card_ttl_turns,
+            };
+            age_turns <= ttl
+        }
+        Severity::Nit => match note.created_turn {
+            None => true,
+            Some(created) => current_turn.saturating_sub(created) <= 1,
+        },
+    }
+}
+
 /// Pure unified turn-start selector (shared by production hooks and unit tests):
 /// combines live (TTL-filtered, non-invalidated) cards with live pending blockers, strictly
-/// prioritizing `Blocker > Concern > Nit` so `Nit` only piggybacks after higher-severity items.
+/// prioritizing `Blocker > Concern > Nit` so `Nit` ONLY piggybacks onto higher-severity notes
+/// and is NEVER injected standalone.
 pub fn select_turn_start_candidates(
     mut live_cards: Vec<SelectedNote>,
     live_pending: Vec<SelectedNote>,
@@ -789,69 +942,235 @@ pub fn select_turn_start_candidates(
             live_cards.push(p);
         }
     }
-    split_by_budget(live_cards, max_non_blockers)
+    let (selected, mut overflow) = split_by_budget(live_cards, max_non_blockers);
+    if !selected.is_empty() && selected.iter().all(|s| s.note.severity == Severity::Nit) {
+        overflow.extend(selected);
+        return (Vec::new(), overflow);
+    }
+    (selected, overflow)
 }
 
 /// Pure unified mid-turn selector (shared by production hooks and unit tests):
-/// - `Blocker`: always eligible (exempt from immunity and non-blocker cap).
-/// - `Concern`: eligible when `wip_concern == Steer && !immune`, capped at
-///   `max_mid_turn_concerns.min(max_notes_per_update)`.
+/// - `Blocker`: always eligible (exempt from immunity, turn scope, and non-blocker caps).
+/// - `Concern`: eligible when `!immune`, `wip_concern == Steer`, within single-update cap,
+///   same-turn real origin for non-`Final` provenance, and per-item `remaining_wip_concerns > 0`.
 /// - `Nit`: NEVER eligible mid-turn.
 pub fn select_mid_turn_candidates(
-    live_pending: Vec<SelectedNote>,
+    mut live_pending: Vec<SelectedNote>,
+    current_human_turn: u64,
     wip_concern: WipConcern,
     immune: bool,
+    remaining_wip_concerns: usize,
     max_mid_turn_concerns: usize,
     max_notes_per_update: usize,
 ) -> (Vec<SelectedNote>, &'static str) {
-    let has_live_concern = live_pending
-        .iter()
-        .any(|s| s.note.severity == Severity::Concern);
     let has_any_live = !live_pending.is_empty();
-    let eligible: Vec<SelectedNote> = live_pending
-        .into_iter()
-        .filter(|s| {
-            s.note.severity == Severity::Blocker
-                || (s.note.severity == Severity::Concern
-                    && wip_concern == WipConcern::Steer
-                    && !immune)
-        })
-        .collect();
+    let has_same_turn_concern = live_pending.iter().any(|s| {
+        s.note.severity == Severity::Concern
+            && (s.note.provenance == NoteProvenance::Final
+                || (!s.note.unknown_origin_turn && s.note.created_turn == Some(current_human_turn)))
+    });
+    let has_same_turn_wip_concern = live_pending.iter().any(|s| {
+        s.note.severity == Severity::Concern
+            && s.note.provenance != NoteProvenance::Final
+            && !s.note.unknown_origin_turn
+            && s.note.created_turn == Some(current_human_turn)
+    });
+
+    live_pending.sort_by(|a, b| {
+        b.note
+            .severity
+            .cmp(&a.note.severity)
+            .then_with(|| {
+                (b.note.provenance == NoteProvenance::Final)
+                    .cmp(&(a.note.provenance == NoteProvenance::Final))
+            })
+            .then_with(|| b.note.source_step.cmp(&a.note.source_step))
+            .then_with(|| a.note.seq.cmp(&b.note.seq))
+    });
+
     let cap = max_mid_turn_concerns.min(max_notes_per_update);
-    let (sel, _ovf) = split_by_budget(eligible, cap);
+    let mut sel = Vec::new();
+    let mut non_blockers_taken = 0usize;
+    let mut wip_rem = remaining_wip_concerns;
+
+    for item in live_pending {
+        match item.note.severity {
+            Severity::Blocker => sel.push(item),
+            Severity::Concern => {
+                if wip_concern != WipConcern::Steer || immune || non_blockers_taken >= cap {
+                    continue;
+                }
+                if item.note.provenance == NoteProvenance::Final {
+                    non_blockers_taken += 1;
+                    sel.push(item);
+                } else if !item.note.unknown_origin_turn
+                    && item.note.created_turn == Some(current_human_turn)
+                    && wip_rem > 0
+                {
+                    wip_rem -= 1;
+                    non_blockers_taken += 1;
+                    sel.push(item);
+                }
+            }
+            Severity::Nit => {}
+        }
+    }
+
     let reason = if !sel.is_empty() {
         "delivered"
     } else if !has_any_live {
         "outbox_empty"
-    } else if wip_concern == WipConcern::Steer && immune && has_live_concern {
+    } else if wip_concern == WipConcern::Steer && immune && has_same_turn_concern {
         "immune_active"
+    } else if wip_concern == WipConcern::Steer
+        && !immune
+        && remaining_wip_concerns == 0
+        && has_same_turn_wip_concern
+    {
+        "wip_concern_budget_exhausted"
     } else {
         "mid_turn_deferred"
     };
     (sel, reason)
 }
 
+/// Pure selector for post-settlement same-turn wake-up card rescue (`FlushKind::SettledWake`):
+/// - Rescues ALL live `Blocker` notes (cards + pending, exempt from all caps/immunity/turn scope).
+/// - Rescues real same-turn (`!unknown_origin_turn && created_turn == Some(current_human_turn)`)
+///   `Concern` notes: `Final` provenance is exempt from `wip_concern`/WIP cap (still counts toward
+///   `max_notes_per_update`); non-`Final` provenance obeys `wip_concern == Steer`, `!immune`, and
+///   per-item `remaining_wip_concerns` countdown.
+/// - NEVER injects `Nit`.
+pub fn select_settled_wake_candidates(
+    live_cards: Vec<SelectedNote>,
+    live_pending: Vec<SelectedNote>,
+    current_human_turn: u64,
+    wip_concern: WipConcern,
+    immune: bool,
+    remaining_wip_concerns: usize,
+    max_notes_per_update: usize,
+) -> (Vec<SelectedNote>, &'static str) {
+    let mut seen = BTreeSet::new();
+    let mut pool = Vec::new();
+    for item in live_pending.into_iter().chain(live_cards) {
+        if seen.insert(item.note.id.clone()) {
+            pool.push(item);
+        }
+    }
+    let has_any = !pool.is_empty();
+    pool.sort_by(|a, b| {
+        b.note
+            .severity
+            .cmp(&a.note.severity)
+            .then_with(|| {
+                (b.note.provenance == NoteProvenance::Final)
+                    .cmp(&(a.note.provenance == NoteProvenance::Final))
+            })
+            .then_with(|| b.note.source_step.cmp(&a.note.source_step))
+            .then_with(|| a.note.seq.cmp(&b.note.seq))
+    });
+
+    let mut sel = Vec::new();
+    let mut non_blockers_taken = 0usize;
+    let mut wip_rem = remaining_wip_concerns;
+
+    for item in pool {
+        match item.note.severity {
+            Severity::Blocker => sel.push(item),
+            Severity::Concern => {
+                if item.note.unknown_origin_turn
+                    || item.note.created_turn != Some(current_human_turn)
+                    || non_blockers_taken >= max_notes_per_update
+                {
+                    continue;
+                }
+                if item.note.provenance == NoteProvenance::Final {
+                    non_blockers_taken += 1;
+                    sel.push(item);
+                } else if wip_concern == WipConcern::Steer && !immune && wip_rem > 0 {
+                    wip_rem -= 1;
+                    non_blockers_taken += 1;
+                    sel.push(item);
+                }
+            }
+            Severity::Nit => {}
+        }
+    }
+
+    let reason = if !sel.is_empty() {
+        "delivered"
+    } else if !has_any {
+        "outbox_empty"
+    } else {
+        "settled_wake_deferred"
+    };
+    (sel, reason)
+}
+
 /// Pure unified Stop-continue selector (shared by production hooks and unit tests):
 /// - `Severity::Nit` NEVER triggers or piggybacks onto `Stop` `continue`; always held for `turn_start` cards.
-/// - `Severity::Blocker` is always sendable.
-/// - `Severity::Concern` is sendable when `!immune && (done || allow_ready_concern_continue)`.
-/// - Computes `split_by_budget` FIRST and derives `has_trigger` strictly from the actually selected
-///   batch so `max_notes_per_update == 0` can never emit an empty `continue` (B9).
+/// - `Severity::Blocker` is always sendable (exempt from immunity, turn scope, and budget caps).
+/// - `Severity::Concern`:
+///   - `NoteProvenance::Final`: sendable when `!immune && (done || allow_ready_concern_continue)`
+///     and `non_blockers_taken < cfg.max_notes_per_update` (does NOT consume `remaining_wip_concerns`).
+///   - Non-`Final`: additionally requires `!unknown_origin_turn && created_turn == Some(current_human_turn)`
+///     and decrements `remaining_wip_concerns` per selected item.
+/// - Derives `has_trigger` strictly from the actually selected batch so `max_notes_per_update == 0`
+///   can never emit an empty `continue`.
 pub fn select_stop_continue_candidates(
-    pending: Vec<SelectedNote>,
+    mut pending: Vec<SelectedNote>,
     cfg: &Config,
+    current_human_turn: u64,
     done: bool,
     immune: bool,
     allow_ready_concern_continue: bool,
+    remaining_wip_concerns: usize,
 ) -> (Vec<SelectedNote>, Vec<SelectedNote>, bool) {
-    let (sendable, mut hold_for_cards): (Vec<_>, Vec<_>) =
-        pending.into_iter().partition(|n| match n.note.severity {
-            Severity::Blocker => true,
-            Severity::Concern => !immune && (done || allow_ready_concern_continue),
-            Severity::Nit => false,
-        });
-    let (selected, overflow) = split_by_budget(sendable, cfg.max_notes_per_update);
-    hold_for_cards.extend(overflow);
+    pending.sort_by(|a, b| {
+        b.note
+            .severity
+            .cmp(&a.note.severity)
+            .then_with(|| {
+                (b.note.provenance == NoteProvenance::Final)
+                    .cmp(&(a.note.provenance == NoteProvenance::Final))
+            })
+            .then_with(|| b.note.source_step.cmp(&a.note.source_step))
+            .then_with(|| a.note.seq.cmp(&b.note.seq))
+    });
+
+    let mut selected = Vec::new();
+    let mut hold_for_cards = Vec::new();
+    let mut non_blockers_taken = 0usize;
+    let mut wip_rem = remaining_wip_concerns;
+    let concern_gate = !immune && (done || allow_ready_concern_continue);
+
+    for item in pending {
+        match item.note.severity {
+            Severity::Blocker => selected.push(item),
+            Severity::Concern => {
+                if !concern_gate || non_blockers_taken >= cfg.max_notes_per_update {
+                    hold_for_cards.push(item);
+                    continue;
+                }
+                if item.note.provenance == NoteProvenance::Final {
+                    non_blockers_taken += 1;
+                    selected.push(item);
+                } else if !item.note.unknown_origin_turn
+                    && item.note.created_turn == Some(current_human_turn)
+                    && wip_rem > 0
+                {
+                    wip_rem -= 1;
+                    non_blockers_taken += 1;
+                    selected.push(item);
+                } else {
+                    hold_for_cards.push(item);
+                }
+            }
+            Severity::Nit => hold_for_cards.push(item),
+        }
+    }
+
     let effective_min_trigger = cfg.continue_severity.max(Severity::Concern);
     let has_trigger = selected
         .iter()
@@ -1022,12 +1341,13 @@ mod tests {
         ob.ensure_dirs().unwrap();
         let mut st = State::default();
 
-        // Turn 0 legitimate concern (step 150!) vs legacy card (None) vs Turn 1 nit & blocker
-        let c_t0 = Outbox::make_note_for_turn(
+        // Turn 0 legitimate final concern (step 150!) vs legacy card (None) vs Turn 1 nit & blocker
+        let c_t0 = Outbox::make_note_with_provenance(
             &mut st,
             0,
             150,
             Some(0),
+            NoteProvenance::Final,
             Severity::Concern,
             "Long turn-0 refactor concern".into(),
             true,
@@ -1114,7 +1434,7 @@ mod tests {
             ..Config::default()
         };
         let (sel, held, trig) =
-            select_stop_continue_candidates(ob.list_pending(0), &cfg, true, false, false);
+            select_stop_continue_candidates(ob.list_pending(0), &cfg, 0, true, false, false, 2);
         assert!(trig);
         assert_eq!(sel.len(), 1);
         assert_eq!(sel[0].note.severity, Severity::Concern);
@@ -1124,7 +1444,7 @@ mod tests {
         // With max_notes_per_update = 0 and only Concern+Nit, selected is empty -> has_trigger MUST be false!
         cfg.max_notes_per_update = 0;
         let (sel0, held0, trig0) =
-            select_stop_continue_candidates(ob.list_pending(0), &cfg, true, false, true);
+            select_stop_continue_candidates(ob.list_pending(0), &cfg, 0, true, false, true, 2);
         assert!(sel0.is_empty());
         assert!(!trig0);
         assert_eq!(held0.len(), 2);
@@ -1167,6 +1487,161 @@ mod tests {
         assert_eq!(
             mode, 0o755,
             "symlink target directory permissions MUST NOT be modified"
+        );
+    }
+
+    #[test]
+    fn standalone_nit_suppressed_card_ttl_zero_provenance_and_settled_wake_per_item_cap() {
+        let tmp = TempDir::new().unwrap();
+        let ob = Outbox::new(tmp.path());
+        ob.ensure_dirs().unwrap();
+        let mut st = State {
+            human_turn_seq: 5,
+            ..State::default()
+        };
+
+        // 1. Standalone Nit card at HumanStart MUST NOT be selected (zero standalone Nit injection!)
+        let nit_only = Outbox::make_note_with_provenance(
+            &mut st,
+            0,
+            10,
+            Some(5),
+            NoteProvenance::Final,
+            Severity::Nit,
+            "Minor style nit".into(),
+            true,
+        );
+        ob.enqueue_card(&nit_only).unwrap();
+        let (sel_nit, ovf_nit) = select_turn_start_candidates(ob.list_cards(), Vec::new(), 4);
+        assert!(sel_nit.is_empty(), "standalone Nit must never inject");
+        assert_eq!(ovf_nit.len(), 1);
+
+        // 2. card_ttl_turns = 0 disables expiry for ALL Concern provenances (WipOrPaused, Final, Legacy)
+        let wip_c = Outbox::make_note_with_provenance(
+            &mut st,
+            0,
+            11,
+            Some(1),
+            NoteProvenance::WipOrPaused,
+            Severity::Concern,
+            "Wip concern".into(),
+            true,
+        );
+        let fin_c = Outbox::make_note_with_provenance(
+            &mut st,
+            0,
+            12,
+            Some(1),
+            NoteProvenance::Final,
+            Severity::Concern,
+            "Final concern".into(),
+            true,
+        );
+        assert!(is_card_live_readonly(&wip_c, 10, 0));
+        assert!(is_card_live_readonly(&fin_c, 10, 0));
+        // With card_ttl_turns = 2: WipOrPaused expires at age > 1 (age 2), Final lives at age 2 and expires at age 3!
+        assert!(is_card_live_readonly(&wip_c, 2, 2));
+        assert!(!is_card_live_readonly(&wip_c, 3, 2));
+        assert!(is_card_live_readonly(&fin_c, 3, 2));
+        assert!(!is_card_live_readonly(&fin_c, 4, 2));
+
+        // 3. Legacy card migration sets unknown_origin_turn = true BEFORE synthetic created_turn,
+        //    so SettledWake will NOT mistake it for a real same-turn card!
+        let legacy_c = Outbox::make_note_for_turn(
+            &mut st,
+            0,
+            2,
+            None,
+            Severity::Concern,
+            "Legacy card".into(),
+            true,
+        );
+        ob.enqueue_card(&legacy_c).unwrap();
+        let (live_after_mig, _) = ob.partition_expired_cards(ob.list_cards(), 5, 2);
+        let mig = live_after_mig
+            .iter()
+            .find(|c| c.note.id == legacy_c.id)
+            .unwrap();
+        assert!(mig.note.unknown_origin_turn);
+        assert_eq!(mig.note.created_turn, Some(5));
+
+        // 4. SettledWake with remaining_wip_concerns = 1 strictly admits 1 WIP concern (not 2),
+        //    plus any same-turn Final concern and any Blocker, while skipping legacy unknown_origin_turn!
+        let wip1 = Outbox::make_note_with_provenance(
+            &mut st,
+            0,
+            20,
+            Some(5),
+            NoteProvenance::WipOrPaused,
+            Severity::Concern,
+            "Same-turn WIP #1".into(),
+            true,
+        );
+        let wip2 = Outbox::make_note_with_provenance(
+            &mut st,
+            0,
+            21,
+            Some(5),
+            NoteProvenance::WipOrPaused,
+            Severity::Concern,
+            "Same-turn WIP #2".into(),
+            true,
+        );
+        let final_same = Outbox::make_note_with_provenance(
+            &mut st,
+            0,
+            22,
+            Some(5),
+            NoteProvenance::Final,
+            Severity::Concern,
+            "Same-turn Final".into(),
+            true,
+        );
+        let old_blocker = Outbox::make_note_with_provenance(
+            &mut st,
+            0,
+            1,
+            Some(2),
+            NoteProvenance::Final,
+            Severity::Blocker,
+            "Prior-turn blocker".into(),
+            true,
+        );
+        ob.enqueue_card(&wip1).unwrap();
+        ob.enqueue_card(&wip2).unwrap();
+        ob.enqueue_card(&final_same).unwrap();
+        ob.enqueue_card(&old_blocker).unwrap();
+
+        let (wake_sel, _) = select_settled_wake_candidates(
+            ob.list_cards(),
+            Vec::new(),
+            5,
+            WipConcern::Steer,
+            false,
+            1,
+            4,
+        );
+        let ids: BTreeSet<String> = wake_sel.iter().map(|s| s.note.id.clone()).collect();
+        assert!(ids.contains(&old_blocker.id), "prior-turn blocker rescued");
+        assert!(
+            ids.contains(&final_same.id),
+            "same-turn Final concern rescued"
+        );
+        assert!(
+            !ids.contains(&legacy_c.id),
+            "unknown_origin_turn legacy card MUST NOT masquerade as same-turn card"
+        );
+        assert!(
+            !ids.contains(&nit_only.id),
+            "Nit never rescued on SettledWake"
+        );
+        let wip_selected_count = wake_sel
+            .iter()
+            .filter(|s| s.note.id == wip1.id || s.note.id == wip2.id)
+            .count();
+        assert_eq!(
+            wip_selected_count, 1,
+            "remaining_wip_concerns == 1 must admit strictly 1 WIP concern"
         );
     }
 }

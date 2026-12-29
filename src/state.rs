@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -140,6 +140,8 @@ pub enum HostAsyncKind {
 pub struct HostAsyncSignal {
     pub seq: u64,
     pub kind: HostAsyncKind,
+    #[serde(default)]
+    pub generation: u64,
     pub branch_epoch: u64,
     pub human_turn_seq: u64,
     pub transcript_offset: u64,
@@ -150,11 +152,138 @@ impl Default for HostAsyncSignal {
         Self {
             seq: 0,
             kind: HostAsyncKind::IdleConfirmed,
+            generation: 0,
             branch_epoch: 0,
             human_turn_seq: 0,
             transcript_offset: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteProvenance {
+    #[default]
+    Legacy,
+    WipOrPaused,
+    Final,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlushKind {
+    HumanStart,
+    SettledWake,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PendingFlush {
+    pub kind: FlushKind,
+    pub turn_seq: u64,
+    pub loop_seq: u64,
+}
+
+impl Default for PendingFlush {
+    fn default() -> Self {
+        Self {
+            kind: FlushKind::HumanStart,
+            turn_seq: 0,
+            loop_seq: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WipConcernCharge {
+    pub note_id: String,
+    pub human_turn_seq: u64,
+    pub source_step: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FinalTarget {
+    pub generation: u64,
+    pub branch_epoch: u64,
+    pub human_turn_seq: u64,
+    pub loop_seq: u64,
+    pub through_byte_offset: u64,
+    pub through_step: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinalStatus {
+    #[default]
+    Pending,
+    Verified,
+    Unverified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FinalSlot {
+    pub target: FinalTarget,
+    pub status: FinalStatus,
+    pub had_skipped_prefix: bool,
+}
+
+impl Default for FinalSlot {
+    fn default() -> Self {
+        Self {
+            target: FinalTarget::default(),
+            status: FinalStatus::Pending,
+            had_skipped_prefix: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetiredFinalReason {
+    ReopenedOrSuperseded,
+    AgeExpired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredFinalRecord {
+    pub target: FinalTarget,
+    pub reason: RetiredFinalReason,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewSignals {
+    pub last_substantive_end: u64,
+    pub last_non_read_only_end: u64,
+    pub last_edit_end: u64,
+    pub last_priority_end: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AwaitingHostStop {
+    pub generation: u64,
+    pub branch_epoch: u64,
+    pub human_turn_seq: u64,
+    pub loop_seq: u64,
+    pub through_byte_offset: u64,
+    pub step: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StepMeta {
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub human_turn_seq: u64,
+    pub substantive_tool_count: u32,
+    pub is_substantive: bool,
+    pub is_non_read_only: bool,
+    pub is_edit: bool,
+    pub is_priority: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,6 +478,10 @@ pub struct AttemptItem {
     pub source_step: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_turn: Option<u64>,
+    #[serde(default)]
+    pub provenance: NoteProvenance,
+    #[serde(default)]
+    pub unknown_origin_turn: bool,
     pub norm_key: String,
     pub raw_excerpt: String,
     pub invalidated_by_rewind: bool,
@@ -362,6 +495,8 @@ impl Default for AttemptItem {
             severity: Severity::Concern,
             source_step: 0,
             created_turn: None,
+            provenance: NoteProvenance::Legacy,
+            unknown_origin_turn: false,
             norm_key: String::new(),
             raw_excerpt: String::new(),
             invalidated_by_rewind: false,
@@ -387,6 +522,8 @@ pub struct DeliveryAttempt {
     pub immune_eligible: bool,
     pub immune_inv: u64,
     pub items: Vec<AttemptItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_card_ids: Vec<String>,
     pub receipts_recorded: bool,
     pub guard_recorded: bool,
 }
@@ -499,6 +636,14 @@ pub struct State {
     pub branch_max_step: i64,
     pub branch_epoch: u64,
     pub step_offsets: BTreeMap<i64, u64>,
+    #[serde(default)]
+    pub step_meta: BTreeMap<i64, StepMeta>,
+    #[serde(default)]
+    pub step_offsets_floor_step: i64,
+    #[serde(default)]
+    pub trusted_dead_range_floor_offset: u64,
+    #[serde(default)]
+    pub trusted_floor_initialized: bool,
     pub dead_ranges: Vec<ByteRange>,
     pub user_turn_steps: Vec<i64>,
     pub pre_counted_user_hash: Option<String>,
@@ -507,11 +652,25 @@ pub struct State {
     pub two_phase_plan_mode: bool,
     pub turn_substantive_tools: u32,
     pub turn_has_mutations: bool,
+    #[serde(default)]
+    pub turn_first_substantive_step: Option<i64>,
+    #[serde(default)]
+    pub turn_first_mutation_step: Option<i64>,
+    #[serde(default)]
+    pub turn_first_edit_step: Option<i64>,
     pub transcript_size: u64,
+    /// Legacy pre-v0.3 boolean flush marker; migrated to `pending_flush` in `migrate_legacy`.
+    #[serde(default)]
     pub pending_card_flush: bool,
+    #[serde(default)]
+    pub pending_flush: Option<PendingFlush>,
     pub rewind: Option<Rewind>,
     pub needs_context_digest: bool,
     pub needs_guard_reset: bool,
+    /// Monotonically incremented when large rewinds or resets invalidate any in-flight backend
+    /// session independently of `guard.json` history preservation.
+    #[serde(default)]
+    pub session_epoch: u64,
 
     pub human_turn_seq: u64,
     pub loop_seq: u64,
@@ -527,10 +686,31 @@ pub struct State {
     pub continuations_this_turn: u32,
     pub auto_resume_suppressed: bool,
     pub immune_start_inv: Option<u64>,
+    #[serde(default)]
+    pub immune_generation: Option<u64>,
+    #[serde(default)]
+    pub immune_branch_epoch: Option<u64>,
+    #[serde(default)]
+    pub immune_turn_seq: Option<u64>,
+    #[serde(default)]
+    pub wip_concern_charges: Vec<WipConcernCharge>,
     pub turn_settled: bool,
     pub generation: u64,
+    /// Legacy pre-v0.3 single final boundary; migrated to `final_targets` in `migrate_legacy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_boundary: Option<Boundary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_reviewed: Option<Boundary>,
+    #[serde(default)]
+    pub final_targets: Vec<FinalSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_retired_final: Option<RetiredFinalRecord>,
+    #[serde(default)]
+    pub signals: ReviewSignals,
+    #[serde(default)]
+    pub signals_need_rescan: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_host_stop: Option<AwaitingHostStop>,
     pub last_reviewed_was_wip: bool,
     pub host_async_seq: u64,
     pub host_async_signal: Option<HostAsyncSignal>,
@@ -566,6 +746,10 @@ impl Default for State {
             branch_max_step: -1,
             branch_epoch: 0,
             step_offsets: BTreeMap::new(),
+            step_meta: BTreeMap::new(),
+            step_offsets_floor_step: 0,
+            trusted_dead_range_floor_offset: 0,
+            trusted_floor_initialized: true,
             dead_ranges: Vec::new(),
             user_turn_steps: Vec::new(),
             pre_counted_user_hash: None,
@@ -574,11 +758,16 @@ impl Default for State {
             two_phase_plan_mode: false,
             turn_substantive_tools: 0,
             turn_has_mutations: false,
+            turn_first_substantive_step: None,
+            turn_first_mutation_step: None,
+            turn_first_edit_step: None,
             transcript_size: 0,
             pending_card_flush: false,
+            pending_flush: None,
             rewind: None,
             needs_context_digest: false,
             needs_guard_reset: false,
+            session_epoch: 0,
             human_turn_seq: 0,
             loop_seq: 0,
             invocation_count: 0,
@@ -592,10 +781,19 @@ impl Default for State {
             continuations_this_turn: 0,
             auto_resume_suppressed: false,
             immune_start_inv: None,
+            immune_generation: None,
+            immune_branch_epoch: None,
+            immune_turn_seq: None,
+            wip_concern_charges: Vec::new(),
             turn_settled: false,
             generation: 0,
             final_boundary: None,
             final_reviewed: None,
+            final_targets: Vec::new(),
+            last_retired_final: None,
+            signals: ReviewSignals::default(),
+            signals_need_rescan: false,
+            awaiting_host_stop: None,
             last_reviewed_was_wip: false,
             host_async_seq: 0,
             host_async_signal: None,
@@ -632,9 +830,385 @@ impl State {
     }
 
     pub fn is_final_review_done(&self, fb: Boundary) -> bool {
-        self.final_reviewed.is_some_and(|fr| {
+        self.final_targets.iter().any(|slot| {
+            slot.status == FinalStatus::Verified
+                && slot.target.generation == fb.generation
+                && slot.target.through_byte_offset >= fb.transcript_size
+        }) || self.final_reviewed.is_some_and(|fr| {
             fr.generation == fb.generation && fr.transcript_size >= fb.transcript_size
         })
+    }
+
+    /// Upgrade pre-v0.3 `state.json` fields (`pending_card_flush`, `final_boundary`,
+    /// `final_reviewed`, uninitialized `trusted_dead_range_floor_offset`) conservatively on load.
+    pub fn migrate_legacy(&mut self) {
+        if self.pending_card_flush {
+            if self.pending_flush.is_none() {
+                self.pending_flush = Some(PendingFlush {
+                    kind: FlushKind::HumanStart,
+                    turn_seq: self.human_turn_seq,
+                    loop_seq: self.loop_seq,
+                });
+            }
+            self.pending_card_flush = false;
+        }
+
+        if self.final_targets.is_empty()
+            && let Some(fb) = self.final_boundary.take()
+        {
+            let max_off = self.transcript_size.max(self.meta.byte_offset);
+            if fb.generation == self.generation && fb.transcript_size <= max_off {
+                let status = if self.final_reviewed.is_some_and(|fr| {
+                    fr.generation == fb.generation && fr.transcript_size >= fb.transcript_size
+                }) {
+                    FinalStatus::Verified
+                } else if self.final_reviewed.is_some() {
+                    FinalStatus::Unverified
+                } else {
+                    FinalStatus::Pending
+                };
+                self.final_targets.push(FinalSlot {
+                    target: FinalTarget {
+                        generation: fb.generation,
+                        branch_epoch: self.branch_epoch,
+                        human_turn_seq: self.human_turn_seq,
+                        loop_seq: self.loop_seq,
+                        through_byte_offset: fb.transcript_size,
+                        through_step: self.branch_max_step.max(0),
+                    },
+                    status,
+                    had_skipped_prefix: false,
+                });
+            }
+            self.final_reviewed = None;
+        }
+
+        if !self.trusted_floor_initialized {
+            if self.meta.byte_offset > 0 || self.review_cursor.byte_offset > 0 {
+                self.trusted_dead_range_floor_offset =
+                    self.review_cursor.byte_offset.max(self.meta.byte_offset);
+            }
+            self.trusted_floor_initialized = true;
+        }
+    }
+
+    pub fn earliest_pending_final(&self) -> Option<&FinalSlot> {
+        self.final_targets
+            .iter()
+            .filter(|s| s.status == FinalStatus::Pending && s.target.generation == self.generation)
+            .min_by_key(|s| (s.target.through_byte_offset, s.target.human_turn_seq))
+    }
+
+    pub fn find_final_slot(&self, target: FinalTarget) -> Option<&FinalSlot> {
+        self.final_targets.iter().find(|s| s.target == target)
+    }
+
+    pub fn find_final_slot_mut(&mut self, target: FinalTarget) -> Option<&mut FinalSlot> {
+        self.final_targets.iter_mut().find(|s| s.target == target)
+    }
+
+    /// Idempotently upsert `target` into the 2-slot sliding window `[current-1, current]`.
+    /// Duplicate identical targets preserve their existing status; a newer `loop_seq` or larger
+    /// offset for the same human turn supersedes the prior slot (`ReopenedOrSuperseded`).
+    pub fn upsert_final_target(&mut self, target: FinalTarget) -> FinalSlot {
+        if let Some(existing) = self
+            .final_targets
+            .iter()
+            .find(|s| s.target == target)
+            .copied()
+        {
+            return existing;
+        }
+        if let Some(pos) = self
+            .final_targets
+            .iter()
+            .position(|s| s.target.human_turn_seq == target.human_turn_seq)
+        {
+            let old = self.final_targets[pos];
+            // Coalesce same generation/epoch/turn/loop by max offset when already Pending
+            if old.target.generation == target.generation
+                && old.target.branch_epoch == target.branch_epoch
+                && old.target.loop_seq == target.loop_seq
+                && old.target.through_byte_offset >= target.through_byte_offset
+            {
+                return old;
+            }
+            self.last_retired_final = Some(RetiredFinalRecord {
+                target: old.target,
+                reason: RetiredFinalReason::ReopenedOrSuperseded,
+            });
+            let slot = FinalSlot {
+                target,
+                status: FinalStatus::Pending,
+                had_skipped_prefix: false,
+            };
+            self.final_targets[pos] = slot;
+            self.enforce_final_window_bounds();
+            return slot;
+        }
+        let slot = FinalSlot {
+            target,
+            status: FinalStatus::Pending,
+            had_skipped_prefix: false,
+        };
+        self.final_targets.push(slot);
+        self.enforce_final_window_bounds();
+        slot
+    }
+
+    /// Enforce `[current.saturating_sub(1), current]` window bounds sorted chronologically.
+    /// Returns any evicted `Pending` targets (`AgeExpired`).
+    pub fn enforce_final_window_bounds(&mut self) -> Vec<FinalTarget> {
+        let min_turn = self.human_turn_seq.saturating_sub(1);
+        let max_turn = self.human_turn_seq;
+        let mut evicted_pending = Vec::new();
+        self.final_targets.retain(|slot| {
+            let keep =
+                slot.target.human_turn_seq >= min_turn && slot.target.human_turn_seq <= max_turn;
+            if !keep && slot.status == FinalStatus::Pending {
+                evicted_pending.push(slot.target);
+                self.last_retired_final = Some(RetiredFinalRecord {
+                    target: slot.target,
+                    reason: RetiredFinalReason::AgeExpired,
+                });
+            }
+            keep
+        });
+        self.final_targets
+            .sort_by_key(|s| (s.target.human_turn_seq, s.target.through_byte_offset));
+        evicted_pending
+    }
+
+    /// Retire any existing `FinalSlot` for `self.human_turn_seq` when a settled turn reopens.
+    pub fn reopen_current_turn_final_slot(&mut self) -> bool {
+        let mut removed = false;
+        let cur_turn = self.human_turn_seq;
+        self.final_targets.retain(|slot| {
+            if slot.target.human_turn_seq == cur_turn {
+                self.last_retired_final = Some(RetiredFinalRecord {
+                    target: slot.target,
+                    reason: RetiredFinalReason::ReopenedOrSuperseded,
+                });
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+
+    /// On `Stop -> continue` in `self.human_turn_seq`, supersede the current turn's slot and
+    /// rebind any surviving `T_{n-1}` `Pending` slot to `new_gen` so it is not dropped.
+    pub fn rebind_finals_on_continuation(&mut self, new_gen: u64) {
+        let cur_turn = self.human_turn_seq;
+        self.final_targets.retain(|slot| {
+            if slot.target.human_turn_seq == cur_turn {
+                self.last_retired_final = Some(RetiredFinalRecord {
+                    target: slot.target,
+                    reason: RetiredFinalReason::ReopenedOrSuperseded,
+                });
+                false
+            } else {
+                true
+            }
+        });
+        for slot in &mut self.final_targets {
+            if slot.status == FinalStatus::Pending {
+                slot.target.generation = new_gen;
+            }
+        }
+    }
+
+    /// On rewind to `(rewind_to_step, dead_start_opt)`, invalidate intersecting slots and rebind
+    /// any fully surviving previous-turn `Pending` slot to `self.branch_epoch`.
+    pub fn invalidate_and_rebind_finals_on_rewind(
+        &mut self,
+        rewind_to_step: i64,
+        dead_start_opt: Option<u64>,
+    ) {
+        let new_epoch = self.branch_epoch;
+        let max_turn = self.human_turn_seq;
+        self.final_targets.retain(|slot| {
+            let intersects = slot.target.human_turn_seq > max_turn
+                || slot.target.through_step >= rewind_to_step
+                || dead_start_opt.is_none_or(|ds| slot.target.through_byte_offset > ds);
+            if intersects {
+                self.last_retired_final = Some(RetiredFinalRecord {
+                    target: slot.target,
+                    reason: RetiredFinalReason::ReopenedOrSuperseded,
+                });
+                false
+            } else {
+                true
+            }
+        });
+        for slot in &mut self.final_targets {
+            if slot.status == FinalStatus::Pending {
+                slot.target.branch_epoch = new_epoch;
+            }
+        }
+        self.enforce_final_window_bounds();
+    }
+
+    pub fn clear_final_targets(&mut self) {
+        self.final_targets.clear();
+        self.final_boundary = None;
+        self.final_reviewed = None;
+    }
+
+    pub fn clear_immunity(&mut self) {
+        self.immune_start_inv = None;
+        self.immune_generation = None;
+        self.immune_branch_epoch = None;
+        self.immune_turn_seq = None;
+    }
+
+    pub fn latch_immunity(
+        &mut self,
+        inv: u64,
+        generation: u64,
+        branch_epoch: u64,
+        human_turn_seq: u64,
+    ) {
+        if generation != self.generation
+            || branch_epoch != self.branch_epoch
+            || human_turn_seq != self.human_turn_seq
+        {
+            return;
+        }
+        let same_scope = self.immune_generation == Some(generation)
+            && self.immune_branch_epoch == Some(branch_epoch)
+            && self.immune_turn_seq == Some(human_turn_seq);
+        if !same_scope || self.immune_start_inv.is_none_or(|cur| inv >= cur) {
+            self.immune_start_inv = Some(inv);
+            self.immune_generation = Some(generation);
+            self.immune_branch_epoch = Some(branch_epoch);
+            self.immune_turn_seq = Some(human_turn_seq);
+        }
+    }
+
+    /// Remaining confirmed+reserved WIP `Concern` budget for `self.human_turn_seq`.
+    pub fn remaining_wip_concerns(&self, max_wip_concerns_per_turn: usize) -> usize {
+        let committed = self
+            .wip_concern_charges
+            .iter()
+            .filter(|c| c.human_turn_seq == self.human_turn_seq)
+            .count();
+        let reserved = self
+            .active_attempt
+            .as_ref()
+            .filter(|a| {
+                matches!(
+                    a.phase,
+                    AttemptPhase::Staging | AttemptPhase::AwaitingEvidence
+                ) && a.human_turn_seq == self.human_turn_seq
+                    && matches!(
+                        a.origin,
+                        AttemptOrigin::MidTurn | AttemptOrigin::StopContinue
+                    )
+            })
+            .map(|a| {
+                a.items
+                    .iter()
+                    .filter(|item| {
+                        item.severity == Severity::Concern
+                            && item.provenance != NoteProvenance::Final
+                            && !item.invalidated_by_rewind
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        max_wip_concerns_per_turn
+            .saturating_sub(committed)
+            .saturating_sub(reserved)
+    }
+
+    pub fn record_wip_concern_charge(
+        &mut self,
+        note_id: String,
+        human_turn_seq: u64,
+        source_step: i64,
+    ) {
+        if self
+            .wip_concern_charges
+            .iter()
+            .any(|c| c.note_id == note_id && c.human_turn_seq == human_turn_seq)
+        {
+            return;
+        }
+        self.wip_concern_charges.push(WipConcernCharge {
+            note_id,
+            human_turn_seq,
+            source_step,
+        });
+    }
+
+    pub fn invalidate_wip_charges_on_rewind(&mut self, rewind_to_step: i64) {
+        let cur_turn = self.human_turn_seq;
+        self.wip_concern_charges
+            .retain(|c| c.human_turn_seq <= cur_turn && c.source_step < rewind_to_step);
+    }
+
+    /// Shared per-turn reset called exactly once on genuine human turn advancement.
+    pub fn reset_for_new_human_turn(&mut self) -> Vec<FinalTarget> {
+        self.continuations_this_turn = 0;
+        self.auto_resume_suppressed = false;
+        self.turn_settled = false;
+        self.turn_substantive_tools = 0;
+        self.turn_has_mutations = false;
+        self.turn_first_substantive_step = None;
+        self.turn_first_mutation_step = None;
+        self.turn_first_edit_step = None;
+        self.reviews_this_turn = 0;
+        self.signals = ReviewSignals::default();
+        self.signals_need_rescan = false;
+        self.awaiting_host_stop = None;
+        self.host_async_signal = None;
+        self.wip_concern_charges.clear();
+        self.clear_immunity();
+        self.final_boundary = None;
+        self.final_reviewed = None;
+        self.enforce_final_window_bounds()
+    }
+
+    pub fn has_pending_human_start_flush(&self) -> bool {
+        self.pending_flush
+            .is_some_and(|pf| pf.kind == FlushKind::HumanStart)
+    }
+
+    pub fn set_pending_flush(&mut self, kind: FlushKind) {
+        self.pending_flush = Some(PendingFlush {
+            kind,
+            turn_seq: self.human_turn_seq,
+            loop_seq: self.loop_seq,
+        });
+        self.pending_card_flush = false;
+    }
+
+    pub fn record_step_meta(&mut self, step: i64, meta: StepMeta) {
+        self.step_meta.insert(step, meta);
+        while self.step_meta.len() > MAX_STEP_OFFSETS {
+            if let Some(&oldest) = self.step_meta.keys().next() {
+                self.step_meta.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn clear_matching_awaiting_host_stop(&mut self, covered_offset: u64) -> bool {
+        let matches = self.awaiting_host_stop.is_some_and(|aw| {
+            aw.generation == self.generation
+                && aw.branch_epoch == self.branch_epoch
+                && aw.human_turn_seq == self.human_turn_seq
+                && aw.loop_seq == self.loop_seq
+                && covered_offset >= aw.through_byte_offset
+        });
+        if matches {
+            self.awaiting_host_stop = None;
+        }
+        matches
     }
 
     /// Resolve the authoritative `human_turn_seq` for a step on the live branch using
@@ -677,18 +1251,27 @@ impl State {
         self.turn_seq_for_step(batch_max_step)
     }
 
-    /// True during the `immune_turns` invocations following an injection or continuation.
-    /// Delivery records `immune_start_inv = Some(invocation_count)` (e.g. `1`), and subsequent
-    /// invocations `2, 3, 4` (`invocation_count - start <= 3`) are immune for `immune_turns = 3`.
+    /// True during the `immune_turns` invocations following an injection or continuation within
+    /// the matching `(generation, branch_epoch, human_turn_seq)` scope.
     pub fn is_immune(&self, immune_turns: u64) -> bool {
-        immune_turns > 0
+        if immune_turns == 0 {
+            return false;
+        }
+        let scope_ok = self.immune_generation.is_none_or(|g| g == self.generation)
+            && self
+                .immune_branch_epoch
+                .is_none_or(|e| e == self.branch_epoch)
+            && self
+                .immune_turn_seq
+                .is_none_or(|t| t == self.human_turn_seq);
+        scope_ok
             && self
                 .immune_start_inv
                 .is_some_and(|start| self.invocation_count.saturating_sub(start) <= immune_turns)
     }
 
     pub fn immune_invocations_left(&self, immune_turns: u64) -> u64 {
-        if immune_turns == 0 {
+        if !self.is_immune(immune_turns) {
             return 0;
         }
         match self.immune_start_inv {
@@ -709,6 +1292,8 @@ impl State {
         while self.step_offsets.len() > MAX_STEP_OFFSETS {
             if let Some(&oldest) = self.step_offsets.keys().next() {
                 self.step_offsets.remove(&oldest);
+                self.step_offsets_floor_step =
+                    self.step_offsets_floor_step.max(oldest.saturating_add(1));
             } else {
                 break;
             }
@@ -758,6 +1343,7 @@ impl State {
         self.host_async_signal = Some(HostAsyncSignal {
             seq: self.host_async_seq,
             kind,
+            generation: self.generation,
             branch_epoch: self.branch_epoch,
             human_turn_seq: self.human_turn_seq,
             transcript_offset: self.meta.byte_offset,
@@ -790,8 +1376,9 @@ pub fn load_state(conv_dir: &Path) -> Result<Option<State>, String> {
         return Ok(None);
     }
     let text = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let state: State =
+    let mut state: State =
         serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    state.migrate_legacy();
     Ok(Some(state))
 }
 
@@ -814,18 +1401,37 @@ pub fn persist_state(conv_dir: &Path, state: &mut State) -> Result<(), String> {
     Ok(())
 }
 
-/// Non-truncating fixed 8-byte little-endian generation barrier file.
+/// Atomic 8-byte little-endian generation barrier file published via private temp file + rename.
 pub fn write_generation_file(conv_dir: &Path, generation: u64) -> Result<(), String> {
     ensure_private_dir(conv_dir).map_err(|e| format!("create {}: {e}", conv_dir.display()))?;
     let path = conv_dir.join("generation");
-    let mut f = open_private_rw(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    f.seek(SeekFrom::Start(0))
-        .map_err(|e| format!("seek {}: {e}", path.display()))?;
-    f.write_all(&generation.to_le_bytes())
-        .map_err(|e| format!("write {}: {e}", path.display()))?;
-    f.sync_data()
-        .map_err(|e| format!("sync {}: {e}", path.display()))?;
+    let tmp = conv_dir.join(format!("generation.tmp.{}", std::process::id()));
+    let write_res = (|| -> Result<(), String> {
+        let mut f =
+            create_private_file(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        f.write_all(&generation.to_le_bytes())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {}: {e}", path.display()));
+    }
     Ok(())
+}
+
+/// Self-heal the generation barrier file from durable `state.generation` if a prior post-commit
+/// barrier write failed. Must be called under `state.lock`.
+pub fn sync_generation_file_if_stale(conv_dir: &Path, durable_generation: u64) {
+    if read_generation_file(conv_dir) != Some(durable_generation) {
+        let _ = write_generation_file(conv_dir, durable_generation);
+    }
 }
 
 /// Returns `Some(generation)` when the 8-byte file is readable, or `None` on missing/transient error
@@ -1387,5 +1993,112 @@ mod tests {
         assert_eq!(st.resolve_batch_turn_seq(711, None), 23);
         // Batch that raced ahead and read unsynced turn 24 USER_INPUT at step 720 resolves to 24
         assert_eq!(st.resolve_batch_turn_seq(722, Some(720)), 24);
+    }
+
+    #[test]
+    fn legacy_state_migrates_pending_card_flush_final_boundary_and_trusted_floor() {
+        let legacy_json = r#"{
+            "conv_id": "legacy-1",
+            "human_turn_seq": 5,
+            "loop_seq": 9,
+            "generation": 2,
+            "branch_epoch": 1,
+            "branch_max_step": 40,
+            "meta": {"byte_offset": 12000, "line_no": 40},
+            "review_cursor": {"byte_offset": 8000, "line_no": 25, "max_reviewed_step": 25},
+            "transcript_size": 12000,
+            "pending_card_flush": true,
+            "final_boundary": {"generation": 2, "transcript_size": 12000}
+        }"#;
+        let mut st: State = serde_json::from_str(legacy_json).unwrap();
+        st.migrate_legacy();
+        assert!(!st.pending_card_flush);
+        assert_eq!(
+            st.pending_flush,
+            Some(PendingFlush {
+                kind: FlushKind::HumanStart,
+                turn_seq: 5,
+                loop_seq: 9,
+            })
+        );
+        assert_eq!(st.final_targets.len(), 1);
+        assert_eq!(st.final_targets[0].status, FinalStatus::Pending);
+        assert_eq!(st.final_targets[0].target.through_byte_offset, 12000);
+        assert!(st.trusted_floor_initialized);
+        assert_eq!(st.trusted_dead_range_floor_offset, 12000);
+    }
+
+    #[test]
+    fn two_slot_final_targets_rebind_evict_and_scope_immunity_and_wip_charges() {
+        let mut st = State {
+            generation: 1,
+            branch_epoch: 1,
+            human_turn_seq: 30,
+            loop_seq: 1,
+            invocation_count: 5,
+            ..State::default()
+        };
+
+        let f30 = FinalTarget {
+            generation: 1,
+            branch_epoch: 1,
+            human_turn_seq: 30,
+            loop_seq: 1,
+            through_byte_offset: 1000,
+            through_step: 10,
+        };
+        st.upsert_final_target(f30);
+        assert_eq!(st.earliest_pending_final().unwrap().target, f30);
+
+        // Advance to T31: T30 stays pending in window [30, 31], T31 added behind it
+        st.human_turn_seq = 31;
+        st.reset_for_new_human_turn();
+        let f31 = FinalTarget {
+            generation: 1,
+            branch_epoch: 1,
+            human_turn_seq: 31,
+            loop_seq: 2,
+            through_byte_offset: 2000,
+            through_step: 20,
+        };
+        st.upsert_final_target(f31);
+        assert_eq!(st.final_targets.len(), 2);
+        assert_eq!(st.earliest_pending_final().unwrap().target, f30);
+
+        // Stop -> continue in T31 supersedes T31 and rebinds surviving T30 to new_gen = 2!
+        st.generation = 2;
+        st.rebind_finals_on_continuation(2);
+        assert_eq!(st.final_targets.len(), 1);
+        assert_eq!(st.final_targets[0].target.human_turn_seq, 30);
+        assert_eq!(st.final_targets[0].target.generation, 2);
+
+        // Rewind to step 15 (after T30's step 10 / offset 1000): rebinds T30 to branch_epoch = 2!
+        st.branch_epoch = 2;
+        st.invalidate_and_rebind_finals_on_rewind(15, Some(1200));
+        assert_eq!(st.final_targets.len(), 1);
+        assert_eq!(st.final_targets[0].target.branch_epoch, 2);
+
+        // Advance to T32: T30 ages out (AgeExpired)
+        st.human_turn_seq = 32;
+        let evicted = st.reset_for_new_human_turn();
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].human_turn_seq, 30);
+        assert_eq!(
+            st.last_retired_final.unwrap().reason,
+            RetiredFinalReason::AgeExpired
+        );
+
+        // Scoped immunity ignores late reconciliation from an older turn (31 != 32)
+        st.latch_immunity(5, 2, 2, 31);
+        assert!(!st.is_immune(1));
+        st.latch_immunity(5, 2, 2, 32);
+        assert!(st.is_immune(1));
+
+        // WIP concern charges restore on rewind
+        st.record_wip_concern_charge("c1".into(), 32, 25);
+        st.record_wip_concern_charge("c2".into(), 32, 30);
+        assert_eq!(st.remaining_wip_concerns(2), 0);
+        st.invalidate_wip_charges_on_rewind(28);
+        assert_eq!(st.remaining_wip_concerns(2), 1);
     }
 }

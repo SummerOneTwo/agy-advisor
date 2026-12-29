@@ -11,7 +11,7 @@ use crate::context::{self, LoadedContext};
 use crate::model;
 use crate::outbox::Outbox;
 use crate::probe::discover_local_transcripts;
-use crate::prompt::{self, BatchBoundary, UpdateRenderInput};
+use crate::prompt::{self, AuthoritativeMode, BatchBoundary, UpdateRenderInput};
 use crate::state::{ModelPref, State};
 use crate::transcript::{self, StepRange, TranscriptBatch};
 
@@ -77,8 +77,14 @@ fn collect_replay_batches(
         )?;
         let advanced = batch.end_offset > cursor.byte_offset;
         if batch.meaningful_steps > 0 {
-            let boundary =
-                prompt::classify_batch_boundary(&batch, false, None, None, st.branch_epoch);
+            let boundary = prompt::classify_batch_boundary(
+                &batch,
+                AuthoritativeMode::OfflineReplay,
+                None,
+                None,
+                st.generation,
+                st.branch_epoch,
+            );
             summary.total_batches += 1;
             summary.total_meaningful_steps += batch.meaningful_steps as u64;
             summary.total_rendered_bytes += batch.rendered_text.len();
@@ -289,6 +295,8 @@ pub fn run_replay(
         let update_in = UpdateRenderInput {
             batch: &item.batch,
             boundary: item.boundary,
+            prepared_source_turn: item.batch.source_turn,
+            remaining_live_concerns: eval_cfg.max_wip_concerns_per_turn,
             pending_notes: &[],
             inflight_notes: &[],
             receipts: &[],

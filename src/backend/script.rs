@@ -78,7 +78,11 @@ impl AdvisorBackend for ScriptBackend {
     }
 
     fn list_models(&self, _env: &HostEnv) -> Result<Vec<ModelInfo>, String> {
-        Ok(vec![ModelInfo {
+        Ok(self.list_models_cached_only(_env))
+    }
+
+    fn list_models_cached_only(&self, _env: &HostEnv) -> Vec<ModelInfo> {
+        vec![ModelInfo {
             slug: "script/mock-v1".into(),
             display_name: "Script Mock v1".into(),
             default_effort: Some("high".into()),
@@ -89,7 +93,7 @@ impl AdvisorBackend for ScriptBackend {
                 "ultra".into(),
             ],
             context_window: Some(128_000),
-        }])
+        }]
     }
 
     fn current_defaults(&self, _env: &HostEnv) -> Result<ModelPref, String> {

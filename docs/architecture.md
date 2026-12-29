@@ -79,11 +79,11 @@ flowchart LR
 
 ### Data flow in one turn
 
-1. `PostInvocation` notices unreviewed steps and spawns the detached reviewer, provided the cadence and the per-turn cap allow it.
-2. The reviewer renders the new steps and sends them to the backend. The backend may run read-only checks, then replies with JSON notes.
-3. Notes pass retraction, the output-only quarantine and the emission guard, then land in `outbox/pending/`.
-4. The next `PreInvocation` injects blockers immediately and steers mid-turn concerns when `wip_concern = "steer"` (default, bounded by `max_mid_turn_concerns` and `immune_turns`); nits wait for turn-start piggyback.
-5. At `Stop`, the hook returns immediately by default (`stop_wait = "off"`), resuming once on ready blockers or ready concerns under `wip_concern = "steer"` (never on `nit`), while any remaining notes become cards for the next human turn (with turn-based TTL).
+1. `PostInvocation` scans new steps (`sync_transcript`), updates structured `ReviewSignals` and `AwaitingHostStop`, and wakes the detached reviewer via the shared four-tier `evaluate_schedule` policy when eligible.
+2. The reviewer reads up to the canonical byte horizon (earliest `Pending FinalTarget` or `meta.byte_offset`), renders new steps with a dynamic `[delivery policy]` line, and invokes the backend.
+3. Notes pass `protected_ids`-guarded retraction, output-only quarantine, and semantic emission-guard checks (with raw hard-conflict vetoes and anchor-gated telemetry masking), then land in `outbox/pending/` (or `cards/` if the turn settled or the batch belongs to a prior turn).
+4. The next `PreInvocation` injects blockers immediately and steers same-turn concerns under `wip_concern = "steer"` (bounded by `max_mid_turn_concerns`, cumulative `max_wip_concerns_per_turn`, and scoped `immune_turns`); post-settlement same-turn wake-ups rescue live blockers and same-turn cards (`SettledWake`); `nit` only piggybacks at `HumanStart` behind higher-severity notes.
+5. At `Stop`, the hook clears matching `AwaitingHostStop`, returns immediately by default (`stop_wait = "off"`), runs a State-First `Stop → continue` transaction on ready blockers or eligible concerns (never on `nit`), and registers a `Pending FinalTarget` in the two-slot window while remaining notes become cards (with provenance-aware turn TTL).
 
 ## System invariants
 
@@ -99,7 +99,7 @@ These are enforced in code and must not be broken. [AGENTS.md](../AGENTS.md) lis
 
 ## Key product decisions
 
-- **Stop wait & live steering** ([ADR 0003](./adr/0003-bounded-stop-wait.md), [ADR 0008](./adr/0008-default-stop-wait-off.md), [ADR 0010](./adr/0010-default-live-concern-steering-ttl-and-low-effort.md)): `stop_wait = "off"` by default (zero wait at `Stop` so follow-up messages are never blocked), paired with `wip_concern = "steer"`, `immune_turns = 1`, `max_mid_turn_concerns = 2`, and `card_ttl_turns = 2` so actionable concerns reach the agent in-turn and ready concerns can trigger a bounded zero-wait `Stop → continue` without waiting on a slow final review. Opt-in `"<n>s"` or `"strict"` waits up to a bounded budget decoupled from the backend timeout.
+- **Stop wait, event-driven scheduling & live steering** ([ADR 0003](./adr/0003-bounded-stop-wait.md), [ADR 0008](./adr/0008-default-stop-wait-off.md), [ADR 0010](./adr/0010-default-live-concern-steering-ttl-and-low-effort.md), [ADR 0011](./adr/0011-event-driven-scheduling-two-slot-finals-and-wip-budget.md)): `stop_wait = "off"` by default, paired with four-tier event-driven scheduling, a two-slot `FinalTarget` window, cumulative `max_wip_concerns_per_turn = 2`, post-settlement wake-up card rescue, opt-in `stop_wait_on = "file_edits"`, and read-only Blocker surfacing in `ctl list` / `ctl status` (no desktop notifications).
 - **Subagents** are skipped by default (`subagents = false`). They are detected from their first transcript row.
 - **Per-conversation isolation**: all state is keyed by conversation id. Edit excerpts come from the conversation's own transcript, not the shared working tree, so several conversations can work in one workspace.
 - **Model & effort selection**: model defaults to `inherit` (following the backend's current model), while Codex reasoning effort defaults to `"low"` for responsive mid-turn reviews (explicit `"inherit"` or any supported rung remains configurable per conversation, workspace, or globally; [backends.md](./backends.md#model-and-effort-selection), [ADR 0010](./adr/0010-default-live-concern-steering-ttl-and-low-effort.md)).

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -132,18 +132,24 @@ fn trigram_similarity(a: &[[char; 3]], b: &[[char; 3]]) -> (f64, f64) {
     (inter as f64 / union as f64, inter as f64 / min_len as f64)
 }
 
+#[derive(Debug, Clone)]
 struct ConflictFeatures {
-    file_anchors: BTreeSet<String>,
+    /// Case-sensitive file path -> set of explicit `(start_line, end_line)` spans (empty set = path only).
+    file_lines: BTreeMap<String, BTreeSet<(u32, u32)>>,
     ticket_ids: BTreeSet<String>,
-    cmp_ops: BTreeSet<&'static str>,
+    task_handles: BTreeSet<String>,
+    cmp_sigs: BTreeSet<(Option<String>, &'static str, Option<String>)>,
+    typed_codes: BTreeMap<String, BTreeSet<String>>,
     lower_raw: String,
+    raw: String,
 }
 
 fn file_anchor_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
+        // Longest extensions FIRST + trailing word boundary prevents `foo.tsx:42` from matching `foo.ts`.
         Regex::new(
-            r"(?i)(?:[a-z0-9_.-]+/)*[a-z0-9_.-]+\.(?:rs|ts|tsx|js|jsx|py|go|md|toml|json|yaml|yml|sh|swift|html|css|sql|c|cc|cpp|h|hpp|java|kt)(?::\d+(?:-\d+)?)?",
+            r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?i:swift|yaml|json|toml|html|java|tsx|jsx|hpp|cpp|yml|css|sql|cc|rs|ts|js|py|go|md|sh|kt|c|h)\b(?::(\d+)(?:-(\d+))?)?",
         )
         .expect("valid file anchor regex")
     })
@@ -157,8 +163,132 @@ fn ticket_id_regex() -> &'static Regex {
     })
 }
 
-fn extract_cmp_ops(raw: &str) -> BTreeSet<&'static str> {
-    let mut ops = BTreeSet::new();
+fn kv_task_handle_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b(?:task_?id|task\s+id|subagent_?id|subagent|sender|conversation_?id|conv_?id|worker_?id)\s*[:=]\s*["'`]?([a-z0-9][a-z0-9._/-]{1,64})"#,
+        )
+        .expect("valid kv task handle regex")
+    })
+}
+
+fn named_task_handle_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:task|subagent|worker)[-_]([a-z0-9]{1,32})\b")
+            .expect("valid named task handle regex")
+    })
+}
+
+fn uuid_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+            .expect("valid uuid regex")
+    })
+}
+
+fn http_status_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:http(?:/[0-9.]+)?|status(?:\s+code)?)\s*[:=]?\s*([1-5]\d{2})\b|\b(400|401|403|404|409|422|429|500|502|503|504)\s+(?:bad\s+request|unauthorized|forbidden|not\s+found|conflict|unprocessable|too\s+many|internal|bad\s+gateway|service\s+unavailable|gateway\s+timeout)\b",
+        )
+        .expect("valid http status regex")
+    })
+}
+
+fn compiler_diag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b(?:E\d{4}|TS\d{4}|CS\d{4}|W\d{4}|clippy::[a-z0-9_]+)\b")
+            .expect("valid compiler diag regex")
+    })
+}
+
+fn exit_code_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:exit(?:\s+code|\s+status)?|return\s+code|rc|signal)\s*[:=]?\s*(-?\d+|sig[a-z0-9]+)\b")
+            .expect("valid exit code regex")
+    })
+}
+
+fn byte_char_size_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(\d+)\s*(bytes?|chars?|characters?|kib|mib|kb|mb)\b")
+            .expect("valid byte/char size regex")
+    })
+}
+
+fn kv_numeric_threshold_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b([a-z][a-z0-9_]{1,32})\s*[:=]\s*(-?\d+(?:\.\d+)?)\b")
+            .expect("valid kv threshold regex")
+    })
+}
+
+fn telemetry_step_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:\b(?:steps?|turn|turns|inv)\s*#?\d+(?:\s*[-–]\s*\d+)?\b|@step\d+|第\s*\d+\s*步)")
+            .expect("valid telemetry step regex")
+    })
+}
+
+fn telemetry_elapsed_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds?|min|mins|minutes?|hr|hrs|hours?)\b|(?:已等待|等待了?|耗时)\s*\d+(?:\.\d+)?\s*(?:毫秒|秒|分钟|小时))")
+            .expect("valid telemetry elapsed regex")
+    })
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
+}
+
+fn extract_prev_operand(bytes: &[u8], op_start: usize) -> Option<String> {
+    let mut end = op_start;
+    while end > 0 && bytes[end - 1] == b' ' {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && is_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    if start < end {
+        Some(String::from_utf8_lossy(&bytes[start..end]).to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn extract_next_operand(bytes: &[u8], op_end: usize) -> Option<String> {
+    let mut start = op_end;
+    while start < bytes.len() && bytes[start] == b' ' {
+        start += 1;
+    }
+    let mut end = start;
+    if end < bytes.len() && bytes[end] == b'-' && bytes.get(end + 1).is_some_and(u8::is_ascii_digit)
+    {
+        end += 1;
+    }
+    while end < bytes.len() && is_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    if start < end {
+        Some(String::from_utf8_lossy(&bytes[start..end]).to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn extract_cmp_sigs(raw: &str) -> BTreeSet<(Option<String>, &'static str, Option<String>)> {
+    let mut sigs = BTreeSet::new();
     let bytes = raw.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -167,39 +297,81 @@ fn extract_cmp_ops(raw: &str) -> BTreeSet<&'static str> {
         let next = bytes.get(i + 1).copied();
         match b {
             b'>' => {
-                // Skip arrows (`->`, `=>`) and XML closing tags (`</tag>`, `tag>`)
-                if prev == Some(b'-') || prev == Some(b'=') {
+                if prev == Some(b'-')
+                    || prev == Some(b'=')
+                    || prev == Some(b'>')
+                    || next == Some(b'>')
+                {
                     i += 1;
                     continue;
                 }
                 if next == Some(b'=') {
-                    ops.insert(">=");
+                    let lhs = extract_prev_operand(bytes, i);
+                    let rhs = extract_next_operand(bytes, i + 2);
+                    sigs.insert((lhs, ">=", rhs));
                     i += 2;
                     continue;
                 }
-                if prev == Some(b' ') || next == Some(b' ') {
-                    ops.insert(">");
+                let lhs = extract_prev_operand(bytes, i);
+                let rhs = extract_next_operand(bytes, i + 1);
+                let rhs_is_num = rhs.as_deref().is_some_and(|s| {
+                    s.as_bytes()
+                        .first()
+                        .is_some_and(|c| c.is_ascii_digit() || *c == b'-')
+                });
+                let spaced = prev == Some(b' ') || next == Some(b' ');
+                let compact_ident_cmp = lhs.is_some()
+                    && rhs.is_some()
+                    && (rhs_is_num || (spaced && !matches!(prev, Some(b'/'))));
+                if compact_ident_cmp || (spaced && (lhs.is_some() || rhs.is_some())) {
+                    sigs.insert((lhs, ">", rhs));
                 }
             }
             b'<' => {
+                if prev == Some(b'<') || next == Some(b'<') || next == Some(b'/') {
+                    i += 1;
+                    continue;
+                }
                 if next == Some(b'=') {
-                    ops.insert("<=");
+                    let lhs = extract_prev_operand(bytes, i);
+                    let rhs = extract_next_operand(bytes, i + 2);
+                    sigs.insert((lhs, "<=", rhs));
                     i += 2;
                     continue;
                 }
-                if prev == Some(b' ')
-                    && (next == Some(b' ') || next.is_some_and(|c| c.is_ascii_digit()))
-                {
-                    ops.insert("<");
+                let lhs = extract_prev_operand(bytes, i);
+                let rhs = extract_next_operand(bytes, i + 1);
+                let rhs_is_num = rhs.as_deref().is_some_and(|s| {
+                    s.as_bytes()
+                        .first()
+                        .is_some_and(|c| c.is_ascii_digit() || *c == b'-')
+                });
+                let looks_like_generic_or_tag = next.is_some_and(|c| c.is_ascii_alphabetic())
+                    && bytes[i + 1..].iter().take(48).any(|&c| c == b'>')
+                    && prev != Some(b' ')
+                    && !rhs_is_num;
+                if !looks_like_generic_or_tag {
+                    let spaced = prev == Some(b' ')
+                        && next.is_some_and(|c| c == b' ' || c.is_ascii_digit() || c == b'-');
+                    let compact_num = lhs.is_some() && rhs_is_num;
+                    let spaced_ident =
+                        prev == Some(b' ') && next == Some(b' ') && lhs.is_some() && rhs.is_some();
+                    if compact_num || spaced || spaced_ident {
+                        sigs.insert((lhs, "<", rhs));
+                    }
                 }
             }
-            b'=' if next == Some(b'=') => {
-                ops.insert("==");
+            b'=' if next == Some(b'=') && prev != Some(b'=') && bytes.get(i + 2) != Some(&b'=') => {
+                let lhs = extract_prev_operand(bytes, i);
+                let rhs = extract_next_operand(bytes, i + 2);
+                sigs.insert((lhs, "==", rhs));
                 i += 2;
                 continue;
             }
             b'!' if next == Some(b'=') => {
-                ops.insert("!=");
+                let lhs = extract_prev_operand(bytes, i);
+                let rhs = extract_next_operand(bytes, i + 2);
+                sigs.insert((lhs, "!=", rhs));
                 i += 2;
                 continue;
             }
@@ -207,25 +379,139 @@ fn extract_cmp_ops(raw: &str) -> BTreeSet<&'static str> {
         }
         i += 1;
     }
-    ops
+    sigs
 }
 
 fn extract_conflict_features(raw: &str) -> ConflictFeatures {
     let lower_raw = raw.to_lowercase();
-    let file_anchors: BTreeSet<String> = file_anchor_regex()
-        .find_iter(&lower_raw)
-        .map(|m| m.as_str().to_string())
-        .collect();
+    let mut file_lines: BTreeMap<String, BTreeSet<(u32, u32)>> = BTreeMap::new();
+    for caps in file_anchor_regex().captures_iter(raw) {
+        let full = caps.get(0).unwrap().as_str();
+        let path_part = match full.find(':') {
+            Some(colon) => &full[..colon],
+            None => full,
+        };
+        let entry = file_lines.entry(path_part.to_string()).or_default();
+        if let Some(s_m) = caps.get(1)
+            && let Ok(start_l) = s_m.as_str().parse::<u32>()
+        {
+            let end_l = caps
+                .get(2)
+                .and_then(|e_m| e_m.as_str().parse::<u32>().ok())
+                .unwrap_or(start_l);
+            entry.insert((start_l, end_l));
+        }
+    }
+
     let ticket_ids: BTreeSet<String> = ticket_id_regex()
         .find_iter(&lower_raw)
         .map(|m| m.as_str().split_whitespace().collect::<String>())
+        .filter(|tok| {
+            !tok.starts_with("task-")
+                && !tok.starts_with("subagent-")
+                && !tok.starts_with("worker-")
+        })
         .collect();
-    let cmp_ops = extract_cmp_ops(raw);
+
+    let mut task_handles = BTreeSet::new();
+    for caps in kv_task_handle_regex().captures_iter(raw) {
+        if let Some(m) = caps.get(1) {
+            let val = m
+                .as_str()
+                .trim_end_matches(['.', ',', ';', ')', ']', '}'])
+                .to_ascii_lowercase();
+            if !val.is_empty() {
+                task_handles.insert(val);
+            }
+        }
+    }
+    for caps in named_task_handle_regex().captures_iter(raw) {
+        if let Some(m) = caps.get(0) {
+            task_handles.insert(m.as_str().to_ascii_lowercase().replace('_', "-"));
+        }
+    }
+    for m in uuid_regex().find_iter(raw) {
+        task_handles.insert(m.as_str().to_ascii_lowercase());
+    }
+
+    let cmp_sigs = extract_cmp_sigs(raw);
+
+    let mut typed_codes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for caps in http_status_regex().captures_iter(raw) {
+        if let Some(code) = caps.get(1).or_else(|| caps.get(2)) {
+            typed_codes
+                .entry("http".to_string())
+                .or_default()
+                .insert(code.as_str().to_string());
+        }
+    }
+    for m in compiler_diag_regex().find_iter(raw) {
+        typed_codes
+            .entry("diag".to_string())
+            .or_default()
+            .insert(m.as_str().to_string());
+    }
+    for caps in exit_code_regex().captures_iter(raw) {
+        if let Some(code) = caps.get(1) {
+            typed_codes
+                .entry("exit".to_string())
+                .or_default()
+                .insert(code.as_str().to_ascii_lowercase());
+        }
+    }
+    for caps in byte_char_size_regex().captures_iter(raw) {
+        if let (Some(n), Some(u)) = (caps.get(1), caps.get(2)) {
+            let lower_u = u.as_str().to_ascii_lowercase();
+            let norm_u = match lower_u.as_str() {
+                "byte" | "bytes" => "bytes",
+                "char" | "chars" | "character" | "characters" => "chars",
+                "kb" | "kib" => "kib",
+                "mb" | "mib" => "mib",
+                other => other,
+            };
+            typed_codes
+                .entry(format!("size:{norm_u}"))
+                .or_default()
+                .insert(n.as_str().to_string());
+        }
+    }
+    for caps in kv_numeric_threshold_regex().captures_iter(raw) {
+        if let (Some(k), Some(v)) = (caps.get(1), caps.get(2)) {
+            let key = k.as_str().to_ascii_lowercase();
+            if !matches!(
+                key.as_str(),
+                "step"
+                    | "steps"
+                    | "turn"
+                    | "turns"
+                    | "inv"
+                    | "elapsed"
+                    | "elapsed_ms"
+                    | "waited_ms"
+                    | "id"
+                    | "http"
+                    | "status"
+                    | "rc"
+                    | "line"
+                    | "lines"
+                    | "col"
+            ) {
+                typed_codes
+                    .entry(format!("kv:{key}"))
+                    .or_default()
+                    .insert(v.as_str().to_string());
+            }
+        }
+    }
+
     ConflictFeatures {
-        file_anchors,
+        file_lines,
         ticket_ids,
-        cmp_ops,
+        task_handles,
+        cmp_sigs,
+        typed_codes,
         lower_raw,
+        raw: raw.to_string(),
     }
 }
 
@@ -239,34 +525,93 @@ const OPPOSITE_POLARITY_PAIRS: &[(&str, &str)] = &[
     ("开启", "关闭"),
 ];
 
-/// Hard-conflict veto (B8): returns `true` when two candidate texts point to distinct locations,
-/// identifiers, comparison directions, or opposite operations and MUST NOT be merged.
+/// Hard-conflict veto (B8 / P3): returns `true` when two candidate texts point to distinct
+/// locations, task handles, identifiers, comparison signatures, typed codes, or opposite operations
+/// and MUST NOT be merged.
 pub fn has_hard_semantic_conflict(raw_a: &str, raw_b: &str) -> bool {
     let fa = extract_conflict_features(raw_a);
     let fb = extract_conflict_features(raw_b);
     features_conflict(&fa, &fb)
 }
 
+fn shares_concrete_anchor(fa: &ConflictFeatures, fb: &ConflictFeatures) -> bool {
+    let shared_file_line = fa
+        .file_lines
+        .iter()
+        .any(|(path, la)| !la.is_empty() && fb.file_lines.get(path).is_some_and(|lb| lb == la));
+    if shared_file_line {
+        return true;
+    }
+    if !fa.ticket_ids.is_empty() && !fa.ticket_ids.is_disjoint(&fb.ticket_ids) {
+        return true;
+    }
+    if !fa.task_handles.is_empty() && !fa.task_handles.is_disjoint(&fb.task_handles) {
+        return true;
+    }
+    false
+}
+
+fn mask_telemetry_for_secondary_channel(raw: &str) -> String {
+    let s1 = telemetry_step_regex().replace_all(raw, " STEP_NUM ");
+    let s2 = telemetry_elapsed_regex().replace_all(&s1, " ELAPSED_DUR ");
+    normalize_note(&s2)
+}
+
 fn features_conflict(fa: &ConflictFeatures, fb: &ConflictFeatures) -> bool {
-    // 1. Disjoint file paths / file:line anchors (e.g. `src/foo.rs:100` vs `:200`, `file1.rs` vs `file2.rs`)
-    if !fa.file_anchors.is_empty()
-        && !fb.file_anchors.is_empty()
-        && fa.file_anchors.is_disjoint(&fb.file_anchors)
+    // 1. Case-sensitive Path -> LineRangeSet conflict check
+    if !fa.file_lines.is_empty() && !fb.file_lines.is_empty() {
+        let shared_paths: Vec<&String> = fa
+            .file_lines
+            .keys()
+            .filter(|k| fb.file_lines.contains_key(*k))
+            .collect();
+        if shared_paths.is_empty() {
+            return true;
+        }
+        let mut shares_explicit_line = false;
+        for path in &shared_paths {
+            let la = &fa.file_lines[*path];
+            let lb = &fb.file_lines[*path];
+            if !la.is_empty() && !lb.is_empty() {
+                if la != lb {
+                    return true;
+                }
+                shares_explicit_line = true;
+            }
+        }
+        let a_only = fa.file_lines.len() > shared_paths.len();
+        let b_only = fb.file_lines.len() > shared_paths.len();
+        if (a_only && b_only) || ((a_only || b_only) && !shares_explicit_line) {
+            return true;
+        }
+    }
+    // 2. Explicit task/subagent handle conflict veto (overrides even identical file:line!)
+    if !fa.task_handles.is_empty()
+        && !fb.task_handles.is_empty()
+        && fa.task_handles != fb.task_handles
     {
         return true;
     }
-    // 2. Disjoint ticket/PR/issue IDs (e.g. `PR #307` vs `PR #313`, `THT-11816` vs `THT-14172`)
+    // 3. Disjoint ticket/PR/issue IDs (e.g. `PR #307` vs `PR #313`, `THT-11816` vs `THT-14172`)
     if !fa.ticket_ids.is_empty()
         && !fb.ticket_ids.is_empty()
         && fa.ticket_ids.is_disjoint(&fb.ticket_ids)
     {
         return true;
     }
-    // 3. Conflicting comparison operators (e.g. `retry_count > 3` vs `retry_count < 3`)
-    if !fa.cmp_ops.is_empty() && !fb.cmp_ops.is_empty() && fa.cmp_ops != fb.cmp_ops {
+    // 4. Compact ordered comparison signatures (`x>3` vs `x<3`, `x>3` vs `x>30`, `a<b` vs `b<a`)
+    if !fa.cmp_sigs.is_empty() && !fb.cmp_sigs.is_empty() && fa.cmp_sigs != fb.cmp_sigs {
         return true;
     }
-    // 4. Explicit opposite polarity tokens (e.g. `读锁` vs `写锁`)
+    // 5. Typed status / diagnostic / exit / size / kv-threshold codes
+    for (cat, vals_a) in &fa.typed_codes {
+        if let Some(vals_b) = fb.typed_codes.get(cat)
+            && vals_a != vals_b
+        {
+            return true;
+        }
+    }
+    // 6. Explicit opposite polarity tokens (e.g. `读锁` vs `写锁`)
     for &(left, right) in OPPOSITE_POLARITY_PAIRS {
         let a_l = fa.lower_raw.contains(left);
         let a_r = fa.lower_raw.contains(right);
@@ -280,9 +625,12 @@ fn features_conflict(fa: &ConflictFeatures, fb: &ConflictFeatures) -> bool {
 }
 
 /// Returns `true` when two notes are semantic duplicates:
-/// - Exact normalized match (when raw texts don't have a hard comparison/polarity conflict), OR
+/// - Hard-conflict veto ALWAYS runs first on raw text; if true, returns `false`.
+/// - Exact normalized match, OR
 /// - 3-gram candidate match (`jaccard >= 0.35 || (overlap >= 0.55 && jaccard >= 0.30)` with
-///   at least `MIN_TRIGRAMS_FOR_FUZZY` trigrams on both sides) AND no hard semantic conflict.
+///   at least `MIN_TRIGRAMS_FOR_FUZZY` trigrams on both sides), OR
+/// - Anchor-gated secondary 3-gram channel masking explicitly labeled step numbers & wait durations
+///   ONLY when both notes share a concrete anchor (same `file:line`, ticket/PR, or task handle).
 fn is_semantic_match(
     norm_a: &str,
     grams_a: &[[char; 3]],
@@ -297,11 +645,64 @@ fn is_semantic_match(
     if norm_a == norm_b {
         return true;
     }
-    if grams_a.len() < MIN_TRIGRAMS_FOR_FUZZY || grams_b.len() < MIN_TRIGRAMS_FOR_FUZZY {
-        return false;
+    if grams_a.len() >= MIN_TRIGRAMS_FOR_FUZZY && grams_b.len() >= MIN_TRIGRAMS_FOR_FUZZY {
+        let (jaccard, overlap) = trigram_similarity(grams_a, grams_b);
+        if jaccard >= 0.35 || (overlap >= 0.55 && jaccard >= 0.30) {
+            return true;
+        }
     }
-    let (jaccard, overlap) = trigram_similarity(grams_a, grams_b);
-    jaccard >= 0.35 || (overlap >= 0.55 && jaccard >= 0.30)
+    if shares_concrete_anchor(feat_a, feat_b) {
+        let ma = mask_telemetry_for_secondary_channel(&feat_a.raw);
+        let mb = mask_telemetry_for_secondary_channel(&feat_b.raw);
+        if ma == mb && !ma.is_empty() {
+            return true;
+        }
+        let mga = trigram_vec(&ma);
+        let mgb = trigram_vec(&mb);
+        if mga.len() >= MIN_TRIGRAMS_FOR_FUZZY && mgb.len() >= MIN_TRIGRAMS_FOR_FUZZY {
+            let (jaccard, overlap) = trigram_similarity(&mga, &mgb);
+            if jaccard >= 0.35 || (overlap >= 0.55 && jaccard >= 0.30) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Compute all undelivered candidate IDs that semantically match any non-platitude proposed note
+/// BEFORE severity-downgrade rejection or budget overflow truncation, so `retract_ids` can NEVER
+/// delete a protected Blocker or truncated replacement target.
+pub fn compute_protected_undelivered_ids(
+    notes: &[RawAdvisorNote],
+    undelivered: &[UndeliveredCandidate],
+) -> BTreeSet<String> {
+    if notes.is_empty() || undelivered.is_empty() {
+        return BTreeSet::new();
+    }
+    let prepped_undel: Vec<(&str, String, Vec<[char; 3]>, ConflictFeatures)> = undelivered
+        .iter()
+        .map(|c| {
+            let norm = normalize_note(&c.raw_text);
+            let grams = trigram_vec(&norm);
+            let feat = extract_conflict_features(&c.raw_text);
+            (c.id.as_str(), norm, grams, feat)
+        })
+        .collect();
+    let mut protected = BTreeSet::new();
+    for note in notes {
+        let norm = normalize_note(&note.note);
+        if is_empty_or_platitude(&norm) {
+            continue;
+        }
+        let grams = trigram_vec(&norm);
+        let feat = extract_conflict_features(&note.note);
+        for (cid, cnorm, cgrams, cfeat) in &prepped_undel {
+            if is_semantic_match(&norm, &grams, &feat, cnorm, cgrams, cfeat) {
+                protected.insert((*cid).to_string());
+            }
+        }
+    }
+    protected
 }
 
 pub fn is_empty_or_platitude(norm: &str) -> bool {
@@ -368,6 +769,8 @@ impl AdvisorEmissionGuard {
     }
 
     /// Record a confirmed-delivered note into guard history (called ONLY when DeliveryAttempt commits).
+    /// Distinct non-empty `note_id`s are stored independently so rewinding a later note never erases
+    /// an earlier surviving confirmed delivery with the same normalized key.
     pub fn record_confirmed_delivered(
         &mut self,
         note_id: String,
@@ -379,11 +782,14 @@ impl AdvisorEmissionGuard {
         if is_empty_or_platitude(&norm) {
             return;
         }
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|e| (!note_id.is_empty() && e.note_id == note_id) || e.key == norm)
-        {
+        let existing_pos = if !note_id.is_empty() {
+            self.entries.iter().position(|e| e.note_id == note_id)
+        } else {
+            self.entries
+                .iter()
+                .position(|e| e.note_id.is_empty() && e.key == norm)
+        };
+        if let Some(pos) = existing_pos {
             let e = &mut self.entries[pos];
             e.severity = e.severity.max(severity);
             e.origin = GuardEntryOrigin::ConfirmedDelivered;
@@ -431,6 +837,9 @@ impl AdvisorEmissionGuard {
         inflight: &[UndeliveredCandidate],
         max_non_blockers: usize,
     ) -> Vec<GuardedOutcome> {
+        if notes.is_empty() {
+            return Vec::new();
+        }
         struct PreparedCand {
             id: String,
             severity: Severity,
@@ -883,5 +1292,101 @@ mod tests {
             4,
         );
         assert_eq!(r3[0].decision, GuardDecision::Admitted);
+    }
+
+    #[test]
+    fn hardened_conflict_vetoes_protected_ids_and_note_id_independent_history() {
+        // 1. Task handle conflict overrides identical file:line even with high trigram Jaccard!
+        assert!(has_hard_semantic_conflict(
+            "src/foo.rs:42 polling background task_id=alpha returned error status on retry loop",
+            "src/foo.rs:42 polling background task_id=bravo returned error status on retry loop",
+        ));
+        // 2. Longest-extension-first fixes foo.tsx:42 vs foo.tsx:99 & case-sensitive paths
+        assert!(has_hard_semantic_conflict(
+            "Missing null check in src/foo.tsx:42 before rendering",
+            "Missing null check in src/foo.tsx:99 before rendering",
+        ));
+        assert!(has_hard_semantic_conflict(
+            "Mismatch in src/Foo.rs:10 handler",
+            "Mismatch in src/foo.rs:10 handler",
+        ));
+        // 3. Compact unspaced comparison signatures (`x>3` vs `x<3`, `x>3` vs `x>30`, `a<b` vs `b<a`)
+        assert!(has_hard_semantic_conflict(
+            "Loop guard uses x>3 which skips boundary",
+            "Loop guard uses x<3 which skips boundary",
+        ));
+        assert!(has_hard_semantic_conflict(
+            "Loop guard uses x>3 which skips boundary",
+            "Loop guard uses x>30 which skips boundary",
+        ));
+        // 4. Typed status & compiler diagnostic codes
+        assert!(has_hard_semantic_conflict(
+            "Endpoint returns HTTP 403 when token is missing",
+            "Endpoint returns HTTP 404 when token is missing",
+        ));
+        assert!(has_hard_semantic_conflict(
+            "Build fails with E0308 type mismatch in handler",
+            "Build fails with E0502 borrow conflict in handler",
+        ));
+
+        // 5. Protected IDs protect an undelivered Blocker even when incoming note is downgraded Concern!
+        let undel = vec![UndeliveredCandidate {
+            id: "n_blk".into(),
+            severity: Severity::Blocker,
+            source_step: 10,
+            raw_text: "src/hook.rs:120 skips generation check before mutating outbox pending files"
+                .into(),
+        }];
+        let proposed = vec![RawAdvisorNote {
+            severity: Severity::Concern,
+            note: "src/hook.rs:120 skips generation check before mutating outbox pending files"
+                .into(),
+        }];
+        let protected = compute_protected_undelivered_ids(&proposed, &undel);
+        assert!(
+            protected.contains("n_blk"),
+            "downgraded Concern paraphrase must still protect n_blk from retract_ids"
+        );
+
+        // 6. Anchor-gated telemetry-masked channel merges step/elapsed drift on same file:line
+        let g = AdvisorEmissionGuard::default();
+        let undel_step = vec![UndeliveredCandidate {
+            id: "n_wait".into(),
+            severity: Severity::Concern,
+            source_step: 15,
+            raw_text: "step 15 src/worker.rs:88 awaited 30s without checking exit status".into(),
+        }];
+        let res = g.admit_for_review(
+            vec![RawAdvisorNote {
+                severity: Severity::Concern,
+                note: "step 28 src/worker.rs:88 awaited 120s without checking exit status".into(),
+            }],
+            &undel_step,
+            &[],
+            4,
+        );
+        assert!(matches!(
+            res[0].decision,
+            GuardDecision::ReplaceUndelivered { ref replaced_id, .. } if replaced_id == "n_wait"
+        ));
+
+        // 7. Distinct note_ids with identical normalized text keep separate source_steps on rewind!
+        let mut g2 = AdvisorEmissionGuard::default();
+        g2.record_confirmed_delivered(
+            "n_early".into(),
+            Severity::Concern,
+            10,
+            "Verify lock order in src/ctl.rs:50 before committing",
+        );
+        g2.record_confirmed_delivered(
+            "n_late".into(),
+            Severity::Blocker,
+            50,
+            "Verify lock order in src/ctl.rs:50 before committing",
+        );
+        assert_eq!(g2.invalidate_from_step(40), 1);
+        assert_eq!(g2.entries.len(), 1);
+        assert_eq!(g2.entries[0].note_id, "n_early");
+        assert_eq!(g2.entries[0].source_step, 10);
     }
 }

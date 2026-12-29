@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -8,7 +8,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use crate::backend::{HostEnv, create_backend};
 use crate::config::{
-    Config, create_private_file, ensure_private_dir, open_private_rw, remove_toml_key,
+    Config, Severity, create_private_file, ensure_private_dir, open_private_rw, remove_toml_key,
     resolve_data_dir, upsert_toml_value,
 };
 use crate::doctor::{collect_doctor_report, format_doctor_report};
@@ -16,13 +16,13 @@ use crate::guard::AdvisorEmissionGuard;
 use crate::hook::{ReconcileContext, reconcile_active_attempt};
 use crate::model;
 use crate::obs;
-use crate::outbox::Outbox;
+use crate::outbox::{Outbox, SelectedNote, is_card_live_readonly};
 use crate::reviewer;
 use crate::safety;
 use crate::state::{
     HealthStatus, ModelPref, ReviewerLockGuard, State, StateLockGuard, conversation_dir,
     is_reviewer_running, load_state, now_ms, persist_state, safe_kill_proc_group, sanitize_conv_id,
-    write_generation_file,
+    sync_generation_file_if_stale, write_generation_file,
 };
 use crate::transcript;
 use crate::{ConvTarget, CtlCommand};
@@ -208,6 +208,44 @@ pub fn run_ctl(target: ConvTarget, action: Option<CtlCommand>) -> Result<(), Str
     }
 }
 
+/// Pure read-only collection of live queued notes (`cards/` + current-gen `pending/`) for CLI
+/// visibility (`ctl list` / `ctl status`): zero disk writes, deduplicated by `note_id`, excluding
+/// locked inflight notes, and ordered Blocker-first (`severity DESC, created_at_ms DESC, seq ASC`).
+fn collect_live_queued_readonly(
+    ob: &Outbox,
+    st: &State,
+    card_ttl_turns: u64,
+) -> (Vec<SelectedNote>, usize) {
+    let locked = st.locked_inflight_ids();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in ob.list_cards() {
+        if !locked.contains(&item.note.id)
+            && is_card_live_readonly(&item.note, st.human_turn_seq, card_ttl_turns)
+            && seen.insert(item.note.id.clone())
+        {
+            out.push(item);
+        }
+    }
+    for item in ob.list_pending(st.generation) {
+        if !locked.contains(&item.note.id) && seen.insert(item.note.id.clone()) {
+            out.push(item);
+        }
+    }
+    out.sort_by(|a, b| {
+        b.note
+            .severity
+            .cmp(&a.note.severity)
+            .then_with(|| b.note.created_at_ms.cmp(&a.note.created_at_ms))
+            .then_with(|| a.note.seq.cmp(&b.note.seq))
+    });
+    let blockers = out
+        .iter()
+        .filter(|n| n.note.severity == Severity::Blocker)
+        .count();
+    (out, blockers)
+}
+
 fn cmd_list(data_dir: &Path, limit: usize) -> Result<(), String> {
     let all = list_all_conversations(data_dir);
     if all.is_empty() {
@@ -218,11 +256,34 @@ fn cmd_list(data_dir: &Path, limit: usize) -> Result<(), String> {
         return Ok(());
     }
     let loaded_global = Config::load(data_dir, None);
+
+    // Compute read-only live queued cards & Blocker count BEFORE `--limit` truncation and rank
+    // Blocker-bearing conversations first (most recent first within each group).
+    let mut ranked: Vec<(ConvEntry, usize, usize)> = all
+        .into_iter()
+        .map(|entry| {
+            let ob = Outbox::new(&entry.dir);
+            let ws_path = (!entry.state.workspace_root.is_empty())
+                .then(|| PathBuf::from(&entry.state.workspace_root));
+            let ttl = ws_path
+                .as_deref()
+                .map(|w| Config::load(data_dir, Some(w)).config.card_ttl_turns)
+                .unwrap_or(loaded_global.config.card_ttl_turns);
+            let (live, blockers) = collect_live_queued_readonly(&ob, &entry.state, ttl);
+            (entry, blockers, live.len())
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        (b.1 > 0)
+            .cmp(&(a.1 > 0))
+            .then_with(|| b.0.mtime_ms.cmp(&a.0.mtime_ms))
+    });
+
     println!(
-        "{:<38} {:<8} {:<10} {:<7} {:<24}",
-        "CONVERSATION", "ENABLED", "HEALTH", "REVIEWS", "WORKSPACE"
+        "{:<38} {:<8} {:<10} {:<7} {:<14} {:<24}",
+        "CONVERSATION", "ENABLED", "HEALTH", "REVIEWS", "CARDS", "WORKSPACE"
     );
-    for entry in all.into_iter().take(limit) {
+    for (entry, blockers, total_queued) in ranked.into_iter().take(limit) {
         let en = if entry.state.effective_enabled(&loaded_global.config) {
             "on"
         } else {
@@ -233,13 +294,23 @@ fn cmd_list(data_dir: &Path, limit: usize) -> Result<(), String> {
             HealthStatus::Paused { .. } => "paused",
             HealthStatus::Halted { .. } => "halted",
         };
+        let cards_col = if blockers > 0 && total_queued > blockers {
+            format!("{total_queued} ({blockers} [BLOCKER])")
+        } else if blockers > 0 {
+            format!("{blockers} [BLOCKER]")
+        } else if total_queued > 0 {
+            total_queued.to_string()
+        } else {
+            "-".to_string()
+        };
         let ws_short = safety::truncate_utf8(&entry.state.workspace_root, 48);
         println!(
-            "{:<38} {:<8} {:<10} {:<7} {}",
+            "{:<38} {:<8} {:<10} {:<7} {:<14} {}",
             safety::truncate_utf8(&entry.conv_id, 38),
             en,
             health,
             entry.state.usage.total_reviews,
+            cards_col,
             ws_short
         );
     }
@@ -284,16 +355,17 @@ fn cmd_toggle(data_dir: &Path, target: &ConvTarget, enable: bool) -> Result<(), 
                 &empty_report,
                 ReconcileContext::ControlOff,
             );
-            // Move live pending notes from the generation being closed into cards so they aren't lost
-            let prev_pending = outbox.list_pending(st.generation);
+            // Strictly enumerate & migrate live pending notes before closing generation!
+            let prev_pending = outbox.list_pending_for_gen_close_checked(st.generation)?;
             for p in &prev_pending {
                 st.record_receipt(p.note.id.clone(), "carded", st.branch_max_step, None);
             }
+            st.clear_final_targets();
             st.generation = st.generation.saturating_add(1);
             new_gen_to_write = Some(st.generation);
             kill_proc = st.backend_proc.take();
             persist_state(&conv_dir, &mut st)?;
-            outbox.move_to_cards(&prev_pending);
+            outbox.move_to_cards_checked(&prev_pending)?;
             outbox.prune_cards(50);
             if let Some(new_gen) = new_gen_to_write {
                 let _ = write_generation_file(&conv_dir, new_gen);
@@ -405,23 +477,65 @@ fn cmd_set_ui(
     Ok(())
 }
 
+fn resolve_status_model_readonly(
+    active_bid: &str,
+    data_dir: &Path,
+    ws: PathBuf,
+    loaded: &crate::config::LoadedConfig,
+    st: &State,
+) -> (
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+) {
+    if let Ok(backend) = create_backend(active_bid) {
+        let env_ctx = HostEnv {
+            data_dir: data_dir.to_path_buf(),
+            workspace_root: ws,
+            cfg: loaded.config.clone(),
+        };
+        let resolved = model::resolve_for_backend_readonly(backend.as_ref(), &env_ctx, loaded, st);
+        (
+            resolved.model,
+            resolved.model_source,
+            resolved.model_fallback_note,
+            resolved.effort,
+            resolved.effort_source,
+            resolved.effort_clamped_from,
+        )
+    } else {
+        let pref = st.model_overrides.get(active_bid);
+        (
+            pref.and_then(|p| p.model.clone()),
+            "unresolved".to_string(),
+            Some(format!("unsupported backend '{active_bid}'")),
+            pref.and_then(|p| p.effort.clone()),
+            "unresolved".to_string(),
+            None,
+        )
+    }
+}
+
 fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
     let (conv_id, conv_dir) = match resolve_conversation(data_dir, target) {
         Ok(v) => v,
         Err(e) if target.conv.is_some() || target.latest => return Err(e),
         Err(_) => {
-            // Fall back to global status when called outside any active session
+            // Fall back to global status (strictly zero-write, zero-subprocess read-only lookup!)
             let ws = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let loaded = Config::load(data_dir, Some(&ws));
             let cfg = &loaded.config;
-            let backend = create_backend(&cfg.backend)?;
-            let env_ctx = HostEnv {
-                data_dir: data_dir.to_path_buf(),
-                workspace_root: ws,
-                cfg: cfg.clone(),
-            };
-            let resolved =
-                model::resolve_for_backend(backend.as_ref(), &env_ctx, &loaded, &State::default());
+            let (model_opt, model_source, _, effort_opt, effort_source, effort_clamped_from) =
+                resolve_status_model_readonly(
+                    &cfg.backend,
+                    data_dir,
+                    ws,
+                    &loaded,
+                    &State::default(),
+                );
             println!(
                 "agy-advisor (no active conversation matched; showing global/workspace defaults)"
             );
@@ -430,15 +544,15 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
             println!("  backend : {}", cfg.backend);
             println!(
                 "  model   : {} [{}]",
-                resolved.model.as_deref().unwrap_or("(default)"),
-                resolved.model_source
+                model_opt.as_deref().unwrap_or("(default)"),
+                model_source
             );
-            let effort_str = match (&resolved.effort, &resolved.effort_clamped_from) {
+            let effort_str = match (&effort_opt, &effort_clamped_from) {
                 (Some(eff), Some(from)) => {
-                    format!("{eff} (clamped from {from}) [{}]", resolved.effort_source)
+                    format!("{eff} (clamped from {from}) [{effort_source}]")
                 }
-                (Some(eff), None) => format!("{eff} [{}]", resolved.effort_source),
-                (None, _) => format!("(default) [{}]", resolved.effort_source),
+                (Some(eff), None) => format!("{eff} [{effort_source}]"),
+                (None, _) => format!("(default) [{effort_source}]"),
             };
             println!("  effort  : {effort_str}");
             println!("  tip     : run `agy-advisor ctl list` or pass `--latest`");
@@ -454,18 +568,22 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
     let loaded = Config::load(data_dir, Some(&ws));
     let cfg = &loaded.config;
     let active_bid = st.active_backend_id(cfg);
-    let backend = create_backend(active_bid)?;
-    let env_ctx = HostEnv {
-        data_dir: data_dir.to_path_buf(),
-        workspace_root: ws,
-        cfg: cfg.clone(),
-    };
-    let resolved = model::resolve_for_backend(backend.as_ref(), &env_ctx, &loaded, &st);
+    let (
+        model_opt,
+        model_source,
+        model_fallback_note,
+        effort_opt,
+        effort_source,
+        effort_clamped_from,
+    ) = resolve_status_model_readonly(active_bid, data_dir, ws, &loaded, &st);
+
     let ob = Outbox::new(&conv_dir);
     let pending_cnt = ob.list_pending(st.generation).len();
-    let inflight_cnt = ob.list_inflight().len();
-    let cards = ob.list_cards();
-    let delivered = ob.list_delivered();
+    let inflight = ob.list_inflight();
+    let (live_queued, live_blockers) = collect_live_queued_readonly(&ob, &st, cfg.card_ttl_turns);
+    let live_cards_cnt = live_queued.iter().filter(|n| n.note.is_card).count();
+    let mut delivered = ob.list_delivered();
+    delivered.sort_by_key(|a| std::cmp::Reverse(a.note.created_at_ms));
 
     let health_str = match &st.health.status {
         HealthStatus::Healthy => "healthy".to_string(),
@@ -476,12 +594,12 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
         HealthStatus::Halted { reason } => format!("halted: {reason}"),
     };
 
-    let effort_str = match (&resolved.effort, &resolved.effort_clamped_from) {
+    let effort_str = match (&effort_opt, &effort_clamped_from) {
         (Some(eff), Some(from)) => {
-            format!("{eff} (clamped from {from}) [{}]", resolved.effort_source)
+            format!("{eff} (clamped from {from}) [{effort_source}]")
         }
-        (Some(eff), None) => format!("{eff} [{}]", resolved.effort_source),
-        (None, _) => format!("(default) [{}]", resolved.effort_source),
+        (Some(eff), None) => format!("{eff} [{effort_source}]"),
+        (None, _) => format!("(default) [{effort_source}]"),
     };
 
     let (ui_on, ui_source) = if let Some(ov) = st.show_ui_override {
@@ -525,10 +643,10 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
     println!("  backend       : {active_bid}");
     println!(
         "  model         : {} [{}]",
-        resolved.model.as_deref().unwrap_or("(default)"),
-        resolved.model_source
+        model_opt.as_deref().unwrap_or("(default)"),
+        model_source
     );
-    if let Some(ref fb_note) = resolved.model_fallback_note {
+    if let Some(ref fb_note) = model_fallback_note {
         println!("  model_notice  : {fb_note}");
     }
     println!("  effort        : {effort_str}");
@@ -544,19 +662,21 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
         "  tokens        : {} in ({} cached) / {} out",
         st.usage.input_tokens, st.usage.cached_tokens, st.usage.output_tokens
     );
-    if inflight_cnt > 0 {
+    if !inflight.is_empty() {
         println!(
-            "  outbox        : {} pending, {} inflight, {} cards queued, {} delivered",
+            "  outbox        : {} pending, {} inflight, {} cards queued ({} blockers), {} delivered",
             pending_cnt,
-            inflight_cnt,
-            cards.len(),
+            inflight.len(),
+            live_cards_cnt,
+            live_blockers,
             delivered.len()
         );
     } else {
         println!(
-            "  outbox        : {} pending, {} cards queued, {} delivered",
+            "  outbox        : {} pending, {} cards queued ({} blockers), {} delivered",
             pending_cnt,
-            cards.len(),
+            live_cards_cnt,
+            live_blockers,
             delivered.len()
         );
     }
@@ -580,16 +700,49 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
         );
     }
 
-    let mut recent: Vec<_> = cards.into_iter().chain(delivered).collect();
-    recent.sort_by_key(|a| std::cmp::Reverse(a.note.created_at_ms));
-    if !recent.is_empty() {
-        println!("  recent_notes  :");
-        for item in recent.into_iter().take(3) {
+    if !live_queued.is_empty() {
+        let header = if live_blockers > 0 {
+            format!("queued_cards  : ({live_blockers} [BLOCKER] waiting)")
+        } else {
+            "queued_cards  :".to_string()
+        };
+        println!("  {header}");
+        for item in live_queued.iter().take(5) {
+            let sev_tag = if item.note.severity == Severity::Blocker {
+                "BLOCKER"
+            } else {
+                item.note.severity.as_str()
+            };
+            let safe_note = safety::scrub(&item.note.note);
+            println!(
+                "    - [{}] (step {}) {}",
+                sev_tag,
+                item.note.source_step,
+                safety::truncate_utf8(&safe_note, 140)
+            );
+        }
+    }
+    if !inflight.is_empty() {
+        println!("  inflight      :");
+        for item in inflight.iter().take(3) {
+            let safe_note = safety::scrub(&item.note.note);
             println!(
                 "    - [{}] (step {}) {}",
                 item.note.severity.as_str(),
                 item.note.source_step,
-                safety::truncate_utf8(&item.note.note, 140)
+                safety::truncate_utf8(&safe_note, 140)
+            );
+        }
+    }
+    if !delivered.is_empty() {
+        println!("  recent_delivered :");
+        for item in delivered.iter().take(3) {
+            let safe_note = safety::scrub(&item.note.note);
+            println!(
+                "    - [{}] (step {}) {}",
+                item.note.severity.as_str(),
+                item.note.source_step,
+                safety::truncate_utf8(&safe_note, 140)
             );
         }
     }
@@ -1138,11 +1291,19 @@ fn cmd_reset(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
         let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
         let mut st = load_state(&conv_dir)?
             .ok_or_else(|| format!("no advisor state exists yet for conversation '{conv_id}'"))?;
+        sync_generation_file_if_stale(&conv_dir, st.generation);
+        let outbox = Outbox::new(&conv_dir);
+        let prev_pending = outbox.list_pending_for_gen_close_checked(st.generation)?;
+        for p in &prev_pending {
+            st.record_receipt(p.note.id.clone(), "carded", st.branch_max_step, None);
+        }
+        st.clear_final_targets();
         st.generation = st.generation.saturating_add(1);
         let new_gen = st.generation;
         st.reset_target_generation = Some(new_gen);
         let kill_proc = st.backend_proc.take();
         persist_state(&conv_dir, &mut st)?;
+        outbox.move_to_cards_checked(&prev_pending)?;
         let _ = write_generation_file(&conv_dir, new_gen);
         (new_gen, kill_proc)
     };
@@ -1153,8 +1314,8 @@ fn cmd_reset(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
     // Phase 2: strictly follow lock hierarchy (`reviewer.lock -> state.lock`) so we cannot race
     // with a finishing reviewer daemon overwriting guard.json or backend_session, and only reconcile
     // attempts strictly older than `target_gen` so concurrent new-generation injections are preserved!
-    let (ws, sessions_to_clean) = {
-        let _rev_lock = ReviewerLockGuard::acquire_blocking(&conv_dir, Duration::from_secs(10))?;
+    let rev_lock = ReviewerLockGuard::acquire_blocking(&conv_dir, Duration::from_secs(10))?;
+    let phase2_res = (|| -> Result<(PathBuf, Vec<crate::state::SessionHandle>), String> {
         let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
         let mut st = load_state(&conv_dir)?
             .ok_or_else(|| format!("no advisor state exists yet for conversation '{conv_id}'"))?;
@@ -1177,6 +1338,7 @@ fn cmd_reset(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
         if let Some(s) = st.session_to_cleanup.take() {
             to_clean.push(s);
         }
+        st.session_epoch = st.session_epoch.saturating_add(1);
         st.health.reset();
         st.consecutive_quarantines = 0;
         st.reconcile_note = None;
@@ -1187,8 +1349,15 @@ fn cmd_reset(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
         g.reset();
         g.save(&conv_dir)?;
         persist_state(&conv_dir, &mut st)?;
-        (ws, to_clean)
-    };
+        Ok((ws, to_clean))
+    })();
+
+    // Release reviewer.lock via unified handoff (wrote_heartbeat = false) so any new post-reset
+    // work or Pending FinalTarget that arrived while reset held reviewer.lock is never orphaned!
+    let _ = reviewer::release_reviewer_lock_and_handoff(
+        rev_lock, false, data_dir, &conv_id, &conv_dir, None, None, true,
+    );
+    let (ws, sessions_to_clean) = phase2_res?;
 
     let loaded = Config::load(data_dir, Some(&ws));
     let env_ctx = HostEnv {
@@ -1276,6 +1445,16 @@ pub fn perform_gc(
         // conversation creates a fresh directory cleanly and is NEVER wiped by `remove_dir_all`!
         let staged = {
             let Ok(_slock) = StateLockGuard::acquire(&entry.dir, Duration::from_millis(200)) else {
+                let _ = reviewer::release_reviewer_lock_and_handoff(
+                    rev_lock,
+                    false,
+                    data_dir,
+                    &entry.conv_id,
+                    &entry.dir,
+                    None,
+                    None,
+                    true,
+                );
                 continue;
             };
             let state_path = entry.dir.join("state.json");
@@ -1286,13 +1465,49 @@ pub fn perform_gc(
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(u64::MAX);
             if fresh_mtime >= cutoff_ms {
+                drop(_slock);
+                // Conversation became active while GC held reviewer.lock -> hand off cleanly!
+                let _ = reviewer::release_reviewer_lock_and_handoff(
+                    rev_lock,
+                    false,
+                    data_dir,
+                    &entry.conv_id,
+                    &entry.dir,
+                    None,
+                    None,
+                    true,
+                );
                 continue;
             }
             let st = match load_state(&entry.dir) {
                 Ok(Some(s)) => s,
-                _ => continue,
+                _ => {
+                    drop(_slock);
+                    let _ = reviewer::release_reviewer_lock_and_handoff(
+                        rev_lock,
+                        false,
+                        data_dir,
+                        &entry.conv_id,
+                        &entry.dir,
+                        None,
+                        None,
+                        true,
+                    );
+                    continue;
+                }
             };
             if ensure_private_dir(&trash_root).is_err() {
+                drop(_slock);
+                let _ = reviewer::release_reviewer_lock_and_handoff(
+                    rev_lock,
+                    false,
+                    data_dir,
+                    &entry.conv_id,
+                    &entry.dir,
+                    None,
+                    None,
+                    true,
+                );
                 continue;
             }
             let trash_dir =
@@ -1311,11 +1526,34 @@ pub fn perform_gc(
         };
 
         let (renamed_ok, trash_dir, ws, sessions) = staged;
+        #[cfg(unix)]
+        if !renamed_ok {
+            let _ = reviewer::release_reviewer_lock_and_handoff(
+                rev_lock,
+                false,
+                data_dir,
+                &entry.conv_id,
+                &entry.dir,
+                None,
+                None,
+                true,
+            );
+            continue;
+        }
         drop(rev_lock);
 
         #[cfg(not(unix))]
         let renamed_ok = renamed_ok || fs::rename(&entry.dir, &trash_dir).is_ok();
         if !renamed_ok {
+            #[cfg(not(unix))]
+            let _ = reviewer::handoff_after_unlock(
+                data_dir,
+                &entry.conv_id,
+                &entry.dir,
+                None,
+                None,
+                true,
+            );
             continue;
         }
 

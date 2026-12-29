@@ -791,3 +791,139 @@ fn ctl_converges_on_antigravity_app_data_dir_without_explicit_data_dir() {
         "expected ctl list to discover {conv_id} via ANTIGRAVITY_APP_DATA_DIR, got: {stdout}"
     );
 }
+
+#[test]
+fn ctl_status_cold_cache_zero_write_zero_subprocess_and_ctl_list_ranks_blockers_first() {
+    use agy_advisor::config::Severity;
+    use agy_advisor::outbox::Outbox;
+    use agy_advisor::state::{NoteProvenance, State, conversation_dir, persist_state};
+
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    // Configure a poisoned codex binary that creates a trap marker if EVER spawned!
+    let trap_marker = tmp.path().join("codex_was_spawned.marker");
+    #[cfg(unix)]
+    let fake_codex = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = tmp.path().join("fake-codex");
+        fs::write(&p, format!("#!/bin/sh\ntouch {:?}\nexit 99\n", trap_marker)).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    #[cfg(not(unix))]
+    let fake_codex = tmp.path().join("nonexistent-codex.exe");
+
+    // Global config uses codex backend + legacy `notify_desktop = true` (must be ignored cleanly!)
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"codex\"\nnotify_desktop = true\n[backends.codex]\nbin = {:?}\n",
+            fake_codex.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    // Conversation A (older mtime): has a live Blocker card
+    let conv_blocker = "conv-older-with-blocker";
+    let dir_blocker = conversation_dir(&data, conv_blocker);
+    let mut st_a = State {
+        conv_id: conv_blocker.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        human_turn_seq: 3,
+        ..State::default()
+    };
+    let ob_a = Outbox::new(&dir_blocker);
+    ob_a.ensure_dirs().unwrap();
+    let blk = Outbox::make_note_with_provenance(
+        &mut st_a,
+        0,
+        12,
+        Some(3),
+        NoteProvenance::Final,
+        Severity::Blocker,
+        "Critical missing rollback guard in payment handler".into(),
+        true,
+    );
+    ob_a.enqueue_card(&blk).unwrap();
+    persist_state(&dir_blocker, &mut st_a).unwrap();
+
+    // Sleep briefly so Conversation B has strictly newer mtime
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    // Conversation B (newer mtime): clean, no cards
+    let conv_clean = "conv-newer-clean";
+    let dir_clean = conversation_dir(&data, conv_clean);
+    let mut st_b = State {
+        conv_id: conv_clean.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        human_turn_seq: 1,
+        ..State::default()
+    };
+    persist_state(&dir_clean, &mut st_b).unwrap();
+
+    let data_str = data.to_str().unwrap();
+
+    // 1. Cold-cache `ctl status` (both targeted and global fallback) MUST succeed with ZERO
+    //    subprocesses spawned and ZERO cache directory/file writes!
+    let (ok_s, out_s, err_s) = run_cmd(
+        &[
+            "ctl",
+            "--data-dir",
+            data_str,
+            "--conv",
+            conv_blocker,
+            "status",
+        ],
+        &[],
+    );
+    assert!(ok_s, "ctl status failed: {err_s}");
+    assert!(
+        out_s.contains("queued_cards  : (1 [BLOCKER] waiting)"),
+        "expected Blocker-highlighted queued_cards in status:\n{out_s}"
+    );
+    assert!(out_s.contains("Critical missing rollback guard"));
+
+    let (ok_g, out_g, err_g) = run_cmd(
+        &["ctl", "--data-dir", data_str, "status"],
+        &[("ANTIGRAVITY_CONVERSATION_ID", "")],
+    );
+    assert!(ok_g, "global ctl status failed: {err_g}");
+    assert!(out_g.contains("backend : codex"));
+
+    assert!(
+        !trap_marker.exists(),
+        "cold-cache ctl status MUST NEVER spawn codex debug models!"
+    );
+    assert!(
+        !data.join("backends").exists(),
+        "cold-cache ctl status MUST NEVER write models.cache.json or create backends/ dir!"
+    );
+
+    // 2. `ctl list --limit 1` ranks Blocker-bearing conversation FIRST before truncation!
+    let (ok_l, out_l, err_l) = run_cmd(
+        &["ctl", "--data-dir", data_str, "list", "--limit", "1"],
+        &[],
+    );
+    assert!(ok_l, "ctl list failed: {err_l}");
+    assert!(
+        out_l.contains(conv_blocker) && out_l.contains("[BLOCKER]"),
+        "expected older Blocker conv to rank first before --limit 1:\n{out_l}"
+    );
+    assert!(
+        !out_l.contains(conv_clean),
+        "limit=1 should show only the top-ranked Blocker conv:\n{out_l}"
+    );
+
+    // 3. `ctl --latest status` MUST remain strictly chronological (resolving conv_clean)!
+    let (ok_lat, out_lat, err_lat) =
+        run_cmd(&["ctl", "--data-dir", data_str, "--latest", "status"], &[]);
+    assert!(ok_lat, "ctl --latest status failed: {err_lat}");
+    assert!(
+        out_lat.contains(conv_clean),
+        "--latest must stay chronological and select newest conv:\n{out_lat}"
+    );
+}

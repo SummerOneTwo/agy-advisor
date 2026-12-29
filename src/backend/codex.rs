@@ -1074,6 +1074,44 @@ impl AdvisorBackend for CodexBackend {
         })
     }
 
+    fn list_models_cached_only(&self, env_ctx: &HostEnv) -> Vec<ModelInfo> {
+        let codex_home = resolve_codex_home();
+        let config_toml = codex_home.join("config.toml");
+        let config_mtime = file_mtime_ms(&config_toml);
+
+        let catalog_path = fs::read_to_string(&config_toml)
+            .ok()
+            .and_then(|s| s.parse::<toml::Value>().ok())
+            .and_then(|v| {
+                v.get("model_catalog_json")
+                    .and_then(|c| c.as_str())
+                    .map(|raw| {
+                        if let Some(rest) = raw.strip_prefix("~/") {
+                            user_home_dir().join(rest)
+                        } else {
+                            let p = PathBuf::from(raw);
+                            if p.is_relative() {
+                                codex_home.join(p)
+                            } else {
+                                p
+                            }
+                        }
+                    })
+            });
+        let catalog_mtime = catalog_path.as_deref().map(file_mtime_ms).unwrap_or(0);
+
+        let cache_path = env_ctx.data_dir.join("backends/codex/models.cache.json");
+        if let Ok(text) = fs::read_to_string(&cache_path)
+            && let Ok(cached) = serde_json::from_str::<ModelsCache>(&text)
+            && cached.config_mtime_ms == config_mtime
+            && cached.catalog_mtime_ms == catalog_mtime
+            && !cached.models.is_empty()
+        {
+            return cached.models;
+        }
+        Vec::new()
+    }
+
     fn list_models(&self, env_ctx: &HostEnv) -> Result<Vec<ModelInfo>, String> {
         let codex_home = resolve_codex_home();
         let config_toml = codex_home.join("config.toml");

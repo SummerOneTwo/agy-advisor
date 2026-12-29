@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -7,25 +8,479 @@ use serde_json::json;
 use crate::backend::{
     AdvisorBackend, HostEnv, ReviewErrorKind, ReviewOutcome, ReviewRequest, create_backend,
 };
-use crate::config::{Config, LogLevel, ReviewMode, SessionMode};
+use crate::config::{Config, LogLevel, ReviewMode, SessionMode, Severity};
 use crate::context;
-use crate::guard::{AdvisorEmissionGuard, GuardDecision, UndeliveredCandidate};
-use crate::hook::{ReconcileContext, reconcile_active_attempt};
+use crate::guard::{
+    AdvisorEmissionGuard, GuardDecision, UndeliveredCandidate, compute_protected_undelivered_ids,
+};
+use crate::hook::{ReconcileContext, reconcile_active_attempt, spawn_detached_reviewer};
 use crate::model::{self, ResolvedModelSelection};
 use crate::obs::{self, AdvisorAudit, AuditedNote, NoteDisposition};
-use crate::outbox::{Outbox, OutboxNote};
-use crate::prompt::{self, BatchBoundary, PROMPT_PROTOCOL_VERSION, UpdateRenderInput};
+use crate::outbox::{Outbox, OutboxNote, SelectedNote};
+use crate::prompt::{
+    self, AuthoritativeMode, BatchBoundary, PROMPT_PROTOCOL_VERSION, UpdateRenderInput,
+};
 use crate::safety;
 use crate::state::{
-    Boundary, HostAsyncKind, ProcRef, Receipt, ReviewerLockGuard, Rewind, State, StateLockGuard,
-    conversation_dir, current_proc_ref, load_state, now_ms, persist_state, remove_heartbeat,
-    safe_kill_proc_group, touch_heartbeat,
+    AwaitingHostStop, FinalStatus, FinalTarget, HostAsyncKind, NoteProvenance, ProcRef, Receipt,
+    RetiredFinalReason, ReviewCursor, ReviewerLockGuard, Rewind, State, StateLockGuard,
+    conversation_dir, current_proc_ref, is_reviewer_running, load_state, now_ms, persist_state,
+    remove_heartbeat, safe_kill_proc_group, sync_generation_file_if_stale, touch_heartbeat,
 };
-use crate::transcript::{self, TranscriptBatch};
+use crate::transcript::{self, DIGEST_MAX_BYTES, PageFacts, TranscriptBatch, digest_scan_window};
 
 const STATE_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_IDLE_TICKS: u32 = 8;
+const MAX_ASK_DRAIN_CALLS: u32 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleTier {
+    MandatoryFinal,
+    PriorityImmediate,
+    StandardSubstantive,
+    ReadOnlyObservation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduleDecision {
+    pub runnable: bool,
+    pub tier: Option<ScheduleTier>,
+    pub reason: &'static str,
+    pub charge_turn_budget: bool,
+    pub update_trigger_inv: bool,
+    pub min_steps: u32,
+    pub target_final: Option<FinalTarget>,
+    pub read_end_cap: Option<u64>,
+}
+
+impl ScheduleDecision {
+    fn blocked(reason: &'static str) -> Self {
+        Self {
+            runnable: false,
+            tier: None,
+            reason,
+            charge_turn_budget: false,
+            update_trigger_inv: false,
+            min_steps: 0,
+            target_final: None,
+            read_end_cap: None,
+        }
+    }
+}
+
+/// Pure dual-mode 4-tier scheduler shared by Hooks (`page == None`, lightweight wakeup hint)
+/// and Reviewer (`page == Some(&PageFacts)`, authoritative page-local admission).
+pub fn evaluate_schedule(
+    state: &State,
+    cfg: &Config,
+    inv_watermark: u64,
+    page: Option<&PageFacts>,
+) -> ScheduleDecision {
+    if !state.effective_enabled(cfg) {
+        return ScheduleDecision::blocked("skip_disabled");
+    }
+    if !state.health.can_run(now_ms()) {
+        return ScheduleDecision::blocked("health_paused_or_halted");
+    }
+
+    // Tier 1: MandatoryFinal (exempt from turn review budget and trigger_inv watermark).
+    // Runs earliest pending FinalTarget in chronological order (including T_{n-1} even if
+    // the current turn T_n has an active AwaitingHostStop!).
+    if let Some(slot) = state.earliest_pending_final() {
+        let cap = state.meta.byte_offset.min(slot.target.through_byte_offset);
+        return ScheduleDecision {
+            runnable: true,
+            tier: Some(ScheduleTier::MandatoryFinal),
+            reason: "mandatory_final",
+            charge_turn_budget: false,
+            update_trigger_inv: false,
+            min_steps: 0,
+            target_final: Some(slot.target),
+            read_end_cap: Some(cap),
+        };
+    }
+
+    if cfg.review_mode != ReviewMode::Turn {
+        return ScheduleDecision::blocked("review_mode_agent_end");
+    }
+    if state.in_plan_mode {
+        return ScheduleDecision::blocked("in_plan_mode");
+    }
+    if !cfg.review_pure_chat && state.turn_substantive_tools == 0 {
+        return ScheduleDecision::blocked("pure_chat_skipped");
+    }
+
+    // Structured AwaitingHostStop gate: never launch speculative automatic reviews on a bare
+    // yield PLANNER_RESPONSE before the authoritative Stop hook arrives.
+    let active_awaiting = state.awaiting_host_stop.filter(|aw| {
+        aw.generation == state.generation
+            && aw.branch_epoch == state.branch_epoch
+            && aw.human_turn_seq == state.human_turn_seq
+            && aw.loop_seq == state.loop_seq
+    });
+    match (active_awaiting, page) {
+        (Some(aw), None) if aw.through_byte_offset > state.review_cursor.byte_offset => {
+            return ScheduleDecision::blocked("awaiting_host_stop");
+        }
+        (Some(aw), Some(pf)) if pf.end_offset >= aw.through_byte_offset => {
+            return ScheduleDecision::blocked("awaiting_host_stop");
+        }
+        _ => {}
+    }
+
+    let cursor_off = state.review_cursor.byte_offset;
+    if state.meta.byte_offset <= cursor_off {
+        return ScheduleDecision::blocked("no_unreviewed_bytes");
+    }
+
+    let m = cfg.max_reviews_per_turn;
+    if state.reviews_this_turn >= m {
+        return ScheduleDecision::blocked("max_reviews_per_turn_reached");
+    }
+    let reserve = (m / 4).min(2);
+    let ordinary_cap = m.saturating_sub(reserve);
+    let dist = inv_watermark.saturating_sub(state.last_review_trigger_inv);
+    let interval = cfg.review_interval;
+    let read_cap = Some(state.meta.byte_offset);
+
+    let async_pause_active = state.host_async_signal.is_some_and(|sig| {
+        sig.kind == HostAsyncKind::NotFullyIdle
+            && sig.generation == state.generation
+            && sig.branch_epoch == state.branch_epoch
+            && sig.human_turn_seq == state.human_turn_seq
+            && sig.transcript_offset > cursor_off
+    });
+
+    match page {
+        None => {
+            let has_unread_priority = state.signals.last_priority_end > cursor_off;
+            let has_unread_edit = state.signals.last_edit_end > cursor_off;
+            let has_unread_non_ro = state.signals.last_non_read_only_end > cursor_off;
+            let has_unread_substantive = state.signals.last_substantive_end > cursor_off
+                || state.signals_need_rescan
+                || cfg.review_pure_chat;
+
+            if (async_pause_active && (has_unread_substantive || has_unread_priority))
+                || has_unread_priority
+            {
+                return ScheduleDecision {
+                    runnable: true,
+                    tier: Some(ScheduleTier::PriorityImmediate),
+                    reason: "priority_immediate",
+                    charge_turn_budget: true,
+                    update_trigger_inv: true,
+                    min_steps: 1,
+                    target_final: None,
+                    read_end_cap: read_cap,
+                };
+            }
+            if state.reviews_this_turn < ordinary_cap
+                && (has_unread_non_ro || has_unread_edit || state.signals_need_rescan)
+                && dist >= interval
+            {
+                return ScheduleDecision {
+                    runnable: true,
+                    tier: Some(ScheduleTier::StandardSubstantive),
+                    reason: "standard_substantive",
+                    charge_turn_budget: true,
+                    update_trigger_inv: true,
+                    min_steps: cfg.min_batch_steps,
+                    target_final: None,
+                    read_end_cap: read_cap,
+                };
+            }
+            if state.reviews_this_turn >= ordinary_cap
+                && has_unread_edit
+                && dist >= interval.saturating_mul(2)
+            {
+                return ScheduleDecision {
+                    runnable: true,
+                    tier: Some(ScheduleTier::StandardSubstantive),
+                    reason: "edit_reserve_slot",
+                    charge_turn_budget: true,
+                    update_trigger_inv: true,
+                    min_steps: cfg.min_batch_steps,
+                    target_final: None,
+                    read_end_cap: read_cap,
+                };
+            }
+            if state.reviews_this_turn < ordinary_cap
+                && has_unread_substantive
+                && dist >= interval.saturating_mul(3)
+            {
+                return ScheduleDecision {
+                    runnable: true,
+                    tier: Some(ScheduleTier::ReadOnlyObservation),
+                    reason: "read_only_observation",
+                    charge_turn_budget: true,
+                    update_trigger_inv: true,
+                    min_steps: cfg.min_batch_steps,
+                    target_final: None,
+                    read_end_cap: read_cap,
+                };
+            }
+            if state.reviews_this_turn >= ordinary_cap {
+                ScheduleDecision::blocked("ordinary_quota_exhausted")
+            } else {
+                ScheduleDecision::blocked("cadence_throttled")
+            }
+        }
+        Some(pf) => {
+            if pf.meaningful_steps == 0 {
+                return ScheduleDecision::blocked("no_new_steps");
+            }
+
+            // Tier 2: PriorityImmediate (page-local priority or non-capped async pause).
+            let pause_on_this_page = async_pause_active
+                && !pf.capped_mid_stream
+                && (pf.has_substantive || pf.has_priority);
+            if pf.has_priority || pause_on_this_page {
+                return ScheduleDecision {
+                    runnable: true,
+                    tier: Some(ScheduleTier::PriorityImmediate),
+                    reason: if pf.has_priority {
+                        "priority_immediate"
+                    } else {
+                        "async_pause_immediate"
+                    },
+                    charge_turn_budget: true,
+                    update_trigger_inv: true,
+                    min_steps: 1,
+                    target_final: None,
+                    read_end_cap: read_cap,
+                };
+            }
+
+            // Head-of-line prefix draining when priority/async signal sits on a LATER 64 KiB page:
+            // allowed ONLY within ordinary quota (< M - R), NEVER consumes edit reserve slots!
+            let later_priority_or_async = pf.capped_mid_stream
+                && (state.signals.last_priority_end > pf.end_offset
+                    || (async_pause_active
+                        && state
+                            .host_async_signal
+                            .is_some_and(|s| s.transcript_offset > pf.end_offset)));
+            if later_priority_or_async && state.reviews_this_turn < ordinary_cap {
+                return ScheduleDecision {
+                    runnable: true,
+                    tier: Some(ScheduleTier::PriorityImmediate),
+                    reason: "priority_prefix_drain",
+                    charge_turn_budget: true,
+                    update_trigger_inv: true,
+                    min_steps: 1,
+                    target_final: None,
+                    read_end_cap: read_cap,
+                };
+            }
+
+            // Tier 3: StandardSubstantive (ordinary < M - R at dist >= I; reserve < M strictly
+            // requiring page-local `pf.has_edit == true` at dist >= 2I).
+            if state.reviews_this_turn < ordinary_cap
+                && (pf.has_non_read_only || pf.has_edit)
+                && dist >= interval
+            {
+                if pf.meaningful_steps < cfg.min_batch_steps {
+                    return ScheduleDecision::blocked("min_batch_steps_not_met");
+                }
+                return ScheduleDecision {
+                    runnable: true,
+                    tier: Some(ScheduleTier::StandardSubstantive),
+                    reason: "standard_substantive",
+                    charge_turn_budget: true,
+                    update_trigger_inv: true,
+                    min_steps: cfg.min_batch_steps,
+                    target_final: None,
+                    read_end_cap: read_cap,
+                };
+            }
+            if state.reviews_this_turn >= ordinary_cap
+                && pf.has_edit
+                && dist >= interval.saturating_mul(2)
+            {
+                if pf.meaningful_steps < cfg.min_batch_steps {
+                    return ScheduleDecision::blocked("min_batch_steps_not_met");
+                }
+                return ScheduleDecision {
+                    runnable: true,
+                    tier: Some(ScheduleTier::StandardSubstantive),
+                    reason: "edit_reserve_slot",
+                    charge_turn_budget: true,
+                    update_trigger_inv: true,
+                    min_steps: cfg.min_batch_steps,
+                    target_final: None,
+                    read_end_cap: read_cap,
+                };
+            }
+
+            // Tier 4: ReadOnlyObservation (< M - R, dist >= 3I).
+            if state.reviews_this_turn < ordinary_cap && dist >= interval.saturating_mul(3) {
+                if pf.meaningful_steps < cfg.min_batch_steps {
+                    return ScheduleDecision::blocked("min_batch_steps_not_met");
+                }
+                return ScheduleDecision {
+                    runnable: true,
+                    tier: Some(ScheduleTier::ReadOnlyObservation),
+                    reason: "read_only_observation",
+                    charge_turn_budget: true,
+                    update_trigger_inv: true,
+                    min_steps: cfg.min_batch_steps,
+                    target_final: None,
+                    read_end_cap: read_cap,
+                };
+            }
+
+            if later_priority_or_async || state.reviews_this_turn >= ordinary_cap {
+                ScheduleDecision::blocked("head_of_line_deferred")
+            } else {
+                ScheduleDecision::blocked("cadence_throttled")
+            }
+        }
+    }
+}
+
+/// Complete state snapshot captured before releasing `reviewer.lock` so post-unlock double-check
+/// detects byte appends, cursor version bumps, async signals, or new targets while suppressing
+/// spin on the exact same already-checked unrunnable work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitSnapshot {
+    pub generation: u64,
+    pub branch_epoch: u64,
+    pub human_turn_seq: u64,
+    pub loop_seq: u64,
+    pub meta_byte_offset: u64,
+    pub cursor_offset: u64,
+    pub cursor_version: u64,
+    pub host_async_seq: u64,
+    pub invocation_count: u64,
+    pub awaiting_host_stop: Option<AwaitingHostStop>,
+    pub pending_final_head: Option<FinalTarget>,
+    pub reset_target_generation: Option<u64>,
+}
+
+impl ExitSnapshot {
+    pub fn from_state(st: &State) -> Self {
+        Self {
+            generation: st.generation,
+            branch_epoch: st.branch_epoch,
+            human_turn_seq: st.human_turn_seq,
+            loop_seq: st.loop_seq,
+            meta_byte_offset: st.meta.byte_offset,
+            cursor_offset: st.review_cursor.byte_offset,
+            cursor_version: st.review_cursor.cursor_version,
+            host_async_seq: st.host_async_seq,
+            invocation_count: st.invocation_count,
+            awaiting_host_stop: st.awaiting_host_stop,
+            pending_final_head: st.earliest_pending_final().map(|s| s.target),
+            reset_target_generation: st.reset_target_generation,
+        }
+    }
+}
+
+/// Unified cursor advancement helper retaining `digest_scan_window(DIGEST_MAX_BYTES)` (96 KiB)
+/// of dead ranges behind the cursor across all 3 cursor-update sites.
+fn advance_review_cursor(state: &mut State, next_cursor: ReviewCursor) {
+    let retain_floor = next_cursor
+        .byte_offset
+        .saturating_sub(digest_scan_window(DIGEST_MAX_BYTES));
+    state.review_cursor = next_cursor;
+    state.prune_dead_ranges_before(retain_floor);
+}
+
+/// Non-lock-holder wakeup helper (used by `PostInvocation` and `Stop` strictly OUTSIDE `state.lock`).
+pub fn kick_reviewer_if_eligible(
+    data_dir: &Path,
+    conv_id: &str,
+    conv_dir: &Path,
+) -> Result<Option<u32>, String> {
+    if is_reviewer_running(conv_dir) {
+        return Ok(None);
+    }
+    let pid = spawn_detached_reviewer(data_dir, conv_id)?;
+    Ok(Some(pid))
+}
+
+/// Unified lock-holder release & handoff protocol (used by daemon exits, `ctl ask`, `ctl reset`
+/// Phase 2, and `ctl gc` when abandoning deletion of a refreshed live conversation).
+/// Strictly drops `reviewer.lock` BEFORE acquiring `state.lock`, and ALWAYS hands off any valid
+/// unserviced `Pending FinalTarget` even when exit and post-unlock snapshots are identical.
+#[allow(clippy::too_many_arguments)]
+pub fn release_reviewer_lock_and_handoff(
+    rev_lock: ReviewerLockGuard,
+    wrote_heartbeat: bool,
+    data_dir: &Path,
+    conv_id: &str,
+    conv_dir: &Path,
+    exit_snap: Option<&ExitSnapshot>,
+    unservicable_final: Option<FinalTarget>,
+    spawn_detached: bool,
+) -> Result<bool, String> {
+    if wrote_heartbeat {
+        remove_heartbeat(conv_dir);
+    }
+    drop(rev_lock);
+    handoff_after_unlock(
+        data_dir,
+        conv_id,
+        conv_dir,
+        exit_snap,
+        unservicable_final,
+        spawn_detached,
+    )
+}
+
+/// Post-unlock eligibility check and conditional detached reviewer handoff.
+/// Callers MUST drop `ReviewerLockGuard` before invoking this helper so `state.lock` is never
+/// acquired in reverse lock order.
+pub fn handoff_after_unlock(
+    data_dir: &Path,
+    conv_id: &str,
+    conv_dir: &Path,
+    exit_snap: Option<&ExitSnapshot>,
+    unservicable_final: Option<FinalTarget>,
+    spawn_detached: bool,
+) -> Result<bool, String> {
+    let need_handoff = {
+        let Ok(_slock) = StateLockGuard::acquire(conv_dir, STATE_LOCK_TIMEOUT) else {
+            return Ok(false);
+        };
+        let Ok(Some(st)) = load_state(conv_dir) else {
+            return Ok(false);
+        };
+        // Yield cleanly to an in-progress `ctl reset` Phase 2, which will perform handoff itself.
+        if st.reset_target_generation.is_some() {
+            return Ok(false);
+        }
+        let ws_root = PathBuf::from(&st.workspace_root);
+        let loaded = Config::load(
+            data_dir,
+            (!st.workspace_root.is_empty()).then_some(ws_root.as_path()),
+        );
+        let cfg = &loaded.config;
+        let transcript_exists =
+            !st.transcript_path.is_empty() && Path::new(&st.transcript_path).is_file();
+        if !transcript_exists || !st.effective_enabled(cfg) || !st.health.can_run(now_ms()) {
+            false
+        } else {
+            let post_snap = ExitSnapshot::from_state(&st);
+            let decision = evaluate_schedule(&st, cfg, st.invocation_count, None);
+            if !decision.runnable {
+                false
+            } else if let Some(ft) = decision.target_final {
+                // Any valid, unserviced Pending FinalTarget ALWAYS triggers handoff even on
+                // identical snapshots (only suppressed if this holder just proved ft unfulfillable).
+                Some(ft) != unservicable_final
+            } else {
+                // Non-final runnable work: suppress spin ONLY if exit_snap explicitly matched post_snap.
+                exit_snap.is_none_or(|es| es != &post_snap)
+            }
+        }
+    };
+
+    if need_handoff && spawn_detached && !is_reviewer_running(conv_dir) {
+        let _ = spawn_detached_reviewer(data_dir, conv_id);
+    }
+    Ok(need_handoff)
+}
 
 /// Main detached reviewer daemon loop implementing docs/reviewer.md.
 pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String> {
@@ -77,8 +532,8 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
 
         let mut idle_ticks = 0u32;
         let mut transient_failures = 0u32;
-        let mut last_scanned_end_offset = 0u64;
-        let mut last_scanned_branch_epoch = 0u64;
+        let mut exit_snap: Option<ExitSnapshot> = None;
+        let mut unservicable_final: Option<FinalTarget> = None;
         let exit_reason: &'static str;
 
         loop {
@@ -90,6 +545,7 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                     exit_reason = "missing_state";
                     break;
                 };
+                sync_generation_file_if_stale(&conv_dir, st.generation);
                 let to_clean = st.session_to_cleanup.take();
                 if to_clean.is_some() {
                     let _ = persist_state(&conv_dir, &mut st);
@@ -116,6 +572,7 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
             }
 
             if !snap.effective_enabled(cfg) || !snap.health.can_run(now_ms()) {
+                exit_snap = Some(ExitSnapshot::from_state(&snap));
                 exit_reason = "disabled_or_unhealthy";
                 break;
             }
@@ -124,7 +581,6 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
             let backend = match create_backend(active_backend_id) {
                 Ok(b) => b,
                 Err(e) => {
-                    // Record health failure so post-unlock double-check never spins at 100% CPU
                     if let Ok(_slock) = StateLockGuard::acquire(&conv_dir, STATE_LOCK_TIMEOUT)
                         && let Ok(Some(mut st)) = load_state(&conv_dir)
                     {
@@ -137,9 +593,18 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                         "unsupported_backend",
                         json!({ "backend": active_backend_id, "error": e }),
                     );
+                    exit_snap = Some(ExitSnapshot::from_state(&snap));
                     exit_reason = "disabled_or_unhealthy";
                     break;
                 }
+            };
+
+            let pre_decision = evaluate_schedule(&snap, cfg, snap.invocation_count, None);
+            let target_final = pre_decision.target_final;
+            let read_end_cap = if let Some(ft) = target_final {
+                Some(snap.meta.byte_offset.min(ft.through_byte_offset))
+            } else {
+                Some(snap.meta.byte_offset)
             };
 
             let batch_snap = BatchSnapshot {
@@ -147,28 +612,53 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                 branch_epoch: snap.branch_epoch,
                 cursor_offset: snap.review_cursor.byte_offset,
                 cursor_version: snap.review_cursor.cursor_version,
+                invocation_count: snap.invocation_count,
             };
 
             let transcript_path = PathBuf::from(&snap.transcript_path);
-            let mut batch = transcript::read_batch(
+            // Zero-delta / truncated-file verification for MandatoryFinal targets before reading
+            if let Some(ft) = target_final {
+                let file_len = std::fs::metadata(&transcript_path)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len());
+                if file_len.is_none_or(|len| len < ft.through_byte_offset) {
+                    if let Ok(_slock) = StateLockGuard::acquire(&conv_dir, STATE_LOCK_TIMEOUT)
+                        && let Ok(Some(mut st)) = load_state(&conv_dir)
+                    {
+                        if let Some(slot) = st.find_final_slot_mut(ft) {
+                            slot.status = FinalStatus::Unverified;
+                        }
+                        let _ = persist_state(&conv_dir, &mut st);
+                        exit_snap = Some(ExitSnapshot::from_state(&st));
+                    }
+                    unservicable_final = Some(ft);
+                    exit_reason = "unfulfillable_final_boundary";
+                    break;
+                }
+            }
+
+            let mut batch = transcript::read_batch_with_ceiling(
                 &snap.review_cursor,
                 &snap.dead_ranges,
                 &transcript_path,
                 cfg,
+                read_end_cap,
+                None,
             )?;
-            // Anchor `source_turn` & `next_cursor.current_turn_seq` to `state.user_turn_steps`
-            // so pre-v0.2.0 upgraded cursors self-heal immediately and never misroute notes!
-            let resolved_turn = snap.resolve_batch_turn_seq(batch.max_step, batch.last_user_step);
+            let resolved_turn = if let Some(ft) = target_final {
+                if !batch.capped_mid_stream && batch.end_offset == ft.through_byte_offset {
+                    ft.human_turn_seq
+                } else {
+                    snap.resolve_batch_turn_seq(batch.max_step, batch.last_user_step)
+                }
+            } else {
+                snap.resolve_batch_turn_seq(batch.max_step, batch.last_user_step)
+            };
             batch.source_turn = resolved_turn;
             batch.next_cursor.current_turn_seq = resolved_turn;
-            last_scanned_end_offset = batch.end_offset;
-            last_scanned_branch_epoch = snap.branch_epoch;
 
-            let final_needed = snap.final_boundary.is_some_and(|fb| {
-                fb.generation == snap.generation && !snap.is_final_review_done(fb)
-            });
-
-            if batch.meaningful_steps == 0 && !final_needed {
+            if batch.meaningful_steps == 0 && target_final.is_none() {
                 if batch.end_offset > snap.review_cursor.byte_offset {
                     let _slock = StateLockGuard::acquire(&conv_dir, STATE_LOCK_TIMEOUT)?;
                     if let Some(mut st) = load_state(&conv_dir)?
@@ -176,8 +666,7 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                         && st.review_cursor.byte_offset == snap.review_cursor.byte_offset
                         && st.review_cursor.cursor_version == snap.review_cursor.cursor_version
                     {
-                        st.review_cursor = batch.next_cursor.clone();
-                        st.prune_dead_ranges_before(batch.end_offset);
+                        advance_review_cursor(&mut st, batch.next_cursor.clone());
                         let _ = persist_state(&conv_dir, &mut st);
                     }
                 }
@@ -191,6 +680,7 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                     );
                 }
                 if idle_ticks >= MAX_IDLE_TICKS {
+                    exit_snap = Some(ExitSnapshot::from_state(&snap));
                     exit_reason = "idle_timeout";
                     break;
                 }
@@ -199,73 +689,41 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
             }
             idle_ticks = 0;
 
-            let final_requested_and_reached = !batch.capped_mid_stream
-                && final_needed
-                && snap
-                    .final_boundary
-                    .is_some_and(|fb| batch.end_offset >= fb.transcript_size);
+            let page_decision =
+                evaluate_schedule(&snap, cfg, snap.invocation_count, Some(&batch.page_facts));
+            if !page_decision.runnable {
+                exit_snap = Some(ExitSnapshot::from_state(&snap));
+                exit_reason = page_decision.reason;
+                break;
+            }
+
             let boundary = prompt::classify_batch_boundary(
                 &batch,
-                final_needed,
-                snap.final_boundary,
+                AuthoritativeMode::LiveHost,
+                target_final,
                 snap.host_async_signal,
+                snap.generation,
                 snap.branch_epoch,
             );
             let is_final = boundary.is_final();
 
-            // Prevent infinite empty-batch backend loop if final_boundary points beyond missing/truncated file
-            if final_needed
+            // Guard against zero-progress loop if MandatoryFinal couldn't advance to target offset
+            if let Some(ft) = target_final
                 && !is_final
                 && batch.meaningful_steps == 0
                 && batch.end_offset == snap.review_cursor.byte_offset
             {
-                let file_len = std::fs::metadata(&transcript_path)
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                let unfulfillable = !transcript_path.exists()
-                    || snap
-                        .final_boundary
-                        .is_some_and(|fb| file_len < fb.transcript_size);
-                if unfulfillable {
-                    if let Ok(_slock) = StateLockGuard::acquire(&conv_dir, STATE_LOCK_TIMEOUT)
-                        && let Ok(Some(mut st)) = load_state(&conv_dir)
-                    {
-                        st.final_boundary = None;
-                        let _ = persist_state(&conv_dir, &mut st);
+                if let Ok(_slock) = StateLockGuard::acquire(&conv_dir, STATE_LOCK_TIMEOUT)
+                    && let Ok(Some(mut st)) = load_state(&conv_dir)
+                {
+                    if let Some(slot) = st.find_final_slot_mut(ft) {
+                        slot.status = FinalStatus::Unverified;
                     }
-                    exit_reason = "unfulfillable_final_boundary";
-                    break;
+                    let _ = persist_state(&conv_dir, &mut st);
+                    exit_snap = Some(ExitSnapshot::from_state(&st));
                 }
-                thread::sleep(IDLE_POLL_INTERVAL);
-                continue;
-            }
-
-            if !is_final && !final_needed {
-                if snap.in_plan_mode {
-                    exit_reason = "in_plan_mode";
-                    break;
-                }
-                if !cfg.review_pure_chat && snap.turn_substantive_tools == 0 {
-                    exit_reason = "pure_chat_skipped";
-                    break;
-                }
-                if cfg.review_mode == ReviewMode::AgentEnd {
-                    exit_reason = "review_mode_agent_end";
-                    break;
-                }
-                if batch.meaningful_steps < cfg.min_batch_steps {
-                    exit_reason = "min_batch_steps_not_met";
-                    break;
-                }
-                if snap.reviews_this_turn >= cfg.max_reviews_per_turn {
-                    exit_reason = "max_reviews_per_turn";
-                    break;
-                }
-            }
-
-            // Skip pure-chat yield turns when `review_pure_chat == false` and Stop didn't request a final review
-            if !final_needed && !cfg.review_pure_chat && snap.turn_substantive_tools == 0 {
-                exit_reason = "pure_chat_skipped";
+                unservicable_final = Some(ft);
+                exit_reason = "unfulfillable_final_boundary";
                 break;
             }
 
@@ -286,7 +744,8 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                     "meaningful_steps": batch.meaningful_steps,
                     "skipped_control_or_meta": batch.skipped_control_or_meta_steps,
                     "capped_mid_stream": batch.capped_mid_stream,
-                    "final_needed": final_needed,
+                    "target_final_turn": target_final.map(|f| f.human_turn_seq),
+                    "schedule_reason": page_decision.reason,
                     "is_final": is_final,
                     "boundary": boundary.as_label()
                 }),
@@ -303,14 +762,13 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                 &batch,
                 batch_snap,
                 boundary,
-                final_requested_and_reached,
+                page_decision,
                 false,
                 None,
             )?;
 
             if outcome_kind == "preempted" {
-                // Immediately release reviewer.lock so `ctl reset` / `ctl off` / Stop continuation
-                // never blocks waiting for a preempted daemon to start another backend call.
+                exit_snap = Some(ExitSnapshot::from_state(&snap));
                 exit_reason = "preempted";
                 break;
             } else if outcome_kind == "stale_snapshot" {
@@ -328,62 +786,30 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
             }
         }
 
-        // Release reviewer.lock and perform post-unlock state double-check to eliminate lost wakeups!
-        remove_heartbeat(&conv_dir);
-        drop(_rev_lock);
-
+        // Release reviewer.lock and execute unified post-unlock handoff check.
         let never_reenter = matches!(
             exit_reason,
-            "disabled_or_unhealthy"
-                | "missing_state"
-                | "unfulfillable_final_boundary"
-                | "preempted"
+            "disabled_or_unhealthy" | "missing_state" | "unfulfillable_final_boundary"
         );
         let has_more_work = if never_reenter {
+            remove_heartbeat(&conv_dir);
+            drop(_rev_lock);
             false
         } else {
-            let _slock = StateLockGuard::acquire(&conv_dir, STATE_LOCK_TIMEOUT)?;
-            if let Some(st) = load_state(&conv_dir)? {
-                let ws_root = PathBuf::from(&st.workspace_root);
-                let loaded = Config::load(
-                    data_dir,
-                    (!st.workspace_root.is_empty()).then_some(ws_root.as_path()),
-                );
-                let cfg = &loaded.config;
-                let transcript_exists =
-                    !st.transcript_path.is_empty() && Path::new(&st.transcript_path).is_file();
-                let final_pending = transcript_exists
-                    && st.final_boundary.is_some_and(|fb| {
-                        fb.generation == st.generation && !st.is_final_review_done(fb)
-                    });
-                let new_bytes_or_rewind = st.meta.byte_offset > last_scanned_end_offset
-                    || st.branch_epoch != last_scanned_branch_epoch;
-                let allow_turn_reenter = transcript_exists
-                    && new_bytes_or_rewind
-                    && matches!(
-                        exit_reason,
-                        "idle_timeout"
-                            | "min_batch_steps_not_met"
-                            | "pure_chat_skipped"
-                            | "in_plan_mode"
-                    );
-                let new_turn_work = cfg.review_mode == ReviewMode::Turn
-                    && !st.in_plan_mode
-                    && allow_turn_reenter
-                    && st.meta.byte_offset > st.review_cursor.byte_offset
-                    && st.reviews_this_turn < cfg.max_reviews_per_turn
-                    && (cfg.review_pure_chat || st.turn_substantive_tools > 0);
-                st.effective_enabled(cfg)
-                    && st.health.can_run(now_ms())
-                    && (final_pending || new_turn_work)
-            } else {
-                false
-            }
+            release_reviewer_lock_and_handoff(
+                _rev_lock,
+                true,
+                data_dir,
+                conv_id,
+                &conv_dir,
+                exit_snap.as_ref(),
+                unservicable_final,
+                exit_reason == "preempted",
+            )?
         };
 
-        if !has_more_work {
+        if !has_more_work || exit_reason == "preempted" {
             obs::log_reviewer(&conv_dir, "reviewer_exit", exit_reason, json!({}));
-            // Opportunistic throttled background GC (at most once every 12h, after releasing reviewer.lock)
             let gc_days = Config::load(data_dir, None).config.gc_days;
             let _ = crate::ctl::maybe_run_auto_gc(data_dir, gc_days, conv_id);
             return Ok(());
@@ -398,7 +824,9 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
 }
 
 /// On-demand synchronous review triggered by `/advisor ask [focus]`.
-/// Always delivers notes into `outbox/cards/` per docs/operations.md.
+/// Boundedly drains any blocking automatic `Pending FinalTarget` first to preserve monotonic
+/// cursor ownership, executes with full 4-field snapshot checks (`force_cards = true`, never
+/// touching automatic quotas or verifying `FinalSlot`s), and invokes unified handoff on exit.
 pub fn run_on_demand_review(
     data_dir: &Path,
     conv_id: &str,
@@ -408,80 +836,189 @@ pub fn run_on_demand_review(
     let outbox = Outbox::new(&conv_dir);
     outbox.ensure_dirs()?;
 
-    let _rev_lock = ReviewerLockGuard::acquire_blocking(&conv_dir, Duration::from_secs(60))?;
+    let rev_lock = ReviewerLockGuard::acquire_blocking(&conv_dir, Duration::from_secs(60))?;
     touch_heartbeat(&conv_dir);
 
-    let (snap, stale_sess) = {
-        let _slock = StateLockGuard::acquire(&conv_dir, STATE_LOCK_TIMEOUT)?;
-        let mut st = load_state(&conv_dir)?
-            .ok_or_else(|| "no advisor state found for this conversation yet".to_string())?;
-        let transcript_path = PathBuf::from(&st.transcript_path);
-        let report = transcript::sync_transcript(&mut st, &outbox, &transcript_path)?;
-        let _ = reconcile_active_attempt(
-            &conv_dir,
-            &mut st,
-            &outbox,
-            &report,
-            ReconcileContext::ControlAsk,
-        )?;
-        let to_clean = st.session_to_cleanup.take();
-        persist_state(&conv_dir, &mut st)?;
-        outbox.drop_files(&report.invalidated_pending);
-        (st, to_clean)
-    };
+    let res = (|| -> Result<AdvisorAudit, String> {
+        let mut drain_calls = 0u32;
+        loop {
+            let (snap, stale_sess) = {
+                let _slock = StateLockGuard::acquire(&conv_dir, STATE_LOCK_TIMEOUT)?;
+                let mut st = load_state(&conv_dir)?.ok_or_else(|| {
+                    "no advisor state found for this conversation yet".to_string()
+                })?;
+                sync_generation_file_if_stale(&conv_dir, st.generation);
+                let transcript_path = PathBuf::from(&st.transcript_path);
+                let report = transcript::sync_transcript(&mut st, &outbox, &transcript_path)?;
+                let _ = reconcile_active_attempt(
+                    &conv_dir,
+                    &mut st,
+                    &outbox,
+                    &report,
+                    ReconcileContext::ControlAsk,
+                )?;
+                let to_clean = st.session_to_cleanup.take();
+                persist_state(&conv_dir, &mut st)?;
+                outbox.drop_files(&report.invalidated_pending);
+                (st, to_clean)
+            };
 
-    let ws_root = PathBuf::from(&snap.workspace_root);
-    let loaded_cfg = Config::load(
-        data_dir,
-        (!snap.workspace_root.is_empty()).then_some(ws_root.as_path()),
+            let ws_root = PathBuf::from(&snap.workspace_root);
+            let loaded_cfg = Config::load(
+                data_dir,
+                (!snap.workspace_root.is_empty()).then_some(ws_root.as_path()),
+            );
+            let cfg = &loaded_cfg.config;
+            let host_env = HostEnv {
+                data_dir: data_dir.to_path_buf(),
+                workspace_root: ws_root,
+                cfg: cfg.clone(),
+            };
+            if let Some(old) = stale_sess
+                && let Ok(old_be) = create_backend(&old.backend)
+            {
+                old_be.end_session(&host_env, &old);
+            }
+
+            // Boundedly drain any blocking Pending automatic FinalTarget before running manual ask.
+            if let Some(slot) = snap.earliest_pending_final() {
+                if drain_calls >= MAX_ASK_DRAIN_CALLS
+                    || !snap.effective_enabled(cfg)
+                    || !snap.health.can_run(now_ms())
+                {
+                    return Err(
+                        "deferred on-demand review: an earlier automatic final target is still pending and could not be drained cleanly"
+                            .to_string(),
+                    );
+                }
+                drain_calls += 1;
+                let ft = slot.target;
+                let transcript_path = PathBuf::from(&snap.transcript_path);
+                let file_len = std::fs::metadata(&transcript_path)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len());
+                if file_len.is_none_or(|len| len < ft.through_byte_offset) {
+                    if let Ok(_slock) = StateLockGuard::acquire(&conv_dir, STATE_LOCK_TIMEOUT)
+                        && let Ok(Some(mut st)) = load_state(&conv_dir)
+                    {
+                        if let Some(s) = st.find_final_slot_mut(ft) {
+                            s.status = FinalStatus::Unverified;
+                        }
+                        let _ = persist_state(&conv_dir, &mut st);
+                    }
+                    continue;
+                }
+                let backend = create_backend(snap.active_backend_id(cfg))?;
+                let cap = snap.meta.byte_offset.min(ft.through_byte_offset);
+                let mut batch = transcript::read_batch_with_ceiling(
+                    &snap.review_cursor,
+                    &snap.dead_ranges,
+                    &transcript_path,
+                    cfg,
+                    Some(cap),
+                    None,
+                )?;
+                batch.source_turn =
+                    if !batch.capped_mid_stream && batch.end_offset == ft.through_byte_offset {
+                        ft.human_turn_seq
+                    } else {
+                        snap.resolve_batch_turn_seq(batch.max_step, batch.last_user_step)
+                    };
+                let decision =
+                    evaluate_schedule(&snap, cfg, snap.invocation_count, Some(&batch.page_facts));
+                let boundary = prompt::classify_batch_boundary(
+                    &batch,
+                    AuthoritativeMode::LiveHost,
+                    Some(ft),
+                    snap.host_async_signal,
+                    snap.generation,
+                    snap.branch_epoch,
+                );
+                let batch_snap = BatchSnapshot {
+                    generation: snap.generation,
+                    branch_epoch: snap.branch_epoch,
+                    cursor_offset: snap.review_cursor.byte_offset,
+                    cursor_version: snap.review_cursor.cursor_version,
+                    invocation_count: snap.invocation_count,
+                };
+                let outcome = execute_single_review(
+                    &conv_dir,
+                    &outbox,
+                    &host_env,
+                    &loaded_cfg,
+                    backend.as_ref(),
+                    &snap,
+                    &transcript_path,
+                    &batch,
+                    batch_snap,
+                    boundary,
+                    decision,
+                    false,
+                    None,
+                )?;
+                if outcome == "failed" || outcome == "preempted" {
+                    return Err(format!(
+                        "deferred on-demand review: draining pending automatic final target ended with '{outcome}'"
+                    ));
+                }
+                continue;
+            }
+
+            // No blocking automatic FinalTarget remains: run manual review up to meta.byte_offset.
+            let backend = create_backend(snap.active_backend_id(cfg))?;
+            let transcript_path = PathBuf::from(&snap.transcript_path);
+            let mut batch = transcript::read_batch_with_ceiling(
+                &snap.review_cursor,
+                &snap.dead_ranges,
+                &transcript_path,
+                cfg,
+                Some(snap.meta.byte_offset),
+                None,
+            )?;
+            let resolved_turn = snap.resolve_batch_turn_seq(batch.max_step, batch.last_user_step);
+            batch.source_turn = resolved_turn;
+            batch.next_cursor.current_turn_seq = resolved_turn;
+
+            let batch_snap = BatchSnapshot {
+                generation: snap.generation,
+                branch_epoch: snap.branch_epoch,
+                cursor_offset: snap.review_cursor.byte_offset,
+                cursor_version: snap.review_cursor.cursor_version,
+                invocation_count: snap.invocation_count,
+            };
+            let manual_decision = ScheduleDecision {
+                runnable: true,
+                tier: None,
+                reason: "manual_ask",
+                charge_turn_budget: false,
+                update_trigger_inv: false,
+                min_steps: 0,
+                target_final: None,
+                read_end_cap: Some(snap.meta.byte_offset),
+            };
+            return execute_single_review_returning_audit(
+                &conv_dir,
+                &outbox,
+                &host_env,
+                &loaded_cfg,
+                backend.as_ref(),
+                &snap,
+                &transcript_path,
+                &batch,
+                batch_snap,
+                BatchBoundary::Final,
+                manual_decision,
+                true,
+                focus,
+            );
+        }
+    })();
+
+    let _ = release_reviewer_lock_and_handoff(
+        rev_lock, true, data_dir, conv_id, &conv_dir, None, None, true,
     );
-    let cfg = &loaded_cfg.config;
-    let host_env = HostEnv {
-        data_dir: data_dir.to_path_buf(),
-        workspace_root: ws_root,
-        cfg: cfg.clone(),
-    };
-    if let Some(old) = stale_sess
-        && let Ok(old_be) = create_backend(&old.backend)
-    {
-        old_be.end_session(&host_env, &old);
-    }
-
-    let backend = create_backend(snap.active_backend_id(cfg))?;
-    let transcript_path = PathBuf::from(&snap.transcript_path);
-    let mut batch = transcript::read_batch(
-        &snap.review_cursor,
-        &snap.dead_ranges,
-        &transcript_path,
-        cfg,
-    )?;
-    let resolved_turn = snap.resolve_batch_turn_seq(batch.max_step, batch.last_user_step);
-    batch.source_turn = resolved_turn;
-    batch.next_cursor.current_turn_seq = resolved_turn;
-
-    let batch_snap = BatchSnapshot {
-        generation: snap.generation,
-        branch_epoch: snap.branch_epoch,
-        cursor_offset: snap.review_cursor.byte_offset,
-        cursor_version: snap.review_cursor.cursor_version,
-    };
-    let audit = execute_single_review_returning_audit(
-        &conv_dir,
-        &outbox,
-        &host_env,
-        &loaded_cfg,
-        backend.as_ref(),
-        &snap,
-        &transcript_path,
-        &batch,
-        batch_snap,
-        BatchBoundary::Final,
-        false,
-        true,
-        focus,
-    )?;
-    remove_heartbeat(&conv_dir);
-    Ok(audit)
+    res
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -490,6 +1027,7 @@ struct BatchSnapshot {
     branch_epoch: u64,
     cursor_offset: u64,
     cursor_version: u64,
+    invocation_count: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -504,7 +1042,7 @@ fn execute_single_review(
     batch: &TranscriptBatch,
     batch_snap: BatchSnapshot,
     boundary: BatchBoundary,
-    final_requested_and_reached: bool,
+    schedule_decision: ScheduleDecision,
     force_cards: bool,
     focus: Option<&str>,
 ) -> Result<String, String> {
@@ -519,7 +1057,7 @@ fn execute_single_review(
         batch,
         batch_snap,
         boundary,
-        final_requested_and_reached,
+        schedule_decision,
         force_cards,
         focus,
     )?;
@@ -530,9 +1068,16 @@ struct PreparedTurn {
     expected_gen: u64,
     expected_b_epoch: u64,
     expected_cursor_version: u64,
+    expected_session_epoch: u64,
+    prepared_source_turn: u64,
+    prepared_max_step: i64,
+    is_historical_turn: bool,
+    target_final: Option<FinalTarget>,
+    eligible_undelivered_ids: BTreeSet<String>,
+    remaining_live_concerns: usize,
     run_seq: u64,
-    pending_notes: Vec<crate::outbox::SelectedNote>,
-    inflight_notes: Vec<crate::outbox::SelectedNote>,
+    pending_notes: Vec<SelectedNote>,
+    inflight_notes: Vec<SelectedNote>,
     receipts: Vec<Receipt>,
     reconcile: Option<String>,
     rewind: Option<Rewind>,
@@ -554,7 +1099,7 @@ fn execute_single_review_returning_audit(
     batch: &TranscriptBatch,
     batch_snap: BatchSnapshot,
     boundary: BatchBoundary,
-    final_requested_and_reached: bool,
+    schedule_decision: ScheduleDecision,
     force_cards: bool,
     focus: Option<&str>,
 ) -> Result<AdvisorAudit, String> {
@@ -571,15 +1116,37 @@ fn execute_single_review_returning_audit(
         let mut st = load_state(conv_dir)?
             .ok_or_else(|| "state.json disappeared during review".to_string())?;
 
-        // Snapshot validation (B6): never run or endorse a stale batch with a newer generation/epoch!
-        let snapshot_stale = !force_cards
-            && (!st.effective_enabled(cfg)
-                || !st.health.can_run(now_ms())
-                || st.generation != batch_snap.generation
-                || st.branch_epoch != batch_snap.branch_epoch
-                || st.review_cursor.byte_offset != batch_snap.cursor_offset
-                || st.review_cursor.cursor_version != batch_snap.cursor_version);
-        if snapshot_stale {
+        // 4-field snapshot validation applies to BOTH automatic reviews AND manual `ctl ask`!
+        let core_snapshot_stale = st.generation != batch_snap.generation
+            || st.branch_epoch != batch_snap.branch_epoch
+            || st.review_cursor.byte_offset != batch_snap.cursor_offset
+            || st.review_cursor.cursor_version != batch_snap.cursor_version;
+
+        let auto_policy_stale = if force_cards {
+            false
+        } else {
+            let auth_decision = evaluate_schedule(
+                &st,
+                cfg,
+                batch_snap.invocation_count,
+                Some(&batch.page_facts),
+            );
+            let target_mismatch = match schedule_decision.target_final {
+                Some(ft) => st.earliest_pending_final().map(|s| s.target) != Some(ft),
+                None => st.earliest_pending_final().is_some(),
+            };
+            let awaiting_conflict = st.awaiting_host_stop.is_some_and(|aw| {
+                aw.generation == st.generation
+                    && aw.branch_epoch == st.branch_epoch
+                    && aw.human_turn_seq == st.human_turn_seq
+                    && aw.loop_seq == st.loop_seq
+                    && batch.end_offset >= aw.through_byte_offset
+                    && schedule_decision.target_final.is_none()
+            });
+            !auth_decision.runnable || target_mismatch || awaiting_conflict
+        };
+
+        if core_snapshot_stale || auto_policy_stale {
             obs::log_reviewer(
                 conv_dir,
                 "prepare_aborted",
@@ -591,6 +1158,9 @@ fn execute_single_review_returning_audit(
                     "current_epoch": st.branch_epoch,
                     "expected_cursor_ver": batch_snap.cursor_version,
                     "current_cursor_ver": st.review_cursor.cursor_version,
+                    "expected_cursor_off": batch_snap.cursor_offset,
+                    "current_cursor_off": st.review_cursor.byte_offset,
+                    "force_cards": force_cards,
                     "enabled": st.effective_enabled(cfg)
                 }),
             );
@@ -638,9 +1208,24 @@ fn execute_single_review_returning_audit(
             let expected_gen = batch_snap.generation;
             let expected_b_epoch = batch_snap.branch_epoch;
             let expected_cursor_version = batch_snap.cursor_version;
-            st.last_review_trigger_inv = st.invocation_count;
-            if !is_final {
+            let expected_session_epoch = st.session_epoch;
+            let target_final = schedule_decision.target_final;
+            let prepared_source_turn = target_final
+                .map(|ft| ft.human_turn_seq)
+                .unwrap_or(batch.source_turn);
+            let prepared_max_step = target_final.map(|ft| ft.through_step).unwrap_or_else(|| {
+                if batch.max_step >= 0 {
+                    batch.max_step
+                } else {
+                    st.branch_max_step.max(0)
+                }
+            });
+            let is_historical_turn = prepared_source_turn < st.human_turn_seq;
+
+            // Authoritative budget & trigger watermark update: ONLY when !force_cards && charge_turn_budget!
+            if !force_cards && schedule_decision.charge_turn_budget {
                 st.reviews_this_turn = st.reviews_this_turn.saturating_add(1);
+                st.last_review_trigger_inv = batch_snap.invocation_count;
             }
             st.run_seq = st.run_seq.saturating_add(1);
             let run_seq = st.run_seq;
@@ -654,8 +1239,19 @@ fn execute_single_review_returning_audit(
             for exp in &expired_cards {
                 st.record_receipt(exp.note.id.clone(), "expired_ttl", st.branch_max_step, None);
             }
-            let mut pending_notes = raw_pending;
-            pending_notes.extend(live_cards);
+            let mut pending_notes: Vec<SelectedNote> = raw_pending
+                .into_iter()
+                .chain(live_cards)
+                .filter(|item| {
+                    if !is_historical_turn {
+                        true
+                    } else if !item.note.unknown_origin_turn && item.note.created_turn.is_some() {
+                        item.note.created_turn == Some(prepared_source_turn)
+                    } else {
+                        item.note.source_step <= prepared_max_step
+                    }
+                })
+                .collect();
             pending_notes.sort_by(|a, b| {
                 b.note
                     .source_step
@@ -663,12 +1259,32 @@ fn execute_single_review_returning_audit(
                     .then_with(|| b.note.severity.cmp(&a.note.severity))
                     .then_with(|| a.note.seq.cmp(&b.note.seq))
             });
+            let eligible_undelivered_ids: BTreeSet<String> =
+                pending_notes.iter().map(|n| n.note.id.clone()).collect();
             let inflight_notes = outbox.list_inflight();
-            let receipts = std::mem::take(&mut st.receipts);
+
+            // Historical turn reviews NEVER consume newer turns' receipts!
+            let receipts = if is_historical_turn {
+                let mut keep = Vec::new();
+                let mut take = Vec::new();
+                for r in std::mem::take(&mut st.receipts) {
+                    if r.step <= prepared_max_step {
+                        take.push(r);
+                    } else {
+                        keep.push(r);
+                    }
+                }
+                st.receipts = keep;
+                take
+            } else {
+                std::mem::take(&mut st.receipts)
+            };
+
             let reconcile = st.reconcile_note.take();
             let rewind = st.rewind.take();
             let want_digest = std::mem::replace(&mut st.needs_context_digest, false);
             let session_before = st.backend_session.clone();
+            let remaining_live_concerns = st.remaining_wip_concerns(cfg.max_wip_concerns_per_turn);
 
             persist_state(conv_dir, &mut st)?;
             outbox.drop_files(&expired_cards);
@@ -677,6 +1293,13 @@ fn execute_single_review_returning_audit(
                     expected_gen,
                     expected_b_epoch,
                     expected_cursor_version,
+                    expected_session_epoch,
+                    prepared_source_turn,
+                    prepared_max_step,
+                    is_historical_turn,
+                    target_final,
+                    eligible_undelivered_ids,
+                    remaining_live_concerns,
                     run_seq,
                     pending_notes,
                     inflight_notes,
@@ -733,11 +1356,12 @@ fn execute_single_review_returning_audit(
     let is_fresh_session = prep.session_before.is_none() || is_ephemeral;
 
     let digest_text = if prep.want_digest || is_ephemeral || focus.is_some() {
-        let d = transcript::build_tail_digest(
+        let d = transcript::build_tail_digest_from(
             transcript_path,
             batch.start_offset,
             &prep.state_snapshot.dead_ranges,
-            16_384,
+            prep.state_snapshot.trusted_dead_range_floor_offset,
+            DIGEST_MAX_BYTES,
             cfg,
         );
         (!d.is_empty()).then_some(d)
@@ -766,6 +1390,8 @@ fn execute_single_review_returning_audit(
     let update_in = UpdateRenderInput {
         batch,
         boundary,
+        prepared_source_turn: prep.prepared_source_turn,
+        remaining_live_concerns: prep.remaining_live_concerns,
         pending_notes: &prep.pending_notes,
         inflight_notes: &prep.inflight_notes,
         receipts: &prep.receipts,
@@ -856,7 +1482,6 @@ fn execute_single_review_returning_audit(
             &prep,
             batch,
             boundary,
-            final_requested_and_reached,
             force_cards,
             &full_prompt,
             backend.id(),
@@ -1013,15 +1638,19 @@ fn restore_unconsumed_signals(state: &mut State, prep: &PreparedTurn, restore_re
     }
 }
 
-/// Safely adopt `res_session` ONLY if a concurrent large rewind did not already invalidate/schedule
-/// cleanup for the session while this batch was in flight (prevents resurrecting a deleted thread!).
+/// Safely adopt `res_session` ONLY if a concurrent large rewind (`session_epoch` bump) or reset
+/// did not already invalidate/schedule cleanup for the session while this batch was in flight.
+/// Checking `session_epoch` also rejects brand-new sessions created mid-flight when `backend_session`
+/// was originally `None`.
 fn adopt_session_unless_invalidated(
     state: &mut State,
+    expected_session_epoch: u64,
     res_session: Option<crate::state::SessionHandle>,
     extra_cleanup: &mut Vec<crate::state::SessionHandle>,
 ) {
-    let invalidated_mid_flight = state.needs_guard_reset
-        || state.session_to_cleanup.is_some() && state.backend_session.is_none();
+    let invalidated_mid_flight = state.session_epoch != expected_session_epoch
+        || state.needs_guard_reset
+        || (state.session_to_cleanup.is_some() && state.backend_session.is_none());
     if invalidated_mid_flight {
         if let Some(s) = res_session {
             let already_queued = state
@@ -1050,7 +1679,7 @@ struct OutcomePlan {
     pending_to_enqueue: Vec<OutboxNote>,
     cards_to_enqueue: Vec<OutboxNote>,
     replacements: Vec<OutboxReplacement>,
-    expired_cards_to_unlink: Vec<crate::outbox::SelectedNote>,
+    expired_cards_to_unlink: Vec<SelectedNote>,
     retract_ids_to_unlink: Vec<String>,
     extra_sessions_to_cleanup: Vec<crate::state::SessionHandle>,
 }
@@ -1065,7 +1694,6 @@ fn apply_outcome(
     prep: &PreparedTurn,
     batch: &TranscriptBatch,
     boundary: BatchBoundary,
-    final_requested_and_reached: bool,
     force_cards: bool,
     prompt_text: &str,
     backend_id: &str,
@@ -1079,9 +1707,9 @@ fn apply_outcome(
     } else if batch.last_step >= 0 {
         batch.last_step
     } else {
-        state.branch_max_step.max(0)
+        prep.prepared_max_step.max(0)
     };
-    let effective_source_turn = state.resolve_batch_turn_seq(source_step, batch.last_user_step);
+    let effective_source_turn = prep.prepared_source_turn;
     let mut plan = OutcomePlan {
         audit: AdvisorAudit {
             ts_ms: now_ms(),
@@ -1189,6 +1817,7 @@ fn apply_outcome(
                 plan.audit.outcome = "discarded_stale_generation".into();
                 adopt_session_unless_invalidated(
                     state,
+                    prep.expected_session_epoch,
                     res.session,
                     &mut plan.extra_sessions_to_cleanup,
                 );
@@ -1210,9 +1839,7 @@ fn apply_outcome(
             }
 
             // Case 2: Rewind occurred while batch was in-flight and overlaps dead_ranges OR
-            // crossed tail-seed boundary (advancing review_cursor ahead of batch.start_offset):
-            // keep warm session (unless large-rewind invalidated it), discard notes, and leave
-            // review_cursor untouched so the next read_batch skips dead_ranges with exact line_no!
+            // crossed tail-seed boundary (advancing review_cursor ahead of batch.start_offset)
             let overlapped_rewind = state.review_cursor.cursor_version
                 != prep.expected_cursor_version
                 || (state.branch_epoch != prep.expected_b_epoch
@@ -1224,6 +1851,7 @@ fn apply_outcome(
                 plan.audit.outcome = "discarded_dead_branch_overlap".into();
                 adopt_session_unless_invalidated(
                     state,
+                    prep.expected_session_epoch,
                     res.session,
                     &mut plan.extra_sessions_to_cleanup,
                 );
@@ -1244,13 +1872,128 @@ fn apply_outcome(
                 return plan;
             }
 
-            // Case 2b (M1): Batch ran as Final purely via `ends_with_yield_response` (not Stop final_boundary),
-            // and `Stop(fully_idle=false)` arrived while it was in-flight covering this batch -> discard & re-review as paused!
+            // Case 2b: In-flight MandatoryFinal target retired while backend was running!
+            if let Some(ft) = prep.target_final {
+                let live_slot_ok = state
+                    .find_final_slot(ft)
+                    .is_some_and(|s| s.status == FinalStatus::Pending);
+                if !live_slot_ok {
+                    let retired_reason = state
+                        .last_retired_final
+                        .filter(|rec| rec.target == ft)
+                        .map(|rec| rec.reason)
+                        .unwrap_or(RetiredFinalReason::ReopenedOrSuperseded);
+                    adopt_session_unless_invalidated(
+                        state,
+                        prep.expected_session_epoch,
+                        res.session,
+                        &mut plan.extra_sessions_to_cleanup,
+                    );
+                    match retired_reason {
+                        RetiredFinalReason::ReopenedOrSuperseded => {
+                            // SettledWake reopened the turn or Stop -> continue superseded it:
+                            // discard ALL notes/retractions/replacements, DO NOT advance cursor,
+                            // and reconcile persistent session so discarded context isn't hallucinated.
+                            plan.audit.outcome = "discarded_reopened_final".into();
+                            state.reconcile_note = Some(format!(
+                                "Your prior final review for turn {} (steps {}–{}) was superseded because that turn reopened; its notes were discarded without advancing the review cursor. Re-evaluate from the updated trajectory.",
+                                ft.human_turn_seq, batch.first_step, batch.last_step
+                            ));
+                            for n in res.output.notes {
+                                plan.audit.raw_notes.push(AuditedNote {
+                                    severity: n.severity,
+                                    note_preview: safety::truncate_utf8(&n.note, 140).to_string(),
+                                    disposition: NoteDisposition::DiscardedStaleGeneration {
+                                        expected_gen: prep.expected_gen,
+                                        current_gen: state.generation,
+                                    },
+                                });
+                            }
+                            return plan;
+                        }
+                        RetiredFinalReason::AgeExpired => {
+                            // Aged out past [current-1, current] window: advance surviving cursor
+                            // prefix and keep ONLY Guard-admitted historical Blockers in cards/
+                            // with zero replacements and zero retractions.
+                            plan.audit.outcome = "final_age_expired".into();
+                            state.consecutive_quarantines = 0;
+                            state.health.record_success();
+                            let inflight_cands: Vec<UndeliveredCandidate> = outbox
+                                .list_inflight()
+                                .into_iter()
+                                .map(|p| UndeliveredCandidate {
+                                    id: p.note.id,
+                                    severity: p.note.severity,
+                                    source_step: p.note.source_step,
+                                    raw_text: p.note.note,
+                                })
+                                .collect();
+                            let blockers_only: Vec<_> = res
+                                .output
+                                .notes
+                                .into_iter()
+                                .filter(|n| n.severity == Severity::Blocker)
+                                .collect();
+                            let guarded =
+                                guard.admit_for_review(blockers_only, &[], &inflight_cands, 0);
+                            for item in guarded {
+                                let preview =
+                                    safety::truncate_utf8(&item.note.note, 140).to_string();
+                                let disposition = match item.decision {
+                                    GuardDecision::Admitted => {
+                                        let outbox_note = Outbox::make_note_with_provenance(
+                                            state,
+                                            prep.expected_gen,
+                                            source_step,
+                                            Some(effective_source_turn),
+                                            NoteProvenance::Final,
+                                            Severity::Blocker,
+                                            item.note.note,
+                                            true,
+                                        );
+                                        let nid = outbox_note.id.clone();
+                                        plan.cards_to_enqueue.push(outbox_note);
+                                        state.record_receipt(
+                                            nid.clone(),
+                                            "carded_late",
+                                            source_step,
+                                            None,
+                                        );
+                                        NoteDisposition::QueuedCardsLate { note_id: nid }
+                                    }
+                                    GuardDecision::DroppedDuplicate(prev) => {
+                                        NoteDisposition::DroppedDuplicate {
+                                            prev_severity: prev,
+                                        }
+                                    }
+                                    GuardDecision::DroppedBudgetOverflow => {
+                                        NoteDisposition::DroppedBudgetOverflow
+                                    }
+                                    _ => NoteDisposition::DroppedEmptyOrPlatitude,
+                                };
+                                plan.audit.raw_notes.push(AuditedNote {
+                                    severity: item.note.severity,
+                                    note_preview: preview,
+                                    disposition,
+                                });
+                            }
+                            if state.review_cursor.cursor_version == prep.expected_cursor_version {
+                                advance_review_cursor(state, batch.next_cursor.clone());
+                            }
+                            return plan;
+                        }
+                    }
+                }
+            }
+
+            // Case 2c (M1 defense-in-depth): Non-target batch classified as Final invalidated by
+            // concurrent NotFullyIdle signal -> discard & re-evaluate as paused async wait.
             let invalidated_by_async_pause = !force_cards
                 && is_final
-                && !final_requested_and_reached
+                && prep.target_final.is_none()
                 && state.host_async_signal.is_some_and(|sig| {
                     sig.kind == HostAsyncKind::NotFullyIdle
+                        && sig.generation == state.generation
                         && sig.branch_epoch == state.branch_epoch
                         && sig.human_turn_seq == effective_source_turn
                         && batch.end_offset <= sig.transcript_offset
@@ -1259,6 +2002,7 @@ fn apply_outcome(
                 plan.audit.outcome = "discarded_async_pause".into();
                 adopt_session_unless_invalidated(
                     state,
+                    prep.expected_session_epoch,
                     res.session,
                     &mut plan.extra_sessions_to_cleanup,
                 );
@@ -1309,14 +2053,16 @@ fn apply_outcome(
                 if state.consecutive_quarantines >= 2 {
                     state.consecutive_quarantines = 0;
                     if state.review_cursor.cursor_version == prep.expected_cursor_version {
-                        state.review_cursor = batch.next_cursor.clone();
-                        state.prune_dead_ranges_before(batch.end_offset);
+                        advance_review_cursor(state, batch.next_cursor.clone());
                     }
-                    if !force_cards && is_final && !batch.capped_mid_stream {
-                        state.final_reviewed = Some(Boundary {
-                            generation: prep.expected_gen,
-                            transcript_size: batch.end_offset,
-                        });
+                    if !force_cards
+                        && let Some(ft) = prep.target_final
+                        && let Some(slot) = state.find_final_slot_mut(ft)
+                    {
+                        slot.had_skipped_prefix = true;
+                        if is_final && !batch.capped_mid_stream {
+                            slot.status = FinalStatus::Unverified;
+                        }
                     }
                 }
                 return plan;
@@ -1327,6 +2073,7 @@ fn apply_outcome(
             state.health.record_success();
             adopt_session_unless_invalidated(
                 state,
+                prep.expected_session_epoch,
                 res.session,
                 &mut plan.extra_sessions_to_cleanup,
             );
@@ -1348,8 +2095,19 @@ fn apply_outcome(
             }
             plan.expired_cards_to_unlink = expired_cards;
 
-            let mut pending_now = raw_pending;
-            pending_now.extend(live_cards);
+            let mut pending_now: Vec<SelectedNote> = raw_pending
+                .into_iter()
+                .chain(live_cards)
+                .filter(|item| {
+                    if !prep.is_historical_turn {
+                        true
+                    } else if !item.note.unknown_origin_turn && item.note.created_turn.is_some() {
+                        item.note.created_turn == Some(prep.prepared_source_turn)
+                    } else {
+                        item.note.source_step <= prep.prepared_max_step
+                    }
+                })
+                .collect();
             pending_now.sort_by(|a, b| {
                 b.note
                     .severity
@@ -1358,24 +2116,37 @@ fn apply_outcome(
                     .then_with(|| a.note.seq.cmp(&b.note.seq))
             });
 
-            for rid in &res.output.retract_ids {
-                if pending_now.iter().any(|p| &p.note.id == rid) {
-                    plan.retract_ids_to_unlink.push(rid.clone());
-                    state.record_receipt(rid.clone(), "retracted", batch.last_step, None);
-                }
-            }
-            plan.audit.retracted_ids = plan.retract_ids_to_unlink.clone();
-
-            // Exclude retracted IDs so a retracted note is never also matched for replacement.
-            let undelivered_cands: Vec<UndeliveredCandidate> = pending_now
+            // Compute `protected_ids` BEFORE severity-downgrade rejection or budget truncation so
+            // `retract_ids` can NEVER bypass Blocker downgrade protection or budget overflow!
+            let all_live_cands: Vec<UndeliveredCandidate> = pending_now
                 .iter()
-                .filter(|p| !plan.retract_ids_to_unlink.contains(&p.note.id))
                 .map(|p| UndeliveredCandidate {
                     id: p.note.id.clone(),
                     severity: p.note.severity,
                     source_step: p.note.source_step,
                     raw_text: p.note.note.clone(),
                 })
+                .collect();
+            let protected_ids =
+                compute_protected_undelivered_ids(&res.output.notes, &all_live_cands);
+
+            // effective_retractions = requested ∩ prepared_eligible ∩ currently_live − protected − locked
+            for rid in &res.output.retract_ids {
+                if prep.eligible_undelivered_ids.contains(rid)
+                    && pending_now.iter().any(|p| &p.note.id == rid)
+                    && !protected_ids.contains(rid)
+                    && !locked_ids.contains(rid)
+                {
+                    plan.retract_ids_to_unlink.push(rid.clone());
+                    state.record_receipt(rid.clone(), "retracted", batch.last_step, None);
+                }
+            }
+            plan.audit.retracted_ids = plan.retract_ids_to_unlink.clone();
+
+            // Exclude effective independent retractions so retracted notes aren't replaced.
+            let undelivered_cands: Vec<UndeliveredCandidate> = all_live_cands
+                .into_iter()
+                .filter(|c| !plan.retract_ids_to_unlink.contains(&c.id))
                 .collect();
             let inflight_cands: Vec<UndeliveredCandidate> = outbox
                 .list_inflight()
@@ -1399,6 +2170,8 @@ fn apply_outcome(
 
             for item in guarded {
                 let preview = safety::truncate_utf8(&item.note.note, 140).to_string();
+                let incoming_final_provenance =
+                    is_final && matches!(item.note.severity, Severity::Concern | Severity::Blocker);
                 let disposition = match item.decision {
                     GuardDecision::DroppedEmptyOrPlatitude => {
                         NoteDisposition::DroppedEmptyOrPlatitude
@@ -1428,18 +2201,60 @@ fn apply_outcome(
                         merged_severity,
                     } => {
                         let old_entry = pending_now.iter().find(|p| p.note.id == replaced_id);
-                        let is_card_dst = old_entry
-                            .map(|o| o.note.is_card || send_to_cards)
-                            .unwrap_or(send_to_cards);
-                        let outbox_note = Outbox::make_note_for_turn(
+                        let new_provenance = if incoming_final_provenance {
+                            NoteProvenance::Final
+                        } else {
+                            old_entry
+                                .map(|o| o.note.provenance)
+                                .unwrap_or(NoteProvenance::WipOrPaused)
+                        };
+                        // Preserve prior-turn card TTL anchor on non-escalating equivalent replacements.
+                        let (note_turn, preserve_unknown) = match old_entry {
+                            Some(o)
+                                if merged_severity <= o.note.severity
+                                    && o.note
+                                        .created_turn
+                                        .is_some_and(|ct| ct < effective_source_turn) =>
+                            {
+                                (o.note.created_turn, o.note.unknown_origin_turn)
+                            }
+                            Some(o)
+                                if merged_severity <= o.note.severity
+                                    && o.note.unknown_origin_turn =>
+                            {
+                                (o.note.created_turn, true)
+                            }
+                            _ => (Some(effective_source_turn), false),
+                        };
+                        // Allow Blocker escalation promotion from cards/ -> pending/ ONLY in the
+                        // unsettled current human turn when !force_cards.
+                        let promote_to_pending = old_entry.is_some_and(|o| {
+                            o.note.is_card
+                                && o.note.severity < Severity::Blocker
+                                && merged_severity == Severity::Blocker
+                        }) && !force_cards
+                            && !state.turn_settled
+                            && effective_source_turn == state.human_turn_seq;
+                        let is_card_dst = if promote_to_pending {
+                            false
+                        } else {
+                            old_entry
+                                .map(|o| o.note.is_card || send_to_cards)
+                                .unwrap_or(send_to_cards)
+                        };
+                        let mut outbox_note = Outbox::make_note_with_provenance(
                             state,
                             prep.expected_gen,
                             source_step,
-                            Some(effective_source_turn),
+                            note_turn,
+                            new_provenance,
                             merged_severity,
                             item.note.note,
                             is_card_dst,
                         );
+                        if preserve_unknown {
+                            outbox_note.unknown_origin_turn = true;
+                        }
                         let nid = outbox_note.id.clone();
                         if let Some(old) = old_entry {
                             plan.replacements.push(OutboxReplacement {
@@ -1466,11 +2281,17 @@ fn apply_outcome(
                         }
                     }
                     GuardDecision::Admitted => {
-                        let outbox_note = Outbox::make_note_for_turn(
+                        let provenance = if incoming_final_provenance {
+                            NoteProvenance::Final
+                        } else {
+                            NoteProvenance::WipOrPaused
+                        };
+                        let outbox_note = Outbox::make_note_with_provenance(
                             state,
                             prep.expected_gen,
                             source_step,
                             Some(effective_source_turn),
+                            provenance,
                             item.note.severity,
                             item.note.note,
                             send_to_cards,
@@ -1495,16 +2316,23 @@ fn apply_outcome(
 
             if state.review_cursor.cursor_version == prep.expected_cursor_version {
                 let mut next_cursor = batch.next_cursor.clone();
-                next_cursor.current_turn_seq = effective_source_turn;
-                state.review_cursor = next_cursor;
-                state.prune_dead_ranges_before(batch.end_offset);
+                if is_final && let Some(ft) = prep.target_final {
+                    next_cursor.current_turn_seq = ft.human_turn_seq;
+                }
+                advance_review_cursor(state, next_cursor);
             }
             state.last_reviewed_was_wip = !is_final;
-            if !force_cards && is_final && !batch.capped_mid_stream {
-                state.final_reviewed = Some(Boundary {
-                    generation: prep.expected_gen,
-                    transcript_size: batch.end_offset,
-                });
+            if !force_cards
+                && is_final
+                && !batch.capped_mid_stream
+                && let Some(ft) = prep.target_final
+                && let Some(slot) = state.find_final_slot_mut(ft)
+            {
+                slot.status = if slot.had_skipped_prefix {
+                    FinalStatus::Unverified
+                } else {
+                    FinalStatus::Verified
+                };
             }
 
             // Proactive session rotation check (docs/reviewer.md)
@@ -1540,5 +2368,121 @@ fn apply_outcome(
 
             plan
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::SessionHandle;
+
+    #[test]
+    fn evaluate_schedule_enforces_four_tiers_reserve_page_isolation_and_awaiting_host_stop() {
+        let cfg = Config::default(); // I=3, min_batch_steps=4, M=12 -> R=2, ordinary_cap=10
+        let mut st = State {
+            human_turn_seq: 2,
+            loop_seq: 1,
+            turn_substantive_tools: 3,
+            meta: crate::state::ByteCursor {
+                byte_offset: 5000,
+                line_no: 20,
+            },
+            ..State::default()
+        };
+        st.signals.last_substantive_end = 5000;
+        st.signals.last_non_read_only_end = 5000;
+        st.signals.last_edit_end = 5000;
+
+        let ro_page = PageFacts {
+            start_offset: 0,
+            end_offset: 2000,
+            meaningful_steps: 4,
+            capped_mid_stream: true,
+            has_substantive: true,
+            has_non_read_only: false,
+            has_edit: false,
+            has_priority: false,
+        };
+        let edit_page = PageFacts {
+            has_non_read_only: true,
+            has_edit: true,
+            ..ro_page
+        };
+
+        // 1. Read-only page throttled until dist >= 3*I (9)
+        let d_ro_early = evaluate_schedule(&st, &cfg, 6, Some(&ro_page));
+        assert!(!d_ro_early.runnable);
+        let d_ro_ready = evaluate_schedule(&st, &cfg, 9, Some(&ro_page));
+        assert!(d_ro_ready.runnable);
+        assert_eq!(d_ro_ready.tier, Some(ScheduleTier::ReadOnlyObservation));
+
+        // 2. Reserve slots (10..12): non-edit prefix page MUST NOT burn edit reserve slot even if
+        //    later pages have edits (`state.signals.last_edit_end == 5000`)!
+        st.reviews_this_turn = 10;
+        let d_res_ro = evaluate_schedule(&st, &cfg, 6, Some(&ro_page));
+        assert!(!d_res_ro.runnable);
+        let d_res_edit_early = evaluate_schedule(&st, &cfg, 5, Some(&edit_page));
+        assert!(!d_res_edit_early.runnable);
+        let d_res_edit_ok = evaluate_schedule(&st, &cfg, 6, Some(&edit_page));
+        assert!(d_res_edit_ok.runnable);
+        assert_eq!(d_res_edit_ok.reason, "edit_reserve_slot");
+
+        // 3. At M == 12, ordinary & edit reserve stop, while MandatoryFinal STILL runs (charge=false)!
+        st.reviews_this_turn = 12;
+        assert!(!evaluate_schedule(&st, &cfg, 20, Some(&edit_page)).runnable);
+        let ft = FinalTarget {
+            generation: 0,
+            branch_epoch: 0,
+            human_turn_seq: 1,
+            loop_seq: 0,
+            through_byte_offset: 1000,
+            through_step: 5,
+        };
+        st.upsert_final_target(ft);
+        // Even with AwaitingHostStop on turn 2, earlier T1 MandatoryFinal runs!
+        st.awaiting_host_stop = Some(AwaitingHostStop {
+            generation: 0,
+            branch_epoch: 0,
+            human_turn_seq: 2,
+            loop_seq: 1,
+            through_byte_offset: 5000,
+            step: 20,
+        });
+        let d_mf = evaluate_schedule(&st, &cfg, 20, Some(&ro_page));
+        assert!(d_mf.runnable);
+        assert_eq!(d_mf.tier, Some(ScheduleTier::MandatoryFinal));
+        assert!(!d_mf.charge_turn_budget);
+        assert_eq!(d_mf.target_final, Some(ft));
+
+        // Once T1 MandatoryFinal is cleared, AwaitingHostStop blocks speculative review on T2
+        st.clear_final_targets();
+        st.reviews_this_turn = 0;
+        let d_aw = evaluate_schedule(&st, &cfg, 20, None);
+        assert!(!d_aw.runnable);
+        assert_eq!(d_aw.reason, "awaiting_host_stop");
+    }
+
+    #[test]
+    fn session_epoch_rejects_first_time_new_session_after_concurrent_large_rewind() {
+        let mut st = State {
+            session_epoch: 1, // bumped by large rewind while backend was creating first session!
+            backend_session: None,
+            session_to_cleanup: None,
+            needs_guard_reset: false,
+            ..State::default()
+        };
+        let new_sess = SessionHandle {
+            backend: "codex".into(),
+            session_id: "brand-new-thread-1".into(),
+            ..SessionHandle::default()
+        };
+        let mut extra_cleanup = Vec::new();
+        adopt_session_unless_invalidated(&mut st, 0, Some(new_sess.clone()), &mut extra_cleanup);
+        assert!(
+            st.backend_session.is_none(),
+            "stale session_epoch must reject newly created in-flight session"
+        );
+        assert_eq!(extra_cleanup.len(), 1);
+        assert_eq!(extra_cleanup[0].session_id, "brand-new-thread-1");
     }
 }

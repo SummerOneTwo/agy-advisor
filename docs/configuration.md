@@ -40,17 +40,17 @@ The directory layout is described in [operations.md](./operations.md#storage-lay
 | `max_reviews_per_turn` | `12` | Cap on mid-turn reviews per human turn. The final review is always allowed. |
 | `max_notes_per_update` | `4` | Non-blocker notes delivered at once at turn start (blockers are exempt). |
 | `max_mid_turn_concerns` | `2` | Maximum `concern` notes injected together during a single mid-turn `PreInvocation` under `wip_concern = "steer"`. |
-| `card_ttl_turns` | `2` | Human turns before an undelivered `concern` card expires (`nit` always expires after `1` human turn; `blocker` does not expire by turn TTL). |
+| `max_wip_concerns_per_turn` | `2` | Cumulative cap per human turn on confirmed non-`Final` (`WipOrPaused` / `Legacy`) `concern` deliveries across mid-turn steering, `Stop → continue`, and post-settlement same-turn wake-up rescue (`blocker` and `Final` concerns are exempt; [ADR 0011](./adr/0011-event-driven-scheduling-two-slot-finals-and-wip-budget.md)). |
+| `card_ttl_turns` | `2` | Human turns before an undelivered `concern` card expires (`0` disables turn expiry for all `concern` provenances; when `> 0`, `Final`/`Legacy` concerns expire after `card_ttl_turns` and overflow `WipOrPaused` concerns expire after `1` turn; `nit` always expires after `1` turn; `blocker` does not expire by turn TTL). |
 | `continue_severity` | `"concern"` | Lowest severity that may resume the agent at `Stop` (`concern` / `blocker`; `nit` never triggers or piggybacks `Stop → continue`). |
-| `immune_turns` | `1` | Invocations after a committed concern/blocker delivery during which further concerns do not interrupt ([ADR 0010](./adr/0010-default-live-concern-steering-ttl-and-low-effort.md)). |
+| `immune_turns` | `1` | Invocations after a committed concern/blocker delivery (scoped to `(generation, branch_epoch, human_turn_seq)`) during which further concerns do not interrupt ([ADR 0010](./adr/0010-default-live-concern-steering-ttl-and-low-effort.md)). |
 | `max_continuations` | `2` | `Stop → continue` resumes per human turn. |
 | `stop_wait` | `"off"` | How long `Stop` waits for the final review: `"off"` (zero wait; background final review still runs and delivers cards on the next turn — [ADR 0008](./adr/0008-default-stop-wait-off.md)), `"<n>s"`, or `"strict"` (up to 295 s). Re-run `install` after changing it, because it sets the `Stop` hook timeout. |
-| `stop_wait_on` | `"tools"` | Which turns wait: `"tools"` (any substantive tool), `"mutations"` (writes/commands), `"all"`. |
+| `stop_wait_on` | `"tools"` | Which turns wait synchronously when `stop_wait` is non-`"off"`: `"file_edits"` (explicit file edits only; background final review still runs on non-edit tool turns), `"tools"` (any substantive tool), `"mutations"` (writes/commands), or `"all"`. |
 | `review_pure_chat` | `false` | Run a background review for turns with no substantive tool calls. |
 | `include_reasoning` | `true` | Send the primary agent's thinking to the reviewer backend. |
-| `wip_concern` | `"steer"` | Mid-turn concerns: `"steer"` (default: inject up to `max_mid_turn_concerns` when not immune, and allow ready pending concerns to trigger zero-wait `Stop → continue`), or `"defer"` to wait for the final boundary ([ADR 0010](./adr/0010-default-live-concern-steering-ttl-and-low-effort.md)). |
+| `wip_concern` | `"steer"` | Mid-turn concerns: `"steer"` (default: inject up to `max_mid_turn_concerns` within `max_wip_concerns_per_turn` when not immune, and allow ready pending concerns to trigger zero-wait `Stop → continue`), or `"defer"` to wait for the final boundary ([ADR 0010](./adr/0010-default-live-concern-steering-ttl-and-low-effort.md)). |
 | `show_ui` | `true` | Show a collapsible System Message row in the chat UI when `PreInvocation` injects advice (`false` injects silently via `ephemeralMessage`, [ADR 0007](./adr/0007-avoid-host-system-message-metadata-panic.md)). |
-| `notify_desktop` | `false` | Reserved; not implemented yet (the key is accepted and ignored). |
 | `rotate_input_tokens` | `96000` | Rotate the backend session when per-call input exceeds this (or 40% of the model context window). |
 | `rotate_max_reviews` | `30` | Rotate the backend session after this many reviews. |
 | `log_level` | `"info"` | `"debug"` also logs idle polls and fine-grained scans. |
@@ -81,8 +81,9 @@ A repository can ship `.agents/advisor.toml`, so it is treated as untrusted. Bef
 - `redact_path_globs` is **additive**: workspace globs are appended to the global list, never replacing it.
 - `include_reasoning = true` is ignored when the global config set it to `false`.
 - `stop_wait` is ignored if it is longer than the global budget, which could otherwise exceed the installed hook timeout.
-- `max_continuations` is capped at the global config value so a repository cannot amplify automatic resumes.
-- `gc_days` is ignored (retention is a user decision).
+- `stop_wait_on` may only **narrow** along `file_edits ⊆ mutations ⊆ tools ⊆ all` when the global config specifies a wait scope or enables `stop_wait`; widening is stripped.
+- `max_continuations` and `max_wip_concerns_per_turn` are capped at the global config values so a repository cannot amplify automatic resumes or mid-turn interruptions.
+- `gc_days` is ignored (retention is a user decision). Legacy `notify_desktop` keys are ignored on load.
 
 ## Project context and WATCHDOG.md
 

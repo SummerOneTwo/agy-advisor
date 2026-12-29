@@ -6,16 +6,16 @@ use std::time::{Duration, Instant};
 
 use globset::GlobSet;
 
-use crate::config::Config;
+use crate::config::{Config, WipConcern};
 use crate::context::LoadedContext;
 use crate::outbox::SelectedNote;
 use crate::safety;
-use crate::state::{Boundary, HostAsyncKind, HostAsyncSignal, Receipt, Rewind, State};
+use crate::state::{FinalTarget, HostAsyncKind, HostAsyncSignal, Receipt, Rewind, State};
 use crate::transcript::TranscriptBatch;
 
 pub const SYSTEM_PROMPT_TEMPLATE: &str = include_str!("prompts/system.md");
 pub const NOTES_SCHEMA_JSON: &str = include_str!("prompts/notes.schema.json");
-pub const PROMPT_PROTOCOL_VERSION: u32 = 2;
+pub const PROMPT_PROTOCOL_VERSION: u32 = 3;
 
 const GIT_STATUS_CAPTURE_CAP: usize = 16 * 1024;
 
@@ -43,47 +43,76 @@ impl BatchBoundary {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthoritativeMode {
+    /// Online automatic daemon review: `BatchBoundary::Final` strictly requires an exact matching
+    /// `Pending FinalTarget` at `batch.end_offset == target.through_byte_offset` with
+    /// `!batch.capped_mid_stream`. Neither `IdleConfirmed` nor bare `PLANNER_RESPONSE` can
+    /// independently authorize automatic `Final`.
+    LiveHost,
+    /// On-demand `/advisor ask`: explicit manual review boundary.
+    ManualAsk,
+    /// Offline `replay`: transcript-inferred boundary.
+    OfflineReplay,
+}
+
 /// Shared pure boundary classifier used by both production `reviewer` and `replay`.
 pub fn classify_batch_boundary(
     batch: &TranscriptBatch,
-    final_needed: bool,
-    final_boundary: Option<Boundary>,
+    mode: AuthoritativeMode,
+    matching_final_target: Option<FinalTarget>,
     host_signal: Option<HostAsyncSignal>,
+    generation: u64,
     branch_epoch: u64,
 ) -> BatchBoundary {
+    if mode == AuthoritativeMode::ManualAsk {
+        return BatchBoundary::Final;
+    }
     if batch.capped_mid_stream {
         return BatchBoundary::InProgress;
     }
 
-    let final_requested_and_reached =
-        final_needed && final_boundary.is_some_and(|fb| batch.end_offset >= fb.transcript_size);
-
-    let scoped_signal = host_signal
-        .filter(|sig| sig.branch_epoch == branch_epoch && sig.human_turn_seq == batch.source_turn);
-
-    if final_requested_and_reached
-        || scoped_signal.is_some_and(|sig| {
-            sig.kind == HostAsyncKind::IdleConfirmed && sig.transcript_offset >= batch.end_offset
-        })
-    {
-        return BatchBoundary::Final;
-    }
-
+    let scoped_signal = host_signal.filter(|sig| {
+        sig.generation == generation
+            && sig.branch_epoch == branch_epoch
+            && sig.human_turn_seq == batch.source_turn
+    });
     let host_paused = scoped_signal.is_some_and(|sig| {
         sig.kind == HostAsyncKind::NotFullyIdle && batch.end_offset <= sig.transcript_offset
     });
     let cursor_open = batch.next_cursor.has_open_async();
 
-    if host_paused || (batch.ends_with_yield_response && cursor_open) {
-        return BatchBoundary::PausedAwaitingAsync {
-            active_count: batch.next_cursor.open_async_count().max(1),
-        };
-    }
-
-    if batch.ends_with_yield_response {
-        BatchBoundary::Final
-    } else {
-        BatchBoundary::InProgress
+    match mode {
+        AuthoritativeMode::LiveHost => {
+            let authoritative_final = matching_final_target.is_some_and(|ft| {
+                ft.generation == generation
+                    && ft.branch_epoch == branch_epoch
+                    && ft.human_turn_seq == batch.source_turn
+                    && batch.end_offset == ft.through_byte_offset
+            });
+            if authoritative_final {
+                return BatchBoundary::Final;
+            }
+            if host_paused || (batch.ends_with_yield_response && cursor_open) {
+                return BatchBoundary::PausedAwaitingAsync {
+                    active_count: batch.next_cursor.open_async_count().max(1),
+                };
+            }
+            BatchBoundary::InProgress
+        }
+        AuthoritativeMode::OfflineReplay => {
+            if host_paused || (batch.ends_with_yield_response && cursor_open) {
+                return BatchBoundary::PausedAwaitingAsync {
+                    active_count: batch.next_cursor.open_async_count().max(1),
+                };
+            }
+            if batch.ends_with_yield_response {
+                BatchBoundary::Final
+            } else {
+                BatchBoundary::InProgress
+            }
+        }
+        AuthoritativeMode::ManualAsk => BatchBoundary::Final,
     }
 }
 
@@ -242,6 +271,8 @@ pub fn capture_bounded_git_status(workspace_root: &Path, redact_globs: &GlobSet)
 pub struct UpdateRenderInput<'a> {
     pub batch: &'a TranscriptBatch,
     pub boundary: BatchBoundary,
+    pub prepared_source_turn: u64,
+    pub remaining_live_concerns: usize,
     pub pending_notes: &'a [SelectedNote],
     pub inflight_notes: &'a [SelectedNote],
     pub receipts: &'a [Receipt],
@@ -266,7 +297,7 @@ pub fn render_update_prompt(input: &UpdateRenderInput<'_>) -> String {
 
     out.push_str(&format!(
         "### Session update\nturn {} · steps {}–{}\n",
-        input.state.human_turn_seq, first_step, last_step
+        input.prepared_source_turn, first_step, last_step
     ));
 
     if !input.receipts.is_empty() {
@@ -339,7 +370,7 @@ pub fn render_update_prompt(input: &UpdateRenderInput<'_>) -> String {
             ));
         }
         out.push_str(
-            "NEVER accuse the agent of ignoring an undelivered note above. List ids now fixed, moot, or superseded by an updated note in retract_ids.\n",
+            "NEVER accuse the agent of ignoring an undelivered note above. Use retract_ids ONLY for notes independently fixed, disproved, or completely moot — NEVER put an id in retract_ids when updating, refining, or changing severity (emit the updated note in notes instead).\n",
         );
     }
 
@@ -357,7 +388,9 @@ pub fn render_update_prompt(input: &UpdateRenderInput<'_>) -> String {
         }
     }
 
-    if input.boundary.is_final() {
+    // Historical turn reviews (prepared_source_turn < state.human_turn_seq) MUST omit live git status
+    // because the working tree now reflects a newer turn.
+    if input.boundary.is_final() && input.prepared_source_turn >= input.state.human_turn_seq {
         let redact_globs = input.cfg.build_redact_globset();
         if let Some(git_st) = capture_bounded_git_status(input.workspace_root, &redact_globs) {
             out.push_str("\n[workspace] git status --porcelain (bounded):\n");
@@ -365,6 +398,29 @@ pub fn render_update_prompt(input: &UpdateRenderInput<'_>) -> String {
             out.push('\n');
         }
     }
+
+    let max_n = input.cfg.max_notes_per_update;
+    let delivery_policy_line = match input.boundary {
+        BatchBoundary::Final => {
+            format!("[delivery policy] boundary=final; max_notes={max_n}; blockers_exempt=true\n")
+        }
+        non_final => {
+            let b_label = non_final.as_label();
+            match input.cfg.wip_concern {
+                WipConcern::Defer => format!(
+                    "[delivery policy] boundary={b_label}; wip_concern=defer; hold_concerns_for_final=true; never_inflate_severity=true; max_notes={max_n}; blockers_exempt=true\n"
+                ),
+                WipConcern::Steer if input.remaining_live_concerns > 0 => format!(
+                    "[delivery policy] boundary={b_label}; wip_concern=steer; remaining_live_concerns={}; max_notes={max_n}; blockers_exempt=true\n",
+                    input.remaining_live_concerns
+                ),
+                WipConcern::Steer => format!(
+                    "[delivery policy] boundary={b_label}; wip_concern=steer; remaining_live_concerns=0; silence_ordinary_wip_concerns=true; max_notes={max_n}; blockers_exempt=true\n"
+                ),
+            }
+        }
+    };
+    out.push_str(&delivery_policy_line);
 
     // Compact per-update reminder of the reply contract: resumed persistent sessions only carry the
     // system prompt in their first message, and weaker models otherwise drift into ending the turn
@@ -452,6 +508,7 @@ mod tests {
             parse_errors: 0,
             ends_with_yield_response: false,
             capped_mid_stream: false,
+            page_facts: Default::default(),
             rendered_text: text.into(),
             next_cursor: Default::default(),
         }
@@ -480,6 +537,8 @@ mod tests {
             let input = UpdateRenderInput {
                 batch: &batch,
                 boundary,
+                prepared_source_turn: 1,
+                remaining_live_concerns: 2,
                 pending_notes: &[],
                 inflight_notes: &[],
                 receipts: &[],
@@ -535,5 +594,131 @@ mod tests {
             t0.elapsed() < Duration::from_millis(1400),
             "git status should finish fast without hitting 1.5s pipe deadlock"
         );
+    }
+
+    #[test]
+    fn delivery_policy_four_branches_live_host_final_authority_and_dual_prompt_retract_sync() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = Config::default();
+        let mut state = State {
+            human_turn_seq: 5,
+            ..State::default()
+        };
+        let mut batch = sample_batch("[step 3] AGENT:\n  Done.");
+        batch.ends_with_yield_response = true;
+        batch.source_turn = 5;
+
+        // LiveHost MUST NOT classify bare yield or IdleConfirmed as Final without exact FinalTarget!
+        let idle_sig = HostAsyncSignal {
+            seq: 1,
+            kind: HostAsyncKind::IdleConfirmed,
+            generation: 0,
+            branch_epoch: 0,
+            human_turn_seq: 5,
+            transcript_offset: batch.end_offset,
+        };
+        assert_eq!(
+            classify_batch_boundary(
+                &batch,
+                AuthoritativeMode::LiveHost,
+                None,
+                Some(idle_sig),
+                0,
+                0
+            ),
+            BatchBoundary::InProgress
+        );
+        let exact_target = FinalTarget {
+            generation: 0,
+            branch_epoch: 0,
+            human_turn_seq: 5,
+            loop_seq: 1,
+            through_byte_offset: batch.end_offset,
+            through_step: 5,
+        };
+        assert_eq!(
+            classify_batch_boundary(
+                &batch,
+                AuthoritativeMode::LiveHost,
+                Some(exact_target),
+                None,
+                0,
+                0
+            ),
+            BatchBoundary::Final
+        );
+
+        // Dual prompt sync: both system.md and incremental prompt forbid retract_ids on updates
+        let sys = render_system_prompt("read-only shell", 4, &LoadedContext::default());
+        assert!(sys.contains("NEVER put an id in `retract_ids` when updating"));
+        assert!(sys.contains("External waits rule:"));
+
+        // 4 branches of [delivery policy]
+        let mut render_with = |boundary, wip_concern, remaining| {
+            cfg.wip_concern = wip_concern;
+            let input = UpdateRenderInput {
+                batch: &batch,
+                boundary,
+                prepared_source_turn: 5,
+                remaining_live_concerns: remaining,
+                pending_notes: &[],
+                inflight_notes: &[],
+                receipts: &[],
+                reconcile_note: None,
+                rewind: None,
+                digest: None,
+                ephemeral_prior_notes: &[],
+                focus: None,
+                state: &state,
+                workspace_root: tmp.path(),
+                cfg: &cfg,
+            };
+            render_update_prompt(&input)
+        };
+
+        let p_final = render_with(BatchBoundary::Final, WipConcern::Steer, 0);
+        assert!(
+            p_final.contains("[delivery policy] boundary=final; max_notes=4; blockers_exempt=true")
+        );
+
+        let p_steer_open = render_with(BatchBoundary::InProgress, WipConcern::Steer, 2);
+        assert!(p_steer_open.contains("wip_concern=steer; remaining_live_concerns=2;"));
+
+        let p_steer_zero = render_with(BatchBoundary::InProgress, WipConcern::Steer, 0);
+        assert!(
+            p_steer_zero.contains("remaining_live_concerns=0; silence_ordinary_wip_concerns=true;")
+        );
+
+        let p_defer = render_with(
+            BatchBoundary::PausedAwaitingAsync { active_count: 1 },
+            WipConcern::Defer,
+            2,
+        );
+        assert!(p_defer.contains(
+            "wip_concern=defer; hold_concerns_for_final=true; never_inflate_severity=true;"
+        ));
+
+        // Historical turn omits live git status and uses prepared_source_turn in header
+        state.human_turn_seq = 6;
+        let hist_in = UpdateRenderInput {
+            batch: &batch,
+            boundary: BatchBoundary::Final,
+            prepared_source_turn: 5,
+            remaining_live_concerns: 0,
+            pending_notes: &[],
+            inflight_notes: &[],
+            receipts: &[],
+            reconcile_note: None,
+            rewind: None,
+            digest: None,
+            ephemeral_prior_notes: &[],
+            focus: None,
+            state: &state,
+            workspace_root: tmp.path(),
+            cfg: &cfg,
+        };
+        let hist_out = render_update_prompt(&hist_in);
+        assert!(hist_out.contains("turn 5 · steps"));
+        assert!(!hist_out.contains("[workspace] git status"));
     }
 }

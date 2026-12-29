@@ -1496,6 +1496,8 @@ fn inflight_crash_recovery_handles_partial_staging_and_committing_cutpoints() {
             severity: n.severity,
             source_step: n.source_step,
             created_turn: n.created_turn,
+            provenance: n.provenance,
+            unknown_origin_turn: n.unknown_origin_turn,
             norm_key: agy_advisor::guard::normalize_note(&n.note),
             raw_excerpt: n.note.clone(),
             invalidated_by_rewind: false,
@@ -1806,7 +1808,8 @@ fn mid_turn_steer_caps_at_two_concerns_with_one_turn_immunity() {
     );
     assert_eq!(pre3, json!({}));
 
-    // inv 4 (immune window expired: 4 - 2 = 2 > 1): 3rd Concern is now delivered!
+    // inv 4 (immune window expired: 4 - 2 = 2 > 1): default cumulative cap
+    // `max_wip_concerns_per_turn = 2` STILL holds the 3rd WIP Concern!
     let (pre4, _) = run_hook_bin(
         &data,
         &spec,
@@ -1821,15 +1824,110 @@ fn mid_turn_steer_caps_at_two_concerns_with_one_turn_immunity() {
             "lastUserInput": "Do work"
         }),
     );
-    let msg4 = pre4["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert_eq!(pre4, json!({}));
+
+    // A Blocker arriving after WIP concern budget is exhausted MUST still deliver immediately!
+    let mut st_blk = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    let blk = agy_advisor::outbox::Outbox::make_note(
+        &mut st_blk,
+        0,
+        5,
+        agy_advisor::config::Severity::Blocker,
+        "Blocker exempt from WIP concern budget".into(),
+        false,
+    );
+    ob.enqueue_pending(&blk).unwrap();
+    agy_advisor::state::persist_state(&conv_dir, &mut st_blk).unwrap();
+
+    let (pre5, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 4,
+            "executionNum": 1,
+            "lastUserInput": "Do work"
+        }),
+    );
+    let msg5 = pre5["injectSteps"][0]["systemMessage"]["systemMessage"]
         .as_str()
         .unwrap();
-    assert_eq!(msg4.matches("[CONCERN]").count(), 1);
-    assert!(!msg4.contains("Mid-turn nit never shown"));
+    assert!(msg5.contains("[BLOCKER]"));
+    assert!(!msg5.contains("Mid-turn concern"));
+    assert!(!msg5.contains("Mid-turn nit never shown"));
+
+    // Raising max_wip_concerns_per_turn to 3 lets the 3rd Concern deliver once immunity clears!
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nmax_wip_concerns_per_turn = 3\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"b.rs\""}}]}"#,
+        ],
+    );
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "post-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 4,
+            "executionNum": 1,
+            "lastUserInput": "Do work"
+        }),
+    );
+    // inv 6 is immune (6 - 5 = 1 <= 1), inv 7 delivers the 3rd Concern!
+    let (pre6, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 5,
+            "executionNum": 1,
+            "lastUserInput": "Do work"
+        }),
+    );
+    assert_eq!(pre6, json!({}));
+    let (pre7, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 6,
+            "executionNum": 1,
+            "lastUserInput": "Do work"
+        }),
+    );
+    let msg7 = pre7["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert_eq!(msg7.matches("[CONCERN]").count(), 1);
+    assert!(!msg7.contains("Mid-turn nit never shown"));
 }
 
 #[test]
-fn stop_not_fully_idle_discards_optimistic_final_review_as_async_pause() {
+fn stop_not_fully_idle_defers_awaiting_host_stop_and_reviews_directly_as_async_pause() {
     let tmp = TempDir::new().unwrap();
     let data = tmp.path().join("data");
     let ws = tmp.path().join("ws");
@@ -1839,7 +1937,7 @@ fn stop_not_fully_idle_discards_optimistic_final_review_as_async_pause() {
     let spec = tmp.path().join("spec.json");
     fs::write(
         &spec,
-        r#"{"responses":[{"delay_ms":2000,"notes":[{"severity":"concern","note":"Premature optimistic final note that must be discarded."}]},{"notes":[]}]}"#,
+        r#"{"responses":[{"notes":[{"severity":"concern","note":"Concrete defect in launched task parameter."}]}]}"#,
     )
     .unwrap();
     fs::write(
@@ -1852,7 +1950,7 @@ fn stop_not_fully_idle_discards_optimistic_final_review_as_async_pause() {
     .unwrap();
 
     let tr = tmp.path().join("transcript.jsonl");
-    let conv_id = "conv-discard-async-pause";
+    let conv_id = "conv-awaiting-host-stop-async-pause";
     let _ = run_hook_bin(
         &data,
         &spec,
@@ -1867,7 +1965,8 @@ fn stop_not_fully_idle_discards_optimistic_final_review_as_async_pause() {
         }),
     );
 
-    // Step 3 has no tool_calls, so PostInvocation spawns an optimistic Final review.
+    // Step 3 has no tool_calls, so PostInvocation records AwaitingHostStop and does NOT spawn
+    // a speculative optimistic Final review!
     append_lines(
         &tr,
         &[
@@ -1891,12 +1990,19 @@ fn stop_not_fully_idle_discards_optimistic_final_review_as_async_pause() {
         }),
     );
 
-    // Wait for the slow scripted review to actually start
     let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
-    wait_for_review_prompt(&data, &conv_dir, Duration::from_secs(6));
+    let st_mid = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert!(
+        st_mid.awaiting_host_stop.is_some(),
+        "PostInvocation must latch AwaitingHostStop on bare PLANNER_RESPONSE"
+    );
+    assert!(
+        !conv_dir.join("advisor.jsonl").exists(),
+        "PostInvocation must NOT spawn a speculative optimistic Final review"
+    );
 
-    // Host reports Stop with fullyIdle=false BEFORE the optimistic Final review commits!
-    // This does not bump generation, so the review finishes, then MUST discard as DiscardedAsyncPause.
+    // Host reports Stop(fullyIdle=false): clears AwaitingHostStop, records NotFullyIdle, and
+    // kicks the reviewer directly as PriorityImmediate -> paused_awaiting_async in 1 backend call!
     let (stop_out, _) = run_hook_bin(
         &data,
         &spec,
@@ -1912,26 +2018,27 @@ fn stop_not_fully_idle_discards_optimistic_final_review_as_async_pause() {
     );
     assert_eq!(stop_out, json!({}));
 
+    wait_for_review_prompt(&data, &conv_dir, Duration::from_secs(6));
     wait_until_reviewer_idle(&data, conv_id, Duration::from_secs(8));
 
     let st = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
-    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
     assert!(
-        ob.list_pending(st.generation).is_empty() && ob.list_cards().is_empty(),
-        "optimistic Final note must be discarded when Stop(fullyIdle=false) intervened"
+        st.awaiting_host_stop.is_none(),
+        "Stop(fullyIdle=false) must clear matching AwaitingHostStop"
     );
     let audit_log = fs::read_to_string(conv_dir.join("advisor.jsonl")).unwrap();
-    assert!(
-        audit_log.contains("discarded_async_pause"),
-        "expected DiscardedAsyncPause in advisor.jsonl, got:\n{audit_log}"
+    assert_eq!(
+        audit_log.lines().count(),
+        1,
+        "expected exactly 1 backend call (zero wasted speculative Final), got:\n{audit_log}"
     );
     assert!(
         audit_log.contains("paused_awaiting_async"),
-        "expected second pass to re-evaluate batch as paused_awaiting_async, got:\n{audit_log}"
+        "expected direct paused_awaiting_async review, got:\n{audit_log}"
     );
     assert!(
-        st.final_reviewed.is_none(),
-        "final_reviewed must NOT be marked for a discarded async pause"
+        st.final_targets.is_empty(),
+        "async pause must NOT register a FinalTarget"
     );
 }
 
@@ -2309,6 +2416,8 @@ fn ctl_reset_target_generation_preserves_newer_generation_inflight_attempt() {
         severity: note.severity,
         source_step: note.source_step,
         created_turn: note.created_turn,
+        provenance: note.provenance,
+        unknown_origin_turn: note.unknown_origin_turn,
         norm_key: agy_advisor::guard::normalize_note(&note.note),
         raw_excerpt: note.note.clone(),
         invalidated_by_rewind: false,
@@ -2408,6 +2517,8 @@ fn inflight_rolls_back_when_older_cancel_and_newer_done_arrive_in_same_sync_batc
         severity: card.severity,
         source_step: card.source_step,
         created_turn: card.created_turn,
+        provenance: card.provenance,
+        unknown_origin_turn: card.unknown_origin_turn,
         norm_key: agy_advisor::guard::normalize_note(&card.note),
         raw_excerpt: card.note.clone(),
         invalidated_by_rewind: false,
@@ -2710,4 +2821,648 @@ fn upgraded_cursor_turn_drift_self_heals_and_steers_mid_turn_blocker_without_ttl
     assert!(msg.contains("Do not batch-submit without user authorization."));
     assert!(msg.contains("Verify missing edge case in parser."));
     assert!(msg.contains("origin=\"mid-turn\""));
+}
+
+#[test]
+fn state_first_stop_continue_rejects_corrupt_pending_and_duplicate_stop_never_self_confirms() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(&spec, r#"{"responses":[]}"#).unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nstop_wait = \"off\"\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    let conv_id = "conv-state-first-stop";
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nFix bug\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"a.rs\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Fixed."}"#,
+        ],
+    );
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "executionNum": 1,
+            "lastUserInput": "Fix bug"
+        }),
+    );
+
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    ob.ensure_dirs().unwrap();
+    let mut st = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    let blk = agy_advisor::outbox::Outbox::make_note(
+        &mut st,
+        0,
+        2,
+        agy_advisor::config::Severity::Blocker,
+        "Must fix null deref before finishing".into(),
+        false,
+    );
+    let nit = agy_advisor::outbox::Outbox::make_note(
+        &mut st,
+        0,
+        2,
+        agy_advisor::config::Severity::Nit,
+        "Held nit card".into(),
+        false,
+    );
+    ob.enqueue_pending(&blk).unwrap();
+    ob.enqueue_pending(&nit).unwrap();
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    // 1. Corrupt JSON in pending/ causes strict enumeration failure -> refuses generation bump!
+    let corrupt_path = conv_dir.join("outbox/pending/00000001-1-00000099-corrupt.json");
+    fs::write(&corrupt_path, "{ not valid json").unwrap();
+    let (stop_corrupt, _) = run_hook_bin(
+        &data,
+        &spec,
+        "stop",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "executionNum": 1,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }),
+    );
+    assert_eq!(stop_corrupt, json!({}));
+    let st_after_corrupt = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert_eq!(
+        st_after_corrupt.generation, 0,
+        "strict enum failure must NOT bump generation"
+    );
+
+    // 2. Remove corrupt file, re-enqueue pending items, and trigger State-First Stop -> continue
+    fs::remove_file(&corrupt_path).unwrap();
+    let mut st_reset = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    st_reset.turn_settled = false;
+    st_reset.clear_final_targets();
+    ob.enqueue_pending(&blk).unwrap();
+    ob.enqueue_pending(&nit).unwrap();
+    agy_advisor::state::persist_state(&conv_dir, &mut st_reset).unwrap();
+
+    let (stop_cont, _) = run_hook_bin(
+        &data,
+        &spec,
+        "stop",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "executionNum": 1,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }),
+    );
+    assert_eq!(stop_cont["decision"], "continue");
+    let st_cont = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert_eq!(st_cont.generation, 1);
+    assert_eq!(agy_advisor::state::read_generation_file(&conv_dir), Some(1));
+    assert_eq!(ob.list_inflight().len(), 1);
+    assert!(ob.list_cards().iter().any(|c| c.note.id == nit.id));
+    assert!(st_cont.final_targets.is_empty());
+
+    // 3. Duplicate original Stop BEFORE continuation executes MUST NOT self-confirm StopContinue
+    //    and MUST NOT register a competing FinalTarget!
+    let (dup_stop, _) = run_hook_bin(
+        &data,
+        &spec,
+        "stop",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "executionNum": 1,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }),
+    );
+    assert_eq!(dup_stop, json!({}));
+    let st_dup = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert!(
+        st_dup.active_attempt.is_some(),
+        "duplicate Stop must keep StopContinue inflight instead of self-confirming"
+    );
+    assert_eq!(ob.list_inflight().len(), 1);
+    assert!(ob.list_delivered().is_empty());
+    assert!(
+        st_dup.final_targets.is_empty(),
+        "duplicate Stop must NOT register a competing FinalTarget"
+    );
+}
+
+#[test]
+fn settled_wake_rescues_cards_and_discards_inflight_reopened_final_without_advancing_cursor() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        r#"{"responses":[{"delay_ms":1500,"notes":[{"severity":"concern","note":"Old final note from superseded loop"}]},{"notes":[{"severity":"concern","note":"Fresh final note after reopen"}]}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nstop_wait = \"off\"\nreview_interval = 10\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    let conv_id = "conv-settled-wake-reopen";
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "executionNum": 1,
+            "lastUserInput": "Run background deploy"
+        }),
+    );
+
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nRun background deploy\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"deploy\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"deploy started"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}"#,
+        ],
+    );
+
+    // Pre-place a same-turn Blocker card so SettledWake can rescue it
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    ob.ensure_dirs().unwrap();
+    let mut st0 = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    let turn0 = st0.human_turn_seq;
+    let rescue_blk = agy_advisor::outbox::Outbox::make_note_with_provenance(
+        &mut st0,
+        0,
+        2,
+        Some(turn0),
+        agy_advisor::state::NoteProvenance::Final,
+        agy_advisor::config::Severity::Blocker,
+        "Rescued same-turn blocker card".into(),
+        true,
+    );
+    ob.enqueue_card(&rescue_blk).unwrap();
+    agy_advisor::state::persist_state(&conv_dir, &mut st0).unwrap();
+
+    // Stop settles turn 1 and spawns slow Final review F1
+    let (stop1, _) = run_hook_bin(
+        &data,
+        &spec,
+        "stop",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "executionNum": 1,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }),
+    );
+    assert_eq!(stop1, json!({}));
+
+    wait_for_review_prompt(&data, &conv_dir, Duration::from_secs(6));
+    let cursor_before_reopen = agy_advisor::state::load_state(&conv_dir)
+        .unwrap()
+        .unwrap()
+        .review_cursor
+        .byte_offset;
+
+    // Background wake-up arrives on the SAME human turn while F1 is in-flight!
+    let (wake_pre, _) = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "executionNum": 2,
+            "lastUserInput": "Run background deploy"
+        }),
+    );
+    let wake_msg = wake_pre["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(
+        wake_msg.contains("Rescued same-turn blocker card"),
+        "SettledWake must rescue same-turn Blocker card"
+    );
+
+    // Wait for F1 to finish: MUST be discarded as `discarded_reopened_final` without advancing cursor!
+    wait_until_reviewer_idle(&data, conv_id, Duration::from_secs(8));
+    let st_after = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert_eq!(
+        st_after.review_cursor.byte_offset, cursor_before_reopen,
+        "ReopenedOrSuperseded final review MUST NOT advance review_cursor"
+    );
+    assert!(
+        st_after.reconcile_note.is_some(),
+        "ReopenedOrSuperseded final review must attach reconcile_note for persistent session"
+    );
+    let audit = fs::read_to_string(conv_dir.join("advisor.jsonl")).unwrap();
+    assert!(
+        audit.contains("discarded_reopened_final"),
+        "expected discarded_reopened_final in advisor.jsonl:\n{audit}"
+    );
+    assert!(
+        ob.list_pending(st_after.generation).is_empty(),
+        "discarded reopened final note must NOT enter pending/"
+    );
+}
+
+#[test]
+fn positive_stop_wait_upserts_pending_target_keeps_unsettled_and_continues_and_file_edits_decouples()
+ {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        r#"{"responses":[
+            {"delay_ms":250,"notes":[{"severity":"blocker","note":"Final wait caught missing error handling in src/app.rs:10"}]},
+            {"delay_ms":100,"notes":[]}
+        ]}"#,
+    )
+    .unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nstop_wait = \"5s\"\nstop_wait_on = \"file_edits\"\nreview_interval = 10\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    // Part A: File-edit turn with stop_wait="5s" & stop_wait_on="file_edits" pre-wait upserts
+    // Pending FinalTarget, keeps turn_settled=false so final Blocker lands in pending/, and continues!
+    let tr = tmp.path().join("tr_edit.jsonl");
+    let conv_edit = "conv-positive-wait-edit";
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_edit,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "executionNum": 1,
+            "lastUserInput": "Edit app.rs"
+        }),
+    );
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nEdit app.rs\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/app.rs\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"edited"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done editing."}"#,
+        ],
+    );
+    let (stop_edit, _) = run_hook_bin(
+        &data,
+        &spec,
+        "stop",
+        &json!({
+            "conversationId": conv_edit,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "executionNum": 1,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }),
+    );
+    assert_eq!(
+        stop_edit["decision"], "continue",
+        "first positive-wait Stop on file_edits turn MUST wait, receive pending Blocker, and continue: {stop_edit}"
+    );
+    assert!(
+        stop_edit["reason"]
+            .as_str()
+            .unwrap()
+            .contains("missing error handling")
+    );
+
+    // Part B: Command-only turn under stop_wait_on="file_edits" returns `{}` immediately
+    // (zero wait) while STILL running background final review (`background_review_eligible = true`)!
+    let tr_cmd = tmp.path().join("tr_cmd.jsonl");
+    let conv_cmd = "conv-file-edits-cmd-only";
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_cmd,
+            "workspacePaths": [ws],
+            "transcriptPath": tr_cmd,
+            "cwd": ws,
+            "invocationNum": 0,
+            "executionNum": 1,
+            "lastUserInput": "Run diagnostics"
+        }),
+    );
+    append_lines(
+        &tr_cmd,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nRun diagnostics\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"cargo check\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Check passed."}"#,
+        ],
+    );
+    let (stop_cmd, _) = run_hook_bin(
+        &data,
+        &spec,
+        "stop",
+        &json!({
+            "conversationId": conv_cmd,
+            "workspacePaths": [ws],
+            "transcriptPath": tr_cmd,
+            "cwd": ws,
+            "executionNum": 1,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }),
+    );
+    assert_eq!(stop_cmd, json!({}));
+    let conv_cmd_dir = agy_advisor::state::conversation_dir(&data, conv_cmd);
+    wait_for_review_prompt(&data, &conv_cmd_dir, Duration::from_secs(6));
+    wait_until_reviewer_idle(&data, conv_cmd, Duration::from_secs(6));
+    let st_cmd = agy_advisor::state::load_state(&conv_cmd_dir)
+        .unwrap()
+        .unwrap();
+    assert!(
+        st_cmd
+            .final_targets
+            .iter()
+            .any(|s| s.status == agy_advisor::state::FinalStatus::Verified),
+        "command-only turn under stop_wait_on=file_edits must still complete background final review"
+    );
+}
+
+#[test]
+fn protected_ids_defends_blocker_from_downgrade_retract_and_two_step_subagent_wakes_immediately() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    // Part A: 2-step subagent launch + trailing SYSTEM_SDK & <advisor-feedback> keeps AwaitingHostStop
+    // latched, then Stop(fullyIdle=false) wakes reviewer immediately despite min_batch_steps = 4!
+    let spec = tmp.path().join("spec.json");
+    let tr = tmp.path().join("transcript.jsonl");
+    let conv_id = "conv-protected-and-subagent";
+
+    // First pre-create state + an undelivered Blocker with known ID so scripted reviewer can try
+    // to retract it while emitting a downgraded Concern paraphrase!
+    fs::write(&spec, r#"{"responses":[]}"#).unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nstop_wait = \"off\"\nreview_interval = 3\nmin_batch_steps = 4\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "executionNum": 1,
+            "lastUserInput": "Launch subagent"
+        }),
+    );
+
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    ob.ensure_dirs().unwrap();
+    let mut st0 = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    let blk_text = "src/hook.rs:120 skips generation check before mutating outbox pending files";
+    let blk = agy_advisor::outbox::Outbox::make_note(
+        &mut st0,
+        0,
+        1,
+        agy_advisor::config::Severity::Blocker,
+        blk_text.into(),
+        false,
+    );
+    ob.enqueue_pending(&blk).unwrap();
+    agy_advisor::state::persist_state(&conv_dir, &mut st0).unwrap();
+
+    // Scripted reviewer tries to retract `blk.id` AND emit a downgraded Concern paraphrase!
+    fs::write(
+        &spec,
+        json!({
+            "responses": [{
+                "retract_ids": [blk.id],
+                "notes": [{
+                    "severity": "concern",
+                    "note": blk_text
+                }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nLaunch subagent\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"invoke_subagent","args":{"TypeName":"\"research\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"{\"conversationId\":\"sub-123\"}"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Waiting for subagent."}"#,
+            r#"{"step_index":4,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","content":"sdk heartbeat"}"#,
+            r#"{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"<advisor-feedback source=\"agy-advisor\">prior</advisor-feedback>"}"#,
+        ],
+    );
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "post-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 1,
+            "executionNum": 1,
+            "lastUserInput": "Launch subagent"
+        }),
+    );
+    let st_wait = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert!(
+        st_wait.awaiting_host_stop.is_some(),
+        "AwaitingHostStop must survive trailing SYSTEM_SDK and <advisor-feedback>"
+    );
+
+    // Stop(fullyIdle=false) clears AwaitingHostStop and wakes PriorityImmediate directly!
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "stop",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false
+        }),
+    );
+    wait_for_review_prompt(&data, &conv_dir, Duration::from_secs(6));
+    wait_until_reviewer_idle(&data, conv_id, Duration::from_secs(8));
+
+    // Verify `protected_ids` defended `blk` from retraction despite `retract_ids: [blk.id]`!
+    let pend_after = ob.list_pending(0);
+    assert!(
+        pend_after
+            .iter()
+            .any(|n| n.note.id == blk.id
+                && n.note.severity == agy_advisor::config::Severity::Blocker),
+        "protected_ids MUST protect undelivered Blocker from simultaneous retract_ids + downgraded Concern!"
+    );
+    let audit = fs::read_to_string(conv_dir.join("advisor.jsonl")).unwrap();
+    assert!(
+        audit.contains("paused_awaiting_async"),
+        "2-step subagent NotFullyIdle must review directly as paused_awaiting_async:\n{audit}"
+    );
+}
+
+#[test]
+fn ctl_gc_abandoned_deletion_hands_off_pending_final_target_on_identical_snapshot() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(&spec, r#"{"responses":[{"notes":[]}]}"#).unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nstop_wait = \"off\"\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    let lines = concat!(
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nWork\n</USER_REQUEST>"}"#,
+        "\n",
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"a.rs\""}}]}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#,
+        "\n",
+        r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"All done."}"#,
+        "\n"
+    );
+    fs::write(&tr, lines).unwrap();
+
+    let conv_id = "conv-gc-handoff";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let mut st = agy_advisor::state::State {
+        conv_id: conv_id.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        transcript_path: tr.to_string_lossy().into_owned(),
+        human_turn_seq: 1,
+        turn_substantive_tools: 1,
+        meta: agy_advisor::state::ByteCursor {
+            byte_offset: lines.len() as u64,
+            line_no: 4,
+        },
+        transcript_size: lines.len() as u64,
+        ..Default::default()
+    };
+    st.upsert_final_target(agy_advisor::state::FinalTarget {
+        generation: 0,
+        branch_epoch: 0,
+        human_turn_seq: 1,
+        loop_seq: 0,
+        through_byte_offset: lines.len() as u64,
+        through_step: 3,
+    });
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    // Acquire reviewer.lock and release via release_reviewer_lock_and_handoff with identical ExitSnapshot:
+    // an unserviced Pending FinalTarget MUST ALWAYS trigger handoff even when exit_snap == post_snap!
+    let exit_snap = agy_advisor::reviewer::ExitSnapshot::from_state(&st);
+    let rev_lock =
+        agy_advisor::state::ReviewerLockGuard::acquire_blocking(&conv_dir, Duration::from_secs(2))
+            .unwrap();
+    let handed_off = agy_advisor::reviewer::release_reviewer_lock_and_handoff(
+        rev_lock,
+        false,
+        &data,
+        conv_id,
+        &conv_dir,
+        Some(&exit_snap),
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(
+        handed_off,
+        "unserviced Pending FinalTarget MUST trigger handoff even when exit_snap == post_snap"
+    );
 }

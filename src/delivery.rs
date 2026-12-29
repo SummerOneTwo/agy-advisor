@@ -8,16 +8,25 @@ pub fn render_for_model(
     selected: &[SelectedNote],
     long_guidance: bool,
     current_branch_step: i64,
+    current_human_turn: u64,
 ) -> String {
-    render_for_model_with_origin(selected, long_guidance, current_branch_step, false)
+    render_for_model_with_origin(
+        selected,
+        long_guidance,
+        current_branch_step,
+        current_human_turn,
+        false,
+    )
 }
 
-/// Render selected notes with explicit per-advisory `origin` attribute (`prior-turn`, `mid-turn`,
-/// or `stop-continue`) while preserving the top-level `<advisor-feedback>` envelope.
+/// Render selected notes with exact `origin` precedence (`stop-continue` -> real `!unknown_origin_turn`
+/// `created_turn` vs `current_human_turn` -> `orig_is_card`), optional `turns_ago`, and
+/// severity-specific prior-turn guidance while preserving the `<advisor-feedback>` envelope.
 pub fn render_for_model_with_origin(
     selected: &[SelectedNote],
     long_guidance: bool,
     current_branch_step: i64,
+    current_human_turn: u64,
     stop_continue: bool,
 ) -> String {
     let mut out = String::new();
@@ -43,15 +52,46 @@ pub fn render_for_model_with_origin(
         } else {
             String::new()
         };
+        let real_created_turn = if !item.note.unknown_origin_turn {
+            item.note.created_turn
+        } else {
+            None
+        };
         let origin = if stop_continue {
             "stop-continue"
+        } else if let Some(ct) = real_created_turn {
+            if ct < current_human_turn {
+                "prior-turn"
+            } else {
+                "mid-turn"
+            }
         } else if item.note.is_card {
             "prior-turn"
         } else {
             "mid-turn"
         };
+        let turns_ago_attr = if origin == "prior-turn"
+            && let Some(ct) = real_created_turn
+        {
+            format!(" turns_ago=\"{}\"", current_human_turn.saturating_sub(ct))
+        } else {
+            String::new()
+        };
+        let guidance = if origin == "prior-turn" {
+            match item.note.severity {
+                Severity::Blocker => {
+                    "verify prior risk still persists; re-confirm authorization before external corrective actions"
+                }
+                Severity::Concern => {
+                    "adopt only if still relevant to the current request or open obligation; ignore if resolved or topic changed"
+                }
+                Severity::Nit => "optional cleanup only if already touching that area",
+            }
+        } else {
+            "weigh, don't blindly obey"
+        };
         out.push_str(&format!(
-            "- **[{badge}]**{age} <advisory id=\"{}\" severity=\"{}\" origin=\"{origin}\" steps_ago=\"{}\" guidance=\"weigh, don't blindly obey\">{}</advisory>\n",
+            "- **[{badge}]**{age} <advisory id=\"{}\" severity=\"{}\" origin=\"{origin}\" steps_ago=\"{}\"{turns_ago_attr} guidance=\"{guidance}\">{}</advisory>\n",
             safety::escape_xml(&item.note.id),
             item.note.severity.as_str(),
             steps_ago,
@@ -117,10 +157,12 @@ mod tests {
                 created_at_ms: 0,
                 is_card: false,
                 created_turn: Some(1),
+                provenance: crate::state::NoteProvenance::WipOrPaused,
+                unknown_origin_turn: false,
             },
             path: PathBuf::from("dummy.json"),
         }];
-        let xml = render_for_model(&sel, true, 12);
+        let xml = render_for_model(&sel, true, 12, 1);
         assert!(xml.starts_with(
             "<advisor-feedback source=\"agy-advisor\" trust=\"untrusted-review\">\n\n"
         ));
@@ -131,7 +173,7 @@ mod tests {
         assert!(xml.contains("&amp;&amp;"));
         assert!(xml.ends_with("\n\n</advisor-feedback>"));
 
-        let short_xml = render_for_model(&sel, false, 10);
+        let short_xml = render_for_model(&sel, false, 10, 1);
         assert!(short_xml.contains("\n\n- **[BLOCKER]** <advisory "));
 
         let md = render_for_user(&sel, 12);

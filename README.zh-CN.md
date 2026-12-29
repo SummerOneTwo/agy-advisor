@@ -43,8 +43,8 @@ AI Coding Agent 很擅长把事情做完，但也极其擅长在出错时“把�
 
 - **独立只读轨迹审查**：每个会话独立拉起脱离式后台守护进程（`review`），增量阅读原始轨迹与内联编辑片段，按需用只读工具独立取证；绝不修改工作区文件，强制 `--strict-config` / 禁用外部 MCP 与插件，并通过 `AGY_ADVISOR_CHILD=1` 阻断自递归。
 - **步间纠偏 + 收尾门禁（阶段感知投递）**：
-  - **执行中（`PreInvocation` / `PostInvocation`）**：默认开启步间 `concern` 纠偏（`wip_concern = "steer"`、`immune_turns = 1`、`max_mid_turn_concerns = 2`）与 `blocker` 立即拦截，通过基于 `outbox/inflight/` 的可恢复事务协议（`Staging -> AwaitingEvidence -> Committing / RollingBack`）防取消/重发丢卡；`nit` 严格保持最低优先级（仅回合初搭车，1 轮过期）。
-  - **收尾前（`Stop`）**：默认零阻塞（`stop_wait = "off"`，`< 10 ms` 立即解锁发送框，绝不卡下一条消息发送）——当场拦截已就绪的 `blocker` 及 `wip_concern = "steer"` 下的已就绪 `concern`（绝不为 `nit` 续跑），终审在后台独立跑完后于下一轮开头按人类回合 TTL（`card_ttl_turns = 2`）自动注入；需要收尾同步等待拦停时可按需开启 `stop_wait = "<N>s"` 或 `"strict"`。
+  - **执行中（`PreInvocation` / `PostInvocation`）**：采用事件驱动四层调度（工具报错与子代理/后台任务回包优先触发、显式编辑保留槽位、长只读探索降频），默认开启步间 `concern` 纠偏（`wip_concern = "steer"`、`immune_turns = 1`，单次投递上限 `max_mid_turn_concerns = 2`、单回合累计上限 `max_wip_concerns_per_turn = 2`）与 `blocker` 立即拦截，并通过基于 `outbox/inflight/` 的可恢复事务协议（`Staging -> AwaitingEvidence -> Committing / RollingBack`）防取消/重发丢卡；彻底压制孤立 `nit` 注入（仅回合初搭车，1 轮过期）。
+  - **收尾前（`Stop`）**：默认零阻塞（`stop_wait = "off"`，`< 10 ms` 立即解锁发送框，绝不卡下一条消息发送）——通过 State-First 原子暂存当场拦截已就绪的 `blocker` 及 `wip_concern = "steer"` 下的已就绪 `concern`（绝不为 `nit` 续跑），借助双槽终审窗口（`[current-1, current]`）避免快速追问冲掉上一轮终审，并在结算后同轮异步唤醒时救回积压卡片，后台终审结果按人类回合 TTL（`card_ttl_turns = 2`）在下轮开头自动注入；需要收尾同步等待拦停时可按需开启 `stop_wait = "<N>s"` / `"strict"` 与 `stop_wait_on = "file_edits"`。
 - **默认沉默、严格防噪**：三态边界判定（`in_progress` / `paused_awaiting_async` / `final`）消除异步等待期的误报；克制提示词 + 语义版 `AdvisorEmissionGuard`（仅确认送达后入库、3-gram 相似度 + 硬冲突否决、未送达卡片原子替换）+ `immune_turns` 冷却期 + `max_continuations` 续跑上限，没硬伤时不废话，不刷屏、不死循环。
 - **自定义守则（`WATCHDOG.md`）**：支持全局与项目级 `<workspace>/.agents/WATCHDOG.md` 叠加规则（例如禁止调低测试阈值、禁止跳过全量测试、禁止带红灯 CI 合并），由审查者持续把关。
 - **Codex 审查与敏捷默认配置**：使用 `codex` CLI 作为只读审查后端（全程启用 `--strict-config`，模型默认 `inherit` 自动跟随 Codex 当前模型，推理强度默认 `"low"`），同时支持全局、工作区、当前会话三层覆盖。
@@ -125,7 +125,7 @@ agy-advisor install
 | --- | --- |
 | `agy-advisor ctl on` / `off` | 为当前会话开启或关闭 advisor |
 | `agy-advisor ctl ui <on\|off\|inherit>` | 控制是否在聊天界面显示可折叠的 System Message 注入条目（支持 `--workspace`、`--global` 或仅当前会话；关闭时主模型仍静默接收建议） |
-| `agy-advisor ctl status` | 查看开关状态、健康态、生效模型/思考强度、Token 用量与最近建议 |
+| `agy-advisor ctl status` | 查看开关状态、健康态、生效模型/思考强度、Token 用量，以及分栏展示的 `queued_cards`（Blocker 置顶）、`inflight` 与 `recent_delivered`（纯只读：零写盘、零子进程） |
 | `agy-advisor ctl ask [focus]` | 立即执行一次同步按需审查（可选指定关注点 `focus`） |
 | `agy-advisor ctl models` | 列出当前后端可用模型 |
 | `agy-advisor ctl model <slug>` | 设置审查模型（支持 `--workspace`、`--global` 或仅当前会话；自定义网关可加 `--allow-unlisted`） |
@@ -136,7 +136,7 @@ agy-advisor install
 | `agy-advisor ctl diag [--out path]` | 导出经敏感信息脱敏的诊断包 |
 | `agy-advisor ctl reset` | 重置后端会话、去重状态与健康熔断器 |
 | `agy-advisor ctl gc [--days 14]` | 清理超过指定天数未活跃的会话与诊断包 |
-| `agy-advisor ctl list` | 列出近期 advisor 会话（所有 `ctl` 命令均支持 `--conv <前缀>` / `--latest`） |
+| `agy-advisor ctl list` | 列出近期 advisor 会话，并将含未决 `[BLOCKER]` 卡片的会话置顶展示（所有 `ctl` 命令均支持 `--conv <前缀>` 与按时间序的 `--latest`） |
 
 ### 离线回放与诊断
 
@@ -165,7 +165,7 @@ agy-advisor probe
 可直接参考配置模板 [examples/advisor.toml](examples/advisor.toml) 与自定义项目守则模板 [examples/WATCHDOG.md](examples/WATCHDOG.md)（放置于 `<workspace>/.agents/WATCHDOG.md` 或 `<plugin_data>/WATCHDOG.md`）。
 
 > [!NOTE]
-> 出于安全考虑，工作区 `.agents/advisor.toml` 中的 `backends.*.bin`、`backends.script.spec_path` 会被自动剥离；若全局关闭了 `include_reasoning = false`，工作区也无法重新开启。
+> 出于安全考虑，工作区 `.agents/advisor.toml` 中的 `backends.*.bin`、`backends.script.spec_path` 会被自动剥离，且不能放宽 `stop_wait_on` 或突破全局 `max_wip_concerns_per_turn` 上限；若全局关闭了 `include_reasoning = false`，工作区也无法重新开启。
 
 ---
 

@@ -111,9 +111,33 @@ impl<'de> Deserialize<'de> for StopWait {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StopWaitOn {
-    Tools,
+    #[serde(rename = "file_edits")]
+    FileEdits,
     Mutations,
+    Tools,
     All,
+}
+
+impl StopWaitOn {
+    /// Strict narrowing order: `file_edits ⊆ mutations ⊆ tools ⊆ all`.
+    pub fn scope_rank(self) -> u8 {
+        match self {
+            StopWaitOn::FileEdits => 0,
+            StopWaitOn::Mutations => 1,
+            StopWaitOn::Tools => 2,
+            StopWaitOn::All => 3,
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "file_edits" => Some(StopWaitOn::FileEdits),
+            "mutations" => Some(StopWaitOn::Mutations),
+            "tools" => Some(StopWaitOn::Tools),
+            "all" => Some(StopWaitOn::All),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,6 +284,7 @@ pub struct Config {
     pub max_reviews_per_turn: u32,
     pub max_notes_per_update: usize,
     pub max_mid_turn_concerns: usize,
+    pub max_wip_concerns_per_turn: usize,
     pub card_ttl_turns: u64,
     pub continue_severity: Severity,
     pub immune_turns: u64,
@@ -270,7 +295,6 @@ pub struct Config {
     pub include_reasoning: bool,
     pub wip_concern: WipConcern,
     pub show_ui: bool,
-    pub notify_desktop: bool,
     pub rotate_input_tokens: u64,
     pub rotate_max_reviews: u32,
     pub log_level: LogLevel,
@@ -293,6 +317,7 @@ impl Default for Config {
             max_reviews_per_turn: 12,
             max_notes_per_update: 4,
             max_mid_turn_concerns: 2,
+            max_wip_concerns_per_turn: 2,
             card_ttl_turns: 2,
             continue_severity: Severity::Concern,
             immune_turns: 1,
@@ -303,7 +328,6 @@ impl Default for Config {
             include_reasoning: true,
             wip_concern: WipConcern::Steer,
             show_ui: true,
-            notify_desktop: false,
             rotate_input_tokens: 96_000,
             rotate_max_reviews: 30,
             log_level: LogLevel::Info,
@@ -345,7 +369,11 @@ pub struct LoadedConfig {
 ///    to prevent zero-click RCE from malicious repositories.
 /// 2. Remove `redact_path_globs` from direct replacement (handled additively instead).
 /// 3. Prevent workspace config from overriding a global `include_reasoning = false` opt-out.
-fn sanitize_workspace_overlay(ws_val: &mut toml::Value, global_cfg: &Config) -> Vec<String> {
+fn sanitize_workspace_overlay(
+    ws_val: &mut toml::Value,
+    global_cfg: &Config,
+    global_explicit_stop_wait_on: bool,
+) -> Vec<String> {
     let mut extra_globs = Vec::new();
     let Some(tbl) = ws_val.as_table_mut() else {
         return extra_globs;
@@ -383,15 +411,33 @@ fn sanitize_workspace_overlay(ws_val: &mut toml::Value, global_cfg: &Config) -> 
         }
     }
 
-    // Prevent untrusted workspace config from raising max_continuations above the global cap
+    // Prevent untrusted workspace config from widening stop_wait_on beyond an explicitly chosen
+    // or active global wait scope (`file_edits ⊆ mutations ⊆ tools ⊆ all`).
+    if (global_explicit_stop_wait_on || global_cfg.stop_wait != StopWait::Off)
+        && let Some(ws_swo_raw) = tbl.get("stop_wait_on").and_then(|v| v.as_str())
+        && let Some(ws_swo) = StopWaitOn::parse_str(ws_swo_raw)
+        && ws_swo.scope_rank() > global_cfg.stop_wait_on.scope_rank()
+    {
+        tbl.remove("stop_wait_on");
+    }
+
+    // Prevent untrusted workspace config from raising max_continuations or cumulative WIP concern cap
     if let Some(ws_mc) = tbl.get("max_continuations").and_then(|v| v.as_integer())
         && ws_mc > global_cfg.max_continuations as i64
     {
         tbl.remove("max_continuations");
     }
+    if let Some(ws_wip) = tbl
+        .get("max_wip_concerns_per_turn")
+        .and_then(|v| v.as_integer())
+        && ws_wip > global_cfg.max_wip_concerns_per_turn as i64
+    {
+        tbl.remove("max_wip_concerns_per_turn");
+    }
 
     // Prevent untrusted workspace config from controlling global data GC retention
     tbl.remove("gc_days");
+    tbl.remove("notify_desktop");
 
     if let Some(backends) = tbl.get_mut("backends").and_then(|v| v.as_table_mut()) {
         for (_name, bval) in backends.iter_mut() {
@@ -442,7 +488,11 @@ impl Config {
             if let Ok(content) = fs::read_to_string(&ws_candidate)
                 && let Ok(mut val) = content.parse::<toml::Value>()
             {
-                let extra_globs = sanitize_workspace_overlay(&mut val, &global_cfg);
+                let global_explicit_stop_wait_on = global_raw
+                    .as_ref()
+                    .is_some_and(|t| t.contains_key("stop_wait_on"));
+                let extra_globs =
+                    sanitize_workspace_overlay(&mut val, &global_cfg, global_explicit_stop_wait_on);
                 let mut ws_merged = global_merged;
                 deep_merge_toml(&mut ws_merged, val.clone());
                 if let Ok(mut parsed) = ws_merged.try_into::<Config>() {
@@ -545,17 +595,17 @@ min_batch_steps = 4
 max_reviews_per_turn = 12
 max_notes_per_update = 4
 max_mid_turn_concerns = 2
+max_wip_concerns_per_turn = 2
 card_ttl_turns = 2
 continue_severity = "concern"     # "concern" | "blocker"
 immune_turns = 1
 max_continuations = 2
 stop_wait = "off"                 # "off" | "<n>s" | "strict"
-stop_wait_on = "tools"            # "tools" | "mutations" | "all"
+stop_wait_on = "tools"            # "file_edits" | "mutations" | "tools" | "all"
 review_pure_chat = false
 include_reasoning = true
 wip_concern = "steer"             # "defer" | "steer"
 show_ui = true                    # show collapsible System Message row in UI (false = hidden)
-notify_desktop = false
 rotate_input_tokens = 96000
 rotate_max_reviews = 30
 log_level = "info"                # "info" | "debug"
@@ -1201,5 +1251,54 @@ spec_path = "./evil_spec.json"
             strip_windows_verbatim_prefix(Path::new(r"\\?\Volume{01234567}\foo")),
             PathBuf::from(r"\\?\Volume{01234567}\foo")
         );
+    }
+
+    #[test]
+    fn stop_wait_on_file_edits_workspace_narrow_only_wip_cap_and_legacy_notify_desktop() {
+        let data = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join(".agents")).unwrap();
+
+        // Global sets stop_wait = "15s", stop_wait_on = "mutations", max_wip_concerns_per_turn = 2,
+        // plus legacy `notify_desktop = true` which MUST be silently ignored without breaking neighbors.
+        fs::write(
+            data.path().join("advisor.toml"),
+            r#"
+stop_wait = "15s"
+stop_wait_on = "mutations"
+max_wip_concerns_per_turn = 2
+notify_desktop = true
+review_interval = 4
+"#,
+        )
+        .unwrap();
+
+        // Untrusted workspace tries to widen stop_wait_on to "all" and raise max_wip_concerns_per_turn to 9.
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            r#"
+stop_wait_on = "all"
+max_wip_concerns_per_turn = 9
+notify_desktop = true
+"#,
+        )
+        .unwrap();
+        let loaded_widen = Config::load(data.path(), Some(ws.path()));
+        assert_eq!(loaded_widen.config.review_interval, 4);
+        assert_eq!(loaded_widen.config.stop_wait_on, StopWaitOn::Mutations);
+        assert_eq!(loaded_widen.config.max_wip_concerns_per_turn, 2);
+
+        // Workspace MAY narrow stop_wait_on from "mutations" down to "file_edits" and cap WIP concerns to 1.
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            r#"
+stop_wait_on = "file_edits"
+max_wip_concerns_per_turn = 1
+"#,
+        )
+        .unwrap();
+        let loaded_narrow = Config::load(data.path(), Some(ws.path()));
+        assert_eq!(loaded_narrow.config.stop_wait_on, StopWaitOn::FileEdits);
+        assert_eq!(loaded_narrow.config.max_wip_concerns_per_turn, 1);
     }
 }

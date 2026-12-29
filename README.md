@@ -43,8 +43,8 @@ That is why we built **`agy-advisor`** — an independent second pair of eyes ru
 
 - **Independent, Read-Only Trajectory Auditing**: Spawns a detached background reviewer (`review`) per conversation that reads incremental raw transcripts (user intent, internal thinking, tool calls, tool outputs, and inline edits) and independently fact-checks claims with read-only tools. It never edits workspace files, strips external MCP/hooks/plugins (`--strict-config`), and enforces `AGY_ADVISOR_CHILD=1` recursion protection.
 - **Mid-Turn Steering & Premature-Exit Gating**:
-  - **During work (`PreInvocation` / `PostInvocation`)**: delivers genuine `blocker`s and up to `max_mid_turn_concerns` (default `2`) actionable `concern`s mid-turn (`wip_concern = "steer"`, `immune_turns = 1`) via a recoverable `DeliveryAttempt` transaction over `outbox/inflight/` (`Staging -> AwaitingEvidence -> Committing / RollingBack`), while keeping `nit` lowest priority (turn-start piggyback only, 1-turn TTL).
-  - **Before sign-off (`Stop`)**: non-blocking by default (`stop_wait = "off"`, `< 10 ms`) so follow-up messages are never delayed — immediately gates ready `blocker`s and ready `concern`s (under `wip_concern = "steer"`, never `nit`) and runs the detached final review in the background for next-turn delivery with turn-based card TTL (`card_ttl_turns = 2`), with opt-in synchronous pre-stop waiting (`stop_wait = "<N>s"` or `"strict"`).
+  - **During work (`PreInvocation` / `PostInvocation`)**: uses event-driven four-tier scheduling (priority dispatch on tool errors and subagent/task replies, edit-reserve slots, and reduced read-only polling) and delivers genuine `blocker`s plus actionable `concern`s mid-turn (`wip_concern = "steer"`, `immune_turns = 1`, capped at `max_mid_turn_concerns` per delivery and `max_wip_concerns_per_turn` cumulative per turn, both default `2`) via a recoverable `DeliveryAttempt` transaction over `outbox/inflight/` (`Staging -> AwaitingEvidence -> Committing / RollingBack`), while suppressing standalone `nit` injections (turn-start piggyback only, 1-turn TTL).
+  - **Before sign-off (`Stop`)**: non-blocking by default (`stop_wait = "off"`, `< 10 ms`) so follow-up messages are never delayed — immediately gates ready `blocker`s and ready `concern`s (under `wip_concern = "steer"`, never `nit`) via State-First atomic staging, preserves prior-turn pending finals across quick follow-ups in a two-slot final-target window (`[current-1, current]`), rescues queued cards on post-settlement same-turn wake-ups, and runs detached final reviews in the background for next-turn delivery with turn-based card TTL (`card_ttl_turns = 2`); opt-in synchronous pre-stop waiting supports `stop_wait = "<N>s"` / `"strict"` and `stop_wait_on = "file_edits"`.
 - **Default-Silent & Anti-Noise**: Three-state boundary detection (`in_progress` / `paused_awaiting_async` / `final`) prevents false warnings during async waits; strictly restrained prompting, semantic `AdvisorEmissionGuard` (confirmed-delivered tracking, 3-gram similarity + hard-conflict veto, atomic undelivered replacement), `immune_turns` cooldown, and `max_continuations` caps keep the advisor quiet unless there is a concrete technical issue.
 - **Custom Guardrails (`WATCHDOG.md`)**: Drop global or repo-level `WATCHDOG.md` rules (e.g., never weaken assertions, never merge with pending CI, always run full verification) that the advisor actively enforces.
 - **Codex & Fast Defaults**: Uses the `codex` CLI as its read-only reviewer backend (`--strict-config`, model defaults to `inherit`, reasoning effort defaults to `"low"`), with global, workspace, and session overrides.
@@ -125,7 +125,7 @@ Inside Antigravity, use the installed `/advisor` skill, or invoke `agy-advisor c
 | --- | --- |
 | `agy-advisor ctl on` / `off` | Enable or disable advisor for the active conversation |
 | `agy-advisor ctl ui <on\|off\|inherit>` | Show or hide the collapsible System Message row in chat UI (`--workspace`, `--global`, or session-only; model still receives feedback when `off`) |
-| `agy-advisor ctl status` | Show health state, active backend, effective model/effort, token usage, and recent findings |
+| `agy-advisor ctl status` | Show health state, active backend, effective model/effort, token usage, and separate `queued_cards` (Blocker-first), `inflight`, and `recent_delivered` sections (strictly read-only: zero writes, zero subprocesses) |
 | `agy-advisor ctl ask [focus]` | Trigger an immediate synchronous review (optionally scoped to `focus`) |
 | `agy-advisor ctl models` | List available models for the active backend |
 | `agy-advisor ctl model <slug>` | Override model (`--workspace`, `--global`, or session-only; add `--allow-unlisted` for custom gateways) |
@@ -136,7 +136,7 @@ Inside Antigravity, use the installed `/advisor` skill, or invoke `agy-advisor c
 | `agy-advisor ctl diag [--out path]` | Export a secret-scrubbed diagnostic archive |
 | `agy-advisor ctl reset` | Reset backend session, emission guard, and circuit breaker |
 | `agy-advisor ctl gc [--days 14]` | Clean up inactive conversations and old diagnostic bundles |
-| `agy-advisor ctl list` | List recent advisor conversations (`--conv <prefix>` / `--latest` supported on all `ctl` commands) |
+| `agy-advisor ctl list` | List recent advisor conversations, ranking conversations with live unresolved `[BLOCKER]` cards first (`--conv <prefix>` / chronological `--latest` supported on all `ctl` commands) |
 
 ### Offline Replay & Diagnostics
 
@@ -165,7 +165,7 @@ Configuration is layered (highest precedence first):
 See [examples/advisor.toml](examples/advisor.toml) for a documented configuration template and [examples/WATCHDOG.md](examples/WATCHDOG.md) for custom project watchdog rules (place at `<workspace>/.agents/WATCHDOG.md` or `<plugin_data>/WATCHDOG.md`).
 
 > [!NOTE]
-> For security, workspace `.agents/advisor.toml` files cannot override executable paths (`backends.*.bin`, `backends.script.spec_path`) or re-enable `include_reasoning` if globally disabled.
+> For security, workspace `.agents/advisor.toml` files cannot override executable paths (`backends.*.bin`, `backends.script.spec_path`), widen `stop_wait_on`, exceed global `max_wip_concerns_per_turn`, or re-enable `include_reasoning` if globally disabled.
 
 ---
 

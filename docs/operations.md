@@ -22,8 +22,8 @@ From an external terminal, select a conversation with `--conv <id-prefix>` or `-
 |---|---|
 | `on` / `off` | Enable or disable the advisor for this conversation. `on` seeds the cursor at the transcript end. `off` bumps the generation, which preempts in-flight reviews, and terminates them safely (PID + start time check). |
 | `ui <on\|off\|inherit> [--workspace\|--global]` | Control whether delivered advice appears as a collapsible System Message row in the chat UI (`off` delivers silently via `ephemeralMessage`; default scope: this conversation). |
-| `status` | On/off, UI visibility, health and last error, backend, effective model/effort (with source layer and clamping, including in global fallback mode), review count, tokens, outbox counts (including `inflight` when active), tool calls across recent reviews, a zero-tool-call warning, and the 3 most recent notes. |
-| `list` | Recent conversations with enabled/health state, review count and workspace. |
+| `status` | Strictly read-only (zero disk writes, zero model-discovery subprocesses on cold/stale cache): shows on/off, UI visibility, health and last error, backend, cached/configured model & effort, review count, tokens, outbox counts (including live queued blockers and `inflight`), verification tool calls, and separate `queued_cards` (Blocker-first), `inflight`, and `recent_delivered` lists. |
+| `list` | Recent conversations with enabled/health state, review count, live `CARDS` column highlighting `[BLOCKER]`, and workspace. Ranks Blocker-bearing conversations first before `--limit` truncation (`--latest` stays strictly chronological). |
 | `logs [N] [--run <seq\|last\|last-err>] [--follow]` | Merged timeline of the last N (default 30) events, or the full detail of one backend run: arguments, exit code, stderr, tool summary, last message. |
 | `models` | Models in the active backend's catalog with their supported efforts. |
 | `model <slug\|inherit> [--allow-unlisted] [--workspace\|--global]` | Set the reviewer model for the active backend (default scope: this conversation). |
@@ -31,7 +31,7 @@ From an external terminal, select a conversation with `--conv <id-prefix>` or `-
 | `backend <id> [--workspace\|--global]` | Switch backend (validated with `detect`). |
 | `dump [raw] [-n N]` | Structured audit entries from `advisor.jsonl`. `raw` adds recent raw backend event streams. |
 | `diag [--out <dir>]` | Export a scrubbed diagnostic bundle: effective config and its sources, doctor report, `global-error.jsonl` tail, `state.json`, the three logs, and recent normal + failed runs. |
-| `ask [focus]` | Run one synchronous review now (waits for the reviewer lock), optionally with a focus hint. Results also land in cards. |
+| `ask [focus]` | Boundedly drains any blocking automatic `Pending FinalTarget`, then runs one synchronous review now (with 4-field snapshot validation, never marking automatic `FinalSlot`s verified) and hands off pending work on exit. Results land in cards. |
 | `reset` | Preempt active reviews, reconcile attempts strictly older than the reset generation (`reset_target_generation`), end the backend session, clear the emission guard, and reset the health circuit breaker. |
 | `gc [--days N]` | Delete conversations and diag bundles inactive for more than N days (default 14). |
 
