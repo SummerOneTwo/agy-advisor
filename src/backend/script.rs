@@ -118,12 +118,12 @@ impl AdvisorBackend for ScriptBackend {
             Ok(s) => s,
             Err(e) => {
                 obs::mark_run_as_fault(&run_dir, &run_prefix);
-                return ReviewOutcome::Failed(ReviewError {
-                    run_id: run_prefix,
-                    kind: ReviewErrorKind::ProcessFailed,
-                    message: e,
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                });
+                return ReviewOutcome::Failed(ReviewError::new(
+                    run_prefix,
+                    ReviewErrorKind::ProcessFailed,
+                    e,
+                    t0.elapsed().as_millis() as u64,
+                ));
             }
         };
 
@@ -145,12 +145,12 @@ impl AdvisorBackend for ScriptBackend {
             }
             if Instant::now() >= timeout_at {
                 obs::mark_run_as_fault(&run_dir, &run_prefix);
-                return ReviewOutcome::Failed(ReviewError {
-                    run_id: run_prefix,
-                    kind: ReviewErrorKind::Timeout,
-                    message: "script backend timed out".into(),
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                });
+                return ReviewOutcome::Failed(ReviewError::new(
+                    run_prefix,
+                    ReviewErrorKind::Timeout,
+                    "script backend timed out".into(),
+                    t0.elapsed().as_millis() as u64,
+                ));
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -169,12 +169,12 @@ impl AdvisorBackend for ScriptBackend {
             } else {
                 ReviewErrorKind::ProcessFailed
             };
-            return ReviewOutcome::Failed(ReviewError {
-                run_id: run_prefix,
+            return ReviewOutcome::Failed(ReviewError::new(
+                run_prefix,
                 kind,
-                message: err_msg,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-            });
+                err_msg,
+                t0.elapsed().as_millis() as u64,
+            ));
         }
 
         let output = ParsedModelOutput {
@@ -212,6 +212,7 @@ impl AdvisorBackend for ScriptBackend {
                 output_tokens: step.output_tokens,
                 readonly_tools: step.readonly_tools,
             },
+            metrology: None,
             elapsed_ms: t0.elapsed().as_millis() as u64,
         })
     }

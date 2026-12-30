@@ -433,6 +433,10 @@ pub struct Rewind {
     pub to_step: i64,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionHandle {
@@ -441,12 +445,33 @@ pub struct SessionHandle {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub created_at_ms: u64,
+    #[serde(default)]
+    pub last_review_at_ms: u64,
     pub reviews: u32,
     pub last_input_tokens: u64,
     pub raw_cum_input_tokens: u64,
     pub raw_cum_cached_tokens: u64,
     pub raw_cum_output_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub usage_gap_turns: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub usage_gap_reviews: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub usage_gap_tools: u32,
     pub prompt_version: u32,
+}
+
+impl SessionHandle {
+    /// Returns the last authoritative activity timestamp in milliseconds, falling back to
+    /// `created_at_ms` for freshly created or legacy `SessionHandle` records where
+    /// `last_review_at_ms == 0`.
+    pub fn effective_last_activity_ms(&self) -> u64 {
+        if self.last_review_at_ms > 0 {
+            self.last_review_at_ms
+        } else {
+            self.created_at_ms
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -2026,6 +2051,48 @@ mod tests {
         assert_eq!(st.final_targets[0].target.through_byte_offset, 12000);
         assert!(st.trusted_floor_initialized);
         assert_eq!(st.trusted_dead_range_floor_offset, 12000);
+    }
+
+    #[test]
+    fn session_handle_legacy_json_defaults_and_skips_zero_gap_fields() {
+        let legacy = r#"{
+            "backend": "codex",
+            "session_id": "019b0000-0000-7000-8000-000000000001",
+            "model": "acme/model-x",
+            "effort": "high",
+            "created_at_ms": 1700000000000,
+            "reviews": 3,
+            "last_input_tokens": 23318,
+            "raw_cum_input_tokens": 86671,
+            "raw_cum_cached_tokens": 60000,
+            "raw_cum_output_tokens": 3000,
+            "prompt_version": 3
+        }"#;
+        let mut h: SessionHandle = serde_json::from_str(legacy).unwrap();
+        assert_eq!(h.last_review_at_ms, 0);
+        assert_eq!(h.usage_gap_turns, 0);
+        assert_eq!(h.usage_gap_reviews, 0);
+        assert_eq!(h.usage_gap_tools, 0);
+        assert_eq!(h.effective_last_activity_ms(), 1700000000000);
+
+        // Zero gap fields are omitted from serialized state.json
+        let serialized_zero = serde_json::to_string(&h).unwrap();
+        assert!(!serialized_zero.contains("usage_gap_turns"));
+        assert!(!serialized_zero.contains("usage_gap_reviews"));
+        assert!(!serialized_zero.contains("usage_gap_tools"));
+
+        // Non-zero last_review_at_ms takes precedence over created_at_ms, and non-zero gaps serialize
+        h.last_review_at_ms = 1700000090000;
+        h.usage_gap_turns = 2;
+        h.usage_gap_reviews = 1;
+        h.usage_gap_tools = 3;
+        assert_eq!(h.effective_last_activity_ms(), 1700000090000);
+        let serialized_nonzero = serde_json::to_string(&h).unwrap();
+        assert!(serialized_nonzero.contains("\"usage_gap_turns\":2"));
+        assert!(serialized_nonzero.contains("\"usage_gap_reviews\":1"));
+        assert!(serialized_nonzero.contains("\"usage_gap_tools\":3"));
+        let roundtrip: SessionHandle = serde_json::from_str(&serialized_nonzero).unwrap();
+        assert_eq!(roundtrip, h);
     }
 
     #[test]

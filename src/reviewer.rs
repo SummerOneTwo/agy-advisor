@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::backend::{
-    AdvisorBackend, HostEnv, ReviewErrorKind, ReviewOutcome, ReviewRequest, create_backend,
+    AdvisorBackend, HostEnv, ReviewErrorKind, ReviewMetrology, ReviewOutcome, ReviewRequest,
+    SessionWatermarkUpdate, create_backend,
 };
 use crate::config::{Config, LogLevel, ReviewMode, SessionMode, Severity};
 use crate::context;
@@ -1083,8 +1084,17 @@ struct PreparedTurn {
     rewind: Option<Rewind>,
     want_digest: bool,
     session_before: Option<crate::state::SessionHandle>,
+    pre_review_idle_ms: Option<u64>,
+    pre_rotation_reason: Option<&'static str>,
     resolved_model: ResolvedModelSelection,
     state_snapshot: State,
+}
+
+fn effective_rotate_token_limit(cfg: &Config, context_window: Option<u64>) -> u64 {
+    let ctx_cap = context_window
+        .map(|cw| (cw as f64 * 0.4) as u64)
+        .unwrap_or(u64::MAX);
+    cfg.rotate_input_tokens.min(ctx_cap)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1172,6 +1182,12 @@ fn execute_single_review_returning_audit(
                 let _ = g.save(conv_dir);
             }
 
+            // Capture pre-review idle duration from the existing session before any pre-review rotation.
+            let pre_review_idle_ms = st.backend_session.as_ref().and_then(|sess| {
+                let ref_ts = sess.effective_last_activity_ms();
+                (ref_ts > 0).then(|| now_ms().saturating_sub(ref_ts))
+            });
+
             // Rotate session on backend switch, prompt protocol upgrade, or non-hot model/effort switch
             let should_rotate = st.backend_session.as_ref().and_then(|sess| {
                 if sess.backend != backend.id() {
@@ -1186,6 +1202,7 @@ fn execute_single_review_returning_audit(
                     None
                 }
             });
+            let pre_rotation_reason = should_rotate.map(|(reason, _)| reason);
             let mut pre_cleanup = st.session_to_cleanup.take();
             if let Some((reason, reset_guard)) = should_rotate {
                 if let Some(old) = st.backend_session.take() {
@@ -1308,6 +1325,8 @@ fn execute_single_review_returning_audit(
                     rewind,
                     want_digest,
                     session_before,
+                    pre_review_idle_ms,
+                    pre_rotation_reason,
                     resolved_model,
                     state_snapshot: st,
                 },
@@ -1340,6 +1359,7 @@ fn execute_single_review_returning_audit(
             retracted_ids: Vec::new(),
             raw_notes: Vec::new(),
             error: None,
+            metrology: ReviewMetrology::default(),
         });
     };
 
@@ -1590,19 +1610,29 @@ fn execute_single_review_returning_audit(
         }
     }
 
+    let mut end_detail = serde_json::Map::new();
+    end_detail.insert("run_id".into(), json!(audit.run_id));
+    end_detail.insert("elapsed_ms".into(), json!(audit.elapsed_ms));
+    end_detail.insert("readonly_tools".into(), json!(audit.readonly_tools));
+    end_detail.insert("input_tokens".into(), json!(audit.input_tokens));
+    end_detail.insert("cached_tokens".into(), json!(audit.cached_tokens));
+    end_detail.insert("output_tokens".into(), json!(audit.output_tokens));
+    end_detail.insert("raw_notes".into(), json!(audit.raw_notes.len()));
+    end_detail.insert("error".into(), json!(audit.error));
+    if let Ok(Value::Object(m_map)) = serde_json::to_value(&audit.metrology) {
+        for (k, v) in m_map {
+            // `reviewer.jsonl` already logs dedicated `session_rotate` events with the rotation
+            // reason; avoid duplicating `rotation_reason` on `backend_invoke_end`.
+            if k != "rotation_reason" {
+                end_detail.insert(k, v);
+            }
+        }
+    }
     obs::log_reviewer(
         conv_dir,
         "backend_invoke_end",
         &audit.outcome,
-        json!({
-            "run_id": audit.run_id,
-            "elapsed_ms": audit.elapsed_ms,
-            "readonly_tools": audit.readonly_tools,
-            "input_tokens": audit.input_tokens,
-            "output_tokens": audit.output_tokens,
-            "raw_notes": audit.raw_notes.len(),
-            "error": audit.error
-        }),
+        Value::Object(end_detail),
     );
     obs::append_advisor_audit(conv_dir, &audit);
     obs::prune_runs_and_delivered(conv_dir, cfg.keep_normal_runs, cfg.keep_failed_runs, 200);
@@ -1662,8 +1692,10 @@ fn adopt_session_unless_invalidated(
             }
         }
     } else {
+        let adopted_at = now_ms();
         state.backend_session = res_session.map(|mut s| {
             s.prompt_version = PROMPT_PROTOCOL_VERSION;
+            s.last_review_at_ms = adopted_at;
             s
         });
     }
@@ -1710,6 +1742,8 @@ fn apply_outcome(
         prep.prepared_max_step.max(0)
     };
     let effective_source_turn = prep.prepared_source_turn;
+    let effective_token_limit =
+        effective_rotate_token_limit(cfg, prep.resolved_model.context_window);
     let mut plan = OutcomePlan {
         audit: AdvisorAudit {
             ts_ms: now_ms(),
@@ -1734,6 +1768,13 @@ fn apply_outcome(
             retracted_ids: Vec::new(),
             raw_notes: Vec::new(),
             error: None,
+            metrology: ReviewMetrology {
+                effective_token_limit: Some(effective_token_limit),
+                session_reviews: prep.session_before.as_ref().map(|s| s.reviews),
+                idle_ms: prep.pre_review_idle_ms,
+                rotation_reason: prep.pre_rotation_reason.map(str::to_string),
+                ..ReviewMetrology::default()
+            },
         },
         pending_to_enqueue: Vec::new(),
         cards_to_enqueue: Vec::new(),
@@ -1758,6 +1799,7 @@ fn apply_outcome(
                     plan.extra_sessions_to_cleanup.push(old);
                 }
                 state.needs_context_digest = true;
+                plan.audit.metrology.rotation_reason = Some("killed_mid_flight".into());
                 obs::log_reviewer(conv_dir, "session_rotate", "killed_mid_flight", json!({}));
             } else {
                 state.reconcile_note = Some(format!(
@@ -1772,6 +1814,16 @@ fn apply_outcome(
             plan.audit.outcome = "failed".into();
             plan.audit.elapsed_ms = err.elapsed_ms;
             plan.audit.error = Some(err.message.clone());
+            if let Some(m) = err.metrology {
+                plan.audit.metrology.api_turns_est = m.api_turns_est;
+                plan.audit.metrology.tool_waves = m.tool_waves;
+                plan.audit.metrology.reasoning_items = m.reasoning_items;
+                plan.audit.metrology.unmatched_events = m.unmatched_events;
+                plan.audit.metrology.usage_mode = m.usage_mode;
+                plan.audit.metrology.usage_gap = m.usage_gap;
+                plan.audit.metrology.usage_anomaly = m.usage_anomaly;
+                plan.audit.metrology.est_context_tokens = m.est_context_tokens;
+            }
 
             let rotate = err.kind == ReviewErrorKind::SessionInvalidOrOverflow;
             restore_unconsumed_signals(state, prep, !rotate);
@@ -1786,7 +1838,38 @@ fn apply_outcome(
                     plan.extra_sessions_to_cleanup.push(old);
                 }
                 state.needs_context_digest = true;
+                plan.audit.metrology.rotation_reason = Some("context_overflow".into());
                 obs::log_reviewer(conv_dir, "session_rotate", "context_overflow", json!({}));
+            } else if state.session_epoch == prep.expected_session_epoch
+                && let Some(wm) = err.session_watermark
+                && let Some(sess) = state.backend_session.as_mut()
+            {
+                match wm {
+                    SessionWatermarkUpdate::AdvanceRawCumulative {
+                        session_id,
+                        raw_cum_input_tokens,
+                        raw_cum_cached_tokens,
+                        raw_cum_output_tokens,
+                    } if sess.session_id == session_id => {
+                        sess.raw_cum_input_tokens = raw_cum_input_tokens;
+                        sess.raw_cum_cached_tokens = raw_cum_cached_tokens;
+                        sess.raw_cum_output_tokens = raw_cum_output_tokens;
+                        sess.usage_gap_turns = 0;
+                        sess.usage_gap_reviews = 0;
+                        sess.usage_gap_tools = 0;
+                    }
+                    SessionWatermarkUpdate::AccumulateUsageGap {
+                        session_id,
+                        gap_turns,
+                        gap_reviews,
+                        gap_tools,
+                    } if sess.session_id == session_id => {
+                        sess.usage_gap_turns = sess.usage_gap_turns.saturating_add(gap_turns);
+                        sess.usage_gap_reviews = sess.usage_gap_reviews.saturating_add(gap_reviews);
+                        sess.usage_gap_tools = sess.usage_gap_tools.saturating_add(gap_tools);
+                    }
+                    _ => {}
+                }
             }
             plan
         }
@@ -1797,6 +1880,19 @@ fn apply_outcome(
             plan.audit.input_tokens = res.usage.input_tokens;
             plan.audit.cached_tokens = res.usage.cached_tokens;
             plan.audit.output_tokens = res.usage.output_tokens;
+            if let Some(m) = res.metrology {
+                plan.audit.metrology.api_turns_est = m.api_turns_est;
+                plan.audit.metrology.tool_waves = m.tool_waves;
+                plan.audit.metrology.reasoning_items = m.reasoning_items;
+                plan.audit.metrology.unmatched_events = m.unmatched_events;
+                plan.audit.metrology.usage_mode = m.usage_mode;
+                plan.audit.metrology.usage_gap = m.usage_gap;
+                plan.audit.metrology.usage_anomaly = m.usage_anomaly;
+                plan.audit.metrology.est_context_tokens = m.est_context_tokens;
+            }
+            if let Some(ref s) = res.session {
+                plan.audit.metrology.session_reviews = Some(s.reviews);
+            }
 
             state.usage.total_reviews = state.usage.total_reviews.saturating_add(1);
             state.usage.input_tokens = state
@@ -2043,6 +2139,7 @@ fn apply_outcome(
                 guard.reset();
                 state.needs_context_digest = true;
                 state.consecutive_quarantines = state.consecutive_quarantines.saturating_add(1);
+                plan.audit.metrology.rotation_reason = Some("quarantine_hit".into());
                 obs::log_reviewer(
                     conv_dir,
                     "session_rotate",
@@ -2337,13 +2434,7 @@ fn apply_outcome(
 
             // Proactive session rotation check (docs/reviewer.md)
             let rotate_info = state.backend_session.as_ref().and_then(|sess| {
-                let ctx_cap = prep
-                    .resolved_model
-                    .context_window
-                    .map(|cw| (cw as f64 * 0.4) as u64)
-                    .unwrap_or(u64::MAX);
-                let token_limit = cfg.rotate_input_tokens.min(ctx_cap);
-                let reason = if sess.last_input_tokens > token_limit {
+                let reason = if sess.last_input_tokens > effective_token_limit {
                     Some("token_budget")
                 } else if sess.reviews >= cfg.rotate_max_reviews {
                     Some("max_reviews")
@@ -2358,11 +2449,16 @@ fn apply_outcome(
                 }
                 // Retain ConfirmedDelivered guard entries across routine token/review rotations (B7)!
                 state.needs_context_digest = true;
+                plan.audit.metrology.rotation_reason = Some(reason.to_string());
                 obs::log_reviewer(
                     conv_dir,
                     "session_rotate",
                     reason,
-                    json!({ "reviews": reviews, "last_input_tokens": last_input_tokens }),
+                    json!({
+                        "reviews": reviews,
+                        "last_input_tokens": last_input_tokens,
+                        "effective_token_limit": effective_token_limit
+                    }),
                 );
             }
 
@@ -2484,5 +2580,252 @@ mod tests {
         );
         assert_eq!(extra_cleanup.len(), 1);
         assert_eq!(extra_cleanup[0].session_id, "brand-new-thread-1");
+    }
+
+    #[test]
+    fn adopt_session_stamps_last_review_at_ms_and_failed_watermark_respects_epoch() {
+        use crate::backend::{
+            ParsedModelOutput, ReviewError, ReviewResponse, ReviewUsage, UsageMode,
+        };
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let conv_dir = tmp.path();
+        let outbox = Outbox::new(conv_dir);
+        let cfg = Config::default();
+
+        // 1. Adoption stamps last_review_at_ms cleanly
+        let mut st = State::default();
+        let mut extra = Vec::new();
+        let fresh = SessionHandle {
+            backend: "codex".into(),
+            session_id: "019b0000-0000-7000-8000-000000000010".into(),
+            created_at_ms: 1000,
+            last_review_at_ms: 0,
+            reviews: 1,
+            raw_cum_input_tokens: 20_000,
+            last_input_tokens: 20_000,
+            ..SessionHandle::default()
+        };
+        adopt_session_unless_invalidated(&mut st, 0, Some(fresh), &mut extra);
+        let adopted = st.backend_session.as_ref().unwrap();
+        assert!(adopted.last_review_at_ms > 0);
+        assert_eq!(adopted.prompt_version, PROMPT_PROTOCOL_VERSION);
+
+        // 2. Helper to build a minimal PreparedTurn and TranscriptBatch for apply_outcome tests
+        let make_prep = |st_snap: &State, sess_before: Option<SessionHandle>| PreparedTurn {
+            expected_gen: 0,
+            expected_b_epoch: 0,
+            expected_cursor_version: 0,
+            expected_session_epoch: 0,
+            prepared_source_turn: 1,
+            prepared_max_step: 5,
+            is_historical_turn: false,
+            target_final: None,
+            eligible_undelivered_ids: BTreeSet::new(),
+            remaining_live_concerns: 2,
+            run_seq: 1,
+            pending_notes: Vec::new(),
+            inflight_notes: Vec::new(),
+            receipts: Vec::new(),
+            reconcile: None,
+            rewind: None,
+            want_digest: false,
+            session_before: sess_before,
+            pre_review_idle_ms: Some(42_000),
+            pre_rotation_reason: None,
+            resolved_model: ResolvedModelSelection {
+                model: Some("acme/model-x".into()),
+                model_source: "config".into(),
+                model_fallback_note: None,
+                effort: Some("high".into()),
+                effort_source: "config".into(),
+                effort_clamped_from: None,
+                context_window: Some(200_000),
+            },
+            state_snapshot: st_snap.clone(),
+        };
+        let batch = TranscriptBatch {
+            start_offset: 0,
+            end_offset: 100,
+            first_step: 1,
+            last_step: 5,
+            max_step: 5,
+            source_turn: 1,
+            last_user_step: None,
+            meaningful_steps: 2,
+            skipped_dead_bytes: 0,
+            skipped_control_or_meta_steps: 0,
+            parse_errors: 0,
+            ends_with_yield_response: false,
+            capped_mid_stream: false,
+            page_facts: PageFacts::default(),
+            rendered_text: "test".into(),
+            next_cursor: ReviewCursor::default(),
+        };
+
+        // 3. Succeeded propagates backend ReviewMetrology + effective_token_limit + idle_ms + session_reviews
+        let mut guard = AdvisorEmissionGuard::default();
+        let prep_ok = make_prep(&st, st.backend_session.clone());
+        let mut next_sess = st.backend_session.clone().unwrap();
+        next_sess.reviews = 2;
+        next_sess.last_input_tokens = 25_000;
+        let ok_plan = apply_outcome(
+            conv_dir,
+            &mut st,
+            &mut guard,
+            &outbox,
+            ReviewOutcome::Succeeded(ReviewResponse {
+                run_id: "000001-1".into(),
+                session: Some(next_sess),
+                output: ParsedModelOutput {
+                    retract_ids: Vec::new(),
+                    notes: Vec::new(),
+                },
+                usage: ReviewUsage {
+                    input_tokens: 50_000,
+                    cached_tokens: 30_000,
+                    output_tokens: 500,
+                    readonly_tools: 2,
+                },
+                metrology: Some(ReviewMetrology {
+                    api_turns_est: Some(2),
+                    tool_waves: Some(1),
+                    reasoning_items: Some(1),
+                    unmatched_events: Some(0),
+                    usage_mode: Some(UsageMode::CumulativeDelta),
+                    usage_gap: Some(false),
+                    est_context_tokens: Some(25_000),
+                    ..ReviewMetrology::default()
+                }),
+                elapsed_ms: 1200,
+            }),
+            &prep_ok,
+            &batch,
+            BatchBoundary::InProgress,
+            false,
+            "prompt",
+            "codex",
+            "acme/model-x",
+            "high",
+            &cfg,
+        );
+        assert_eq!(ok_plan.audit.metrology.api_turns_est, Some(2));
+        assert_eq!(ok_plan.audit.metrology.tool_waves, Some(1));
+        assert_eq!(
+            ok_plan.audit.metrology.usage_mode,
+            Some(UsageMode::CumulativeDelta)
+        );
+        assert_eq!(ok_plan.audit.metrology.est_context_tokens, Some(25_000));
+        // 200_000 * 0.4 = 80_000 < cfg.rotate_input_tokens (96_000)
+        assert_eq!(ok_plan.audit.metrology.effective_token_limit, Some(80_000));
+        assert_eq!(ok_plan.audit.metrology.session_reviews, Some(2));
+        assert_eq!(ok_plan.audit.metrology.idle_ms, Some(42_000));
+        assert_eq!(ok_plan.audit.metrology.rotation_reason, None);
+
+        // 4. Failed with AdvanceRawCumulative updates raw_cum_* without bumping reviews or last_review_at_ms
+        let prev_last_review_ts = st.backend_session.as_ref().unwrap().last_review_at_ms;
+        let prep_fail = make_prep(&st, st.backend_session.clone());
+        let fail_plan = apply_outcome(
+            conv_dir,
+            &mut st,
+            &mut guard,
+            &outbox,
+            ReviewOutcome::Failed(ReviewError {
+                run_id: "000002-1".into(),
+                kind: ReviewErrorKind::InvalidOutput,
+                message: "invalid json".into(),
+                elapsed_ms: 800,
+                metrology: Some(ReviewMetrology {
+                    usage_mode: Some(UsageMode::CumulativeDelta),
+                    ..ReviewMetrology::default()
+                }),
+                session_watermark: Some(SessionWatermarkUpdate::AdvanceRawCumulative {
+                    session_id: "019b0000-0000-7000-8000-000000000010".into(),
+                    raw_cum_input_tokens: 95_000,
+                    raw_cum_cached_tokens: 60_000,
+                    raw_cum_output_tokens: 2_000,
+                }),
+            }),
+            &prep_fail,
+            &batch,
+            BatchBoundary::InProgress,
+            false,
+            "prompt",
+            "codex",
+            "acme/model-x",
+            "high",
+            &cfg,
+        );
+        assert_eq!(fail_plan.audit.outcome, "failed");
+        let after_fail = st.backend_session.as_ref().unwrap();
+        assert_eq!(after_fail.raw_cum_input_tokens, 95_000);
+        assert_eq!(after_fail.reviews, 2);
+        assert_eq!(after_fail.last_review_at_ms, prev_last_review_ts);
+
+        // 5. Failed with AccumulateUsageGap accumulates gap when epoch matches, and ignores when epoch drifted
+        let _ = apply_outcome(
+            conv_dir,
+            &mut st,
+            &mut guard,
+            &outbox,
+            ReviewOutcome::Failed(ReviewError {
+                run_id: "000003-1".into(),
+                kind: ReviewErrorKind::Timeout,
+                message: "timed out".into(),
+                elapsed_ms: 5000,
+                metrology: None,
+                session_watermark: Some(SessionWatermarkUpdate::AccumulateUsageGap {
+                    session_id: "019b0000-0000-7000-8000-000000000010".into(),
+                    gap_turns: 2,
+                    gap_reviews: 1,
+                    gap_tools: 1,
+                }),
+            }),
+            &prep_fail,
+            &batch,
+            BatchBoundary::InProgress,
+            false,
+            "prompt",
+            "codex",
+            "acme/model-x",
+            "high",
+            &cfg,
+        );
+        assert_eq!(st.backend_session.as_ref().unwrap().usage_gap_turns, 2);
+        assert_eq!(st.backend_session.as_ref().unwrap().usage_gap_reviews, 1);
+        assert_eq!(st.backend_session.as_ref().unwrap().usage_gap_tools, 1);
+
+        // Bump session_epoch -> stale failed watermark must NOT mutate session
+        st.session_epoch = 1;
+        let _ = apply_outcome(
+            conv_dir,
+            &mut st,
+            &mut guard,
+            &outbox,
+            ReviewOutcome::Failed(ReviewError {
+                run_id: "000004-1".into(),
+                kind: ReviewErrorKind::Timeout,
+                message: "timed out".into(),
+                elapsed_ms: 5000,
+                metrology: None,
+                session_watermark: Some(SessionWatermarkUpdate::AccumulateUsageGap {
+                    session_id: "019b0000-0000-7000-8000-000000000010".into(),
+                    gap_turns: 5,
+                    gap_reviews: 1,
+                    gap_tools: 3,
+                }),
+            }),
+            &prep_fail,
+            &batch,
+            BatchBoundary::InProgress,
+            false,
+            "prompt",
+            "codex",
+            "acme/model-x",
+            "high",
+            &cfg,
+        );
+        assert_eq!(st.backend_session.as_ref().unwrap().usage_gap_turns, 2);
     }
 }

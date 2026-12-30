@@ -2117,11 +2117,15 @@ fn prompt_version_upgrade_rotates_once_and_preserves_confirmed_delivered_guard()
         model: None,
         effort: None,
         created_at_ms: 1000,
+        last_review_at_ms: 0,
         reviews: 2,
         last_input_tokens: 1000,
         raw_cum_input_tokens: 1000,
         raw_cum_cached_tokens: 0,
         raw_cum_output_tokens: 100,
+        usage_gap_turns: 0,
+        usage_gap_reviews: 0,
+        usage_gap_tools: 0,
         prompt_version: 1,
     });
     agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();

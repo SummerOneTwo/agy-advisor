@@ -47,6 +47,77 @@ pub struct ModelInfo {
     pub context_window: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageMode {
+    NewThread,
+    CumulativeDelta,
+    CounterReset,
+    MissingUsage,
+    ThreadChanged,
+}
+
+impl UsageMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NewThread => "new_thread",
+            Self::CumulativeDelta => "cumulative_delta",
+            Self::CounterReset => "counter_reset",
+            Self::MissingUsage => "missing_usage",
+            Self::ThreadChanged => "thread_changed",
+        }
+    }
+}
+
+/// Strictly numeric / enum shadow telemetry for a single backend review run.
+/// Never stores raw paths, commands, prompts, or secret material.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewMetrology {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_turns_est: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_waves: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_items: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unmatched_events: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_mode: Option<UsageMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_gap: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_anomaly: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub est_context_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_token_limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_reviews: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotation_reason: Option<String>,
+}
+
+/// Session usage-watermark update returned on non-rotating failed/timed-out Codex runs
+/// that actually produced provider-side activity on the resumed thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionWatermarkUpdate {
+    AdvanceRawCumulative {
+        session_id: String,
+        raw_cum_input_tokens: u64,
+        raw_cum_cached_tokens: u64,
+        raw_cum_output_tokens: u64,
+    },
+    AccumulateUsageGap {
+        session_id: String,
+        gap_turns: u32,
+        gap_reviews: u32,
+        gap_tools: u32,
+    },
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ReviewUsage {
     pub input_tokens: u64,
@@ -71,6 +142,7 @@ pub struct ReviewResponse {
     pub session: Option<SessionHandle>,
     pub output: ParsedModelOutput,
     pub usage: ReviewUsage,
+    pub metrology: Option<ReviewMetrology>,
     pub elapsed_ms: u64,
 }
 
@@ -89,6 +161,21 @@ pub struct ReviewError {
     pub kind: ReviewErrorKind,
     pub message: String,
     pub elapsed_ms: u64,
+    pub metrology: Option<ReviewMetrology>,
+    pub session_watermark: Option<SessionWatermarkUpdate>,
+}
+
+impl ReviewError {
+    pub fn new(run_id: String, kind: ReviewErrorKind, message: String, elapsed_ms: u64) -> Self {
+        Self {
+            run_id,
+            kind,
+            message,
+            elapsed_ms,
+            metrology: None,
+            session_watermark: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

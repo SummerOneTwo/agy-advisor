@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::backend::ReviewMetrology;
 use crate::config::{Severity, ensure_private_dir, open_private_append, open_private_rw};
 use crate::outbox::Outbox;
 use crate::safety;
@@ -124,6 +125,8 @@ pub struct AdvisorAudit {
     pub raw_notes: Vec<AuditedNote>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(flatten, default)]
+    pub metrology: ReviewMetrology,
 }
 
 fn append_jsonl_rotating(path: &Path, max_bytes: u64, line_bytes: &[u8]) {
@@ -573,6 +576,56 @@ pub fn render_run_detail(conv_dir: &Path, selector: &str) -> Result<String, Stri
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn advisor_audit_deserializes_legacy_json_and_roundtrips_shadow_metrology() {
+        use crate::backend::UsageMode;
+
+        // Legacy AdvisorAudit line without any P0-A shadow telemetry fields must still parse cleanly
+        let legacy = r#"{"ts_ms":1000,"pid":42,"run_id":"000001-42","backend":"codex","model":"acme/model-x","effort":"high","turn":1,"gen":0,"step_first":0,"step_last":5,"is_final":true,"outcome":"succeeded","elapsed_ms":500,"readonly_tools":2,"input_tokens":12000,"cached_tokens":8000,"output_tokens":200}"#;
+        let parsed: AdvisorAudit = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.metrology, ReviewMetrology::default());
+
+        // Serializing an audit with default metrology must NOT emit null telemetry keys
+        let reserialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!reserialized.contains("api_turns_est"));
+        assert!(!reserialized.contains("usage_mode"));
+        assert!(!reserialized.contains("idle_ms"));
+
+        // Populated shadow telemetry serializes as flat top-level JSON fields and round-trips
+        let mut with_meta = parsed;
+        with_meta.metrology = ReviewMetrology {
+            api_turns_est: Some(3),
+            tool_waves: Some(2),
+            reasoning_items: Some(1),
+            unmatched_events: Some(0),
+            usage_mode: Some(UsageMode::CumulativeDelta),
+            usage_gap: Some(false),
+            usage_anomaly: None,
+            est_context_tokens: Some(23_318),
+            effective_token_limit: Some(96_000),
+            session_reviews: Some(4),
+            idle_ms: Some(12_500),
+            rotation_reason: Some("token_budget".into()),
+        };
+        let encoded = serde_json::to_string(&with_meta).unwrap();
+        let val: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(val["api_turns_est"], 3);
+        assert_eq!(val["tool_waves"], 2);
+        assert_eq!(val["reasoning_items"], 1);
+        assert_eq!(val["unmatched_events"], 0);
+        assert_eq!(val["usage_mode"], "cumulative_delta");
+        assert_eq!(val["usage_gap"], false);
+        assert!(val.get("usage_anomaly").is_none());
+        assert_eq!(val["est_context_tokens"], 23_318);
+        assert_eq!(val["effective_token_limit"], 96_000);
+        assert_eq!(val["session_reviews"], 4);
+        assert_eq!(val["idle_ms"], 12_500);
+        assert_eq!(val["rotation_reason"], "token_budget");
+
+        let decoded: AdvisorAudit = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.metrology, with_meta.metrology);
+    }
 
     #[test]
     fn recent_tool_usage_counts_window_and_trailing_zero_tool_streak() {

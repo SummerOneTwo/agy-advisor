@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use crate::backend::{
     AdvisorBackend, BackendCaps, BackendInstall, DoctorCheck, DoctorReport, HostEnv, ModelInfo,
-    ReviewError, ReviewErrorKind, ReviewOutcome, ReviewRequest, ReviewResponse, ReviewUsage,
-    parse_model_output_text,
+    ReviewError, ReviewErrorKind, ReviewMetrology, ReviewOutcome, ReviewRequest, ReviewResponse,
+    ReviewUsage, SessionWatermarkUpdate, UsageMode, parse_model_output_text,
 };
 use crate::config::{
     SessionMode, create_private_file, ensure_private_dir, set_private_file_perms,
@@ -747,20 +747,84 @@ fn parse_codex_debug_models(json_str: &str) -> Result<Vec<ModelInfo>, String> {
     Ok(out)
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RawTurnUsageSnapshot {
+    input_tokens: u64,
+    cached_tokens: u64,
+    output_tokens: u64,
+    usage_anomaly: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CodexStreamMetrology {
+    api_turns_est: u32,
+    tool_waves: u32,
+    reasoning_items: u32,
+    unmatched_events: u32,
+    usage_anomaly: bool,
+}
+
+#[derive(Debug, Default)]
 struct StdoutStreamSummary {
     thread_id: Option<String>,
     usage: ReviewUsage,
-    api_turns: u32,
+    usage_anomaly: bool,
+    tool_waves: u32,
+    reasoning_turns: u32,
+    unmatched_events: u32,
     last_agent_message: Option<String>,
     stream_error: Option<String>,
 }
 
-fn parse_codex_stdout_jsonl(path: &Path) -> StdoutStreamSummary {
+impl StdoutStreamSummary {
+    fn api_turns_est(&self) -> u32 {
+        self.tool_waves
+            .saturating_add(1)
+            .max(self.reasoning_turns)
+            .max(1)
+    }
+
+    fn stream_metrology(&self) -> CodexStreamMetrology {
+        CodexStreamMetrology {
+            api_turns_est: self.api_turns_est(),
+            tool_waves: self.tool_waves,
+            reasoning_items: self.reasoning_turns,
+            unmatched_events: self.unmatched_events,
+            usage_anomaly: self.usage_anomaly,
+        }
+    }
+
+    fn has_model_or_tool_activity(&self) -> bool {
+        self.tool_waves > 0
+            || self.reasoning_turns > 0
+            || self.usage.readonly_tools > 0
+            || self.last_agent_message.is_some()
+    }
+}
+
+/// Explicit allowlist of Codex JSONL `item.type` values representing actual tool calls.
+/// Excludes `agent_message`, `reasoning`, `error`, empty types, and unknown non-tool items.
+fn is_codex_tool_item_type(itype: &str) -> bool {
+    matches!(
+        itype,
+        "command_execution"
+            | "tool_call"
+            | "mcp_tool_call"
+            | "file_change"
+            | "web_search"
+            | "local_shell_call"
+            | "custom_tool_call"
+    )
+}
+
+fn parse_codex_stdout_jsonl_str(text: &str) -> StdoutStreamSummary {
     let mut sum = StdoutStreamSummary::default();
-    let Ok(text) = fs::read_to_string(path) else {
-        return sum;
-    };
+    let mut named_active: BTreeSet<String> = BTreeSet::new();
+    let mut anon_in_flight: usize = 0;
+    let mut completed_ids: BTreeSet<String> = BTreeSet::new();
+    let mut unmatched_wave_open = false;
+    let mut raw_usage = RawTurnUsageSnapshot::default();
+
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -772,33 +836,125 @@ fn parse_codex_stdout_jsonl(path: &Path) -> StdoutStreamSummary {
                     sum.thread_id = Some(tid.to_string());
                 }
             }
+            "turn.started" => {
+                // Close any completion-only fallback wave and account for orphaned active tools
+                // from an interrupted prior turn so they cannot leak into the new turn.
+                let orphaned = named_active.len().saturating_add(anon_in_flight);
+                if orphaned > 0 {
+                    sum.unmatched_events = sum
+                        .unmatched_events
+                        .saturating_add(orphaned.min(u32::MAX as usize) as u32);
+                    named_active.clear();
+                    anon_in_flight = 0;
+                }
+                unmatched_wave_open = false;
+            }
             "turn.completed" => {
-                if let Some(u) = v.get("usage") {
-                    sum.usage.input_tokens = u
-                        .get("input_tokens")
-                        .and_then(|x| x.as_u64())
-                        .unwrap_or(sum.usage.input_tokens);
-                    sum.usage.cached_tokens = u
+                // Replace the usage snapshot atomically per turn.completed event (zero partial
+                // field carry-over from an earlier turn.completed).
+                raw_usage = if let Some(u) = v.get("usage").and_then(|x| x.as_object()) {
+                    let input_tokens = u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let raw_cached = u
                         .get("cached_input_tokens")
                         .and_then(|x| x.as_u64())
-                        .unwrap_or(sum.usage.cached_tokens);
-                    sum.usage.output_tokens = u
-                        .get("output_tokens")
-                        .and_then(|x| x.as_u64())
-                        .unwrap_or(sum.usage.output_tokens);
+                        .unwrap_or(0);
+                    let output_tokens =
+                        u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let (cached_tokens, usage_anomaly) = if raw_cached > input_tokens {
+                        (input_tokens, true)
+                    } else {
+                        (raw_cached, false)
+                    };
+                    RawTurnUsageSnapshot {
+                        input_tokens,
+                        cached_tokens,
+                        output_tokens,
+                        usage_anomaly,
+                    }
+                } else {
+                    RawTurnUsageSnapshot::default()
+                };
+            }
+            "item.started" => {
+                if let Some(item) = v.get("item") {
+                    let itype = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    if is_codex_tool_item_type(itype) {
+                        let item_id = item
+                            .get("id")
+                            .and_then(|t| t.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        match item_id {
+                            Some(id) => {
+                                if named_active.contains(id) || completed_ids.contains(id) {
+                                    continue;
+                                }
+                                if named_active.is_empty() && anon_in_flight == 0 {
+                                    unmatched_wave_open = false;
+                                    sum.tool_waves = sum.tool_waves.saturating_add(1);
+                                }
+                                named_active.insert(id.to_string());
+                            }
+                            None => {
+                                if named_active.is_empty() && anon_in_flight == 0 {
+                                    unmatched_wave_open = false;
+                                    sum.tool_waves = sum.tool_waves.saturating_add(1);
+                                }
+                                anon_in_flight = anon_in_flight.saturating_add(1);
+                            }
+                        }
+                    }
                 }
             }
             "item.completed" => {
                 if let Some(item) = v.get("item") {
                     let itype = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
                     if itype == "agent_message" {
+                        unmatched_wave_open = false;
                         if let Some(txt) = item.get("text").and_then(|t| t.as_str()) {
                             sum.last_agent_message = Some(txt.to_string());
                         }
                     } else if itype == "reasoning" {
-                        sum.api_turns = sum.api_turns.saturating_add(1);
-                    } else if !itype.is_empty() {
-                        sum.usage.readonly_tools = sum.usage.readonly_tools.saturating_add(1);
+                        unmatched_wave_open = false;
+                        sum.reasoning_turns = sum.reasoning_turns.saturating_add(1);
+                    } else if is_codex_tool_item_type(itype) {
+                        let item_id = item
+                            .get("id")
+                            .and_then(|t| t.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        match item_id {
+                            Some(id) => {
+                                if !completed_ids.insert(id.to_string()) {
+                                    continue;
+                                }
+                                sum.usage.readonly_tools =
+                                    sum.usage.readonly_tools.saturating_add(1);
+                                if !named_active.remove(id) {
+                                    sum.unmatched_events = sum.unmatched_events.saturating_add(1);
+                                    if named_active.is_empty()
+                                        && anon_in_flight == 0
+                                        && !unmatched_wave_open
+                                    {
+                                        sum.tool_waves = sum.tool_waves.saturating_add(1);
+                                        unmatched_wave_open = true;
+                                    }
+                                }
+                            }
+                            None => {
+                                sum.usage.readonly_tools =
+                                    sum.usage.readonly_tools.saturating_add(1);
+                                if anon_in_flight > 0 {
+                                    anon_in_flight -= 1;
+                                } else {
+                                    sum.unmatched_events = sum.unmatched_events.saturating_add(1);
+                                    if named_active.is_empty() && !unmatched_wave_open {
+                                        sum.tool_waves = sum.tool_waves.saturating_add(1);
+                                        unmatched_wave_open = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -814,7 +970,26 @@ fn parse_codex_stdout_jsonl(path: &Path) -> StdoutStreamSummary {
             _ => {}
         }
     }
+
+    let trailing_orphans = named_active.len().saturating_add(anon_in_flight);
+    if trailing_orphans > 0 {
+        sum.unmatched_events = sum
+            .unmatched_events
+            .saturating_add(trailing_orphans.min(u32::MAX as usize) as u32);
+    }
+
+    sum.usage.input_tokens = raw_usage.input_tokens;
+    sum.usage.cached_tokens = raw_usage.cached_tokens;
+    sum.usage.output_tokens = raw_usage.output_tokens;
+    sum.usage_anomaly = raw_usage.usage_anomaly;
     sum
+}
+
+fn parse_codex_stdout_jsonl(path: &Path) -> StdoutStreamSummary {
+    let Ok(text) = fs::read_to_string(path) else {
+        return StdoutStreamSummary::default();
+    };
+    parse_codex_stdout_jsonl_str(&text)
 }
 
 fn classify_codex_error(msg: &str) -> ReviewErrorKind {
@@ -839,10 +1014,17 @@ fn classify_codex_error(msg: &str) -> ReviewErrorKind {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CodexTurnAccounting {
+    usage: ReviewUsage,
+    session: Option<SessionHandle>,
+    metrology: ReviewMetrology,
+}
+
 /// Codex `exec resume --json` reports thread-cumulative `total_token_usage` in `turn.completed.usage`.
 /// Convert raw thread-cumulative usage into exact per-invocation delta usage and estimate single-call
 /// context window occupancy for rotation checks so resumed threads never double-count tokens or
-/// rotate prematurely after 3 reviews.
+/// rotate prematurely after multi-wave tool runs or missing-usage gaps.
 #[allow(clippy::too_many_arguments)]
 fn compute_codex_turn_usage_and_session(
     session_mode: SessionMode,
@@ -850,48 +1032,89 @@ fn compute_codex_turn_usage_and_session(
     resumed_tid: Option<&str>,
     observed_tid: Option<String>,
     raw_usage: ReviewUsage,
-    api_turns: u32,
+    stream_meta: CodexStreamMetrology,
     model: Option<String>,
     effort: Option<String>,
-) -> (ReviewUsage, Option<SessionHandle>) {
-    let usage_present =
-        raw_usage.input_tokens > 0 || raw_usage.output_tokens > 0 || raw_usage.cached_tokens > 0;
-    let matched_prev = resumed_tid.and_then(|rtid| {
-        if observed_tid.as_deref().is_some_and(|o| o != rtid) {
-            return None;
-        }
-        prev_session.as_ref().filter(|s| s.session_id == rtid)
-    });
-
-    let (delta_in, delta_cached, delta_out) = if !usage_present {
-        (0, 0, 0)
-    } else if let Some(prev) = matched_prev
-        && raw_usage.input_tokens >= prev.raw_cum_input_tokens
-    {
-        (
-            raw_usage
-                .input_tokens
-                .saturating_sub(prev.raw_cum_input_tokens),
-            raw_usage
-                .cached_tokens
-                .saturating_sub(prev.raw_cum_cached_tokens),
-            raw_usage
-                .output_tokens
-                .saturating_sub(prev.raw_cum_output_tokens),
-        )
+) -> CodexTurnAccounting {
+    let api_turns_est = stream_meta.api_turns_est.max(1);
+    let mut usage_anomaly = stream_meta.usage_anomaly;
+    let raw_input = raw_usage.input_tokens;
+    let raw_output = raw_usage.output_tokens;
+    let raw_cached = if raw_usage.cached_tokens > raw_input {
+        usage_anomaly = true;
+        raw_input
     } else {
-        (
-            raw_usage.input_tokens,
-            raw_usage.cached_tokens,
-            raw_usage.output_tokens,
-        )
+        raw_usage.cached_tokens
+    };
+    let usage_present = raw_input > 0 || raw_output > 0;
+
+    let thread_changed =
+        resumed_tid.is_some_and(|rtid| observed_tid.as_deref().is_some_and(|o| o != rtid));
+
+    let matched_prev = if thread_changed {
+        None
+    } else {
+        resumed_tid.and_then(|rtid| prev_session.as_ref().filter(|s| s.session_id == rtid))
     };
 
-    // Estimate single-call context occupancy using observed API roundtrips (`api_turns >= 1`),
-    // avoiding undercounting when multiple parallel tool calls occur in one API turn.
-    let divisor =
-        (api_turns.max(1) as u64).min((raw_usage.readonly_tools as u64).saturating_add(1));
-    let est_context_tokens = delta_in / divisor;
+    let usage_mode = if !usage_present {
+        UsageMode::MissingUsage
+    } else if thread_changed {
+        UsageMode::ThreadChanged
+    } else if let Some(prev) = matched_prev {
+        if raw_input >= prev.raw_cum_input_tokens {
+            UsageMode::CumulativeDelta
+        } else {
+            UsageMode::CounterReset
+        }
+    } else {
+        UsageMode::NewThread
+    };
+
+    let (delta_in, mut delta_cached, delta_out) = match usage_mode {
+        UsageMode::MissingUsage => (0, 0, 0),
+        UsageMode::CumulativeDelta => {
+            let prev = matched_prev.expect("CumulativeDelta requires matched_prev");
+            (
+                raw_input.saturating_sub(prev.raw_cum_input_tokens),
+                raw_cached.saturating_sub(prev.raw_cum_cached_tokens),
+                raw_output.saturating_sub(prev.raw_cum_output_tokens),
+            )
+        }
+        UsageMode::NewThread | UsageMode::CounterReset | UsageMode::ThreadChanged => {
+            (raw_input, raw_cached, raw_output)
+        }
+    };
+
+    if delta_cached > delta_in {
+        delta_cached = delta_in;
+        usage_anomaly = true;
+    }
+
+    let (gap_turns, gap_reviews, gap_tools) = if usage_mode == UsageMode::CumulativeDelta {
+        matched_prev
+            .map(|p| (p.usage_gap_turns, p.usage_gap_reviews, p.usage_gap_tools))
+            .unwrap_or((0, 0, 0))
+    } else {
+        (0, 0, 0)
+    };
+    let had_prior_gap = gap_reviews > 0 || gap_turns > 0;
+    let usage_gap = !usage_present || had_prior_gap;
+
+    // Estimate single-call context occupancy using observed API roundtrips (`api_turns_est >= 1`),
+    // bounded by tool calls, and spanning any prior missing-usage gap turns when cumulative usage
+    // resumes across multiple reviews.
+    let cur_turn_divisor =
+        (api_turns_est as u64).min((raw_usage.readonly_tools as u64).saturating_add(1));
+    let max_effective_divisor = (raw_usage.readonly_tools as u64)
+        .saturating_add(gap_tools as u64)
+        .saturating_add(1)
+        .saturating_add(gap_reviews as u64);
+    let effective_divisor = cur_turn_divisor
+        .saturating_add(gap_turns as u64)
+        .max(1)
+        .min(max_effective_divisor);
+    let est_context_tokens = delta_in / effective_divisor;
 
     let turn_usage = ReviewUsage {
         input_tokens: delta_in,
@@ -913,11 +1136,15 @@ fn compute_codex_turn_usage_and_session(
                     model: model.clone(),
                     effort: effort.clone(),
                     created_at_ms: now_ms(),
+                    last_review_at_ms: 0,
                     reviews: 0,
                     last_input_tokens: 0,
                     raw_cum_input_tokens: 0,
                     raw_cum_cached_tokens: 0,
                     raw_cum_output_tokens: 0,
+                    usage_gap_turns: 0,
+                    usage_gap_reviews: 0,
+                    usage_gap_tools: 0,
                     prompt_version: 0,
                 });
             h.session_id = id;
@@ -926,15 +1153,128 @@ fn compute_codex_turn_usage_and_session(
             h.reviews = h.reviews.saturating_add(1);
             if usage_present {
                 h.last_input_tokens = est_context_tokens;
-                h.raw_cum_input_tokens = raw_usage.input_tokens;
-                h.raw_cum_cached_tokens = raw_usage.cached_tokens;
-                h.raw_cum_output_tokens = raw_usage.output_tokens;
+                h.raw_cum_input_tokens = raw_input;
+                h.raw_cum_cached_tokens = raw_cached;
+                h.raw_cum_output_tokens = raw_output;
+                h.usage_gap_turns = 0;
+                h.usage_gap_reviews = 0;
+                h.usage_gap_tools = 0;
+            } else {
+                h.usage_gap_turns = h
+                    .usage_gap_turns
+                    .saturating_add(cur_turn_divisor.min(u32::MAX as u64) as u32);
+                h.usage_gap_reviews = h.usage_gap_reviews.saturating_add(1);
+                h.usage_gap_tools = h.usage_gap_tools.saturating_add(raw_usage.readonly_tools);
             }
             h
         })
     };
 
-    (turn_usage, next_session)
+    let metrology = ReviewMetrology {
+        api_turns_est: Some(api_turns_est),
+        tool_waves: Some(stream_meta.tool_waves),
+        reasoning_items: Some(stream_meta.reasoning_items),
+        unmatched_events: Some(stream_meta.unmatched_events),
+        usage_mode: Some(usage_mode),
+        usage_gap: Some(usage_gap),
+        usage_anomaly: usage_anomaly.then_some(true),
+        est_context_tokens: usage_present.then_some(est_context_tokens),
+        effective_token_limit: None,
+        session_reviews: None,
+        idle_ms: None,
+        rotation_reason: None,
+    };
+
+    CodexTurnAccounting {
+        usage: turn_usage,
+        session: next_session,
+        metrology,
+    }
+}
+
+/// Extract shadow metrology and an optional resumed-session watermark/gap update from a failed or
+/// timed-out Codex run that produced stdout JSONL events before failing.
+fn build_failed_stream_telemetry(
+    session_mode: SessionMode,
+    prev_session: Option<&SessionHandle>,
+    resumed_tid: Option<&str>,
+    stream: &StdoutStreamSummary,
+) -> (Option<ReviewMetrology>, Option<SessionWatermarkUpdate>) {
+    let raw_input = stream.usage.input_tokens;
+    let raw_output = stream.usage.output_tokens;
+    let raw_cached = stream.usage.cached_tokens.min(raw_input);
+    let usage_present = raw_input > 0 || raw_output > 0;
+    let has_activity = stream.has_model_or_tool_activity();
+
+    if !usage_present && !has_activity && stream.unmatched_events == 0 {
+        return (None, None);
+    }
+
+    let api_turns_est = stream.api_turns_est();
+    let cur_turn_divisor = (api_turns_est as u64)
+        .min((stream.usage.readonly_tools as u64).saturating_add(1))
+        .max(1);
+
+    let thread_changed =
+        resumed_tid.is_some_and(|rtid| stream.thread_id.as_deref().is_some_and(|o| o != rtid));
+    let matched_prev = if thread_changed || session_mode == SessionMode::Ephemeral {
+        None
+    } else {
+        resumed_tid.and_then(|rtid| prev_session.filter(|s| s.session_id == rtid))
+    };
+
+    let usage_mode = if !usage_present {
+        UsageMode::MissingUsage
+    } else if thread_changed {
+        UsageMode::ThreadChanged
+    } else if let Some(prev) = matched_prev {
+        if raw_input >= prev.raw_cum_input_tokens {
+            UsageMode::CumulativeDelta
+        } else {
+            UsageMode::CounterReset
+        }
+    } else {
+        UsageMode::NewThread
+    };
+
+    let watermark = matched_prev.and_then(|prev| {
+        if usage_present {
+            (raw_input >= prev.raw_cum_input_tokens).then(|| {
+                SessionWatermarkUpdate::AdvanceRawCumulative {
+                    session_id: prev.session_id.clone(),
+                    raw_cum_input_tokens: raw_input,
+                    raw_cum_cached_tokens: raw_cached,
+                    raw_cum_output_tokens: raw_output,
+                }
+            })
+        } else if has_activity {
+            Some(SessionWatermarkUpdate::AccumulateUsageGap {
+                session_id: prev.session_id.clone(),
+                gap_turns: cur_turn_divisor.min(u32::MAX as u64) as u32,
+                gap_reviews: 1,
+                gap_tools: stream.usage.readonly_tools,
+            })
+        } else {
+            None
+        }
+    });
+
+    let metrology = ReviewMetrology {
+        api_turns_est: Some(api_turns_est),
+        tool_waves: Some(stream.tool_waves),
+        reasoning_items: Some(stream.reasoning_turns),
+        unmatched_events: Some(stream.unmatched_events),
+        usage_mode: Some(usage_mode),
+        usage_gap: Some(!usage_present),
+        usage_anomaly: stream.usage_anomaly.then_some(true),
+        est_context_tokens: None,
+        effective_token_limit: None,
+        session_reviews: None,
+        idle_ms: None,
+        rotation_reason: None,
+    };
+
+    (Some(metrology), watermark)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1216,12 +1556,12 @@ impl AdvisorBackend for CodexBackend {
         let run_prefix = format!("{:06}-{pid}", req.run_seq);
         let run_dir = req.conv_dir.join("run");
         if let Err(e) = ensure_private_dir(&run_dir) {
-            return ReviewOutcome::Failed(ReviewError {
-                run_id: run_prefix,
-                kind: ReviewErrorKind::ProcessFailed,
-                message: format!("create run dir: {e}"),
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-            });
+            return ReviewOutcome::Failed(ReviewError::new(
+                run_prefix,
+                ReviewErrorKind::ProcessFailed,
+                format!("create run dir: {e}"),
+                t0.elapsed().as_millis() as u64,
+            ));
         }
 
         // Check generation barrier before spawning subprocess
@@ -1241,12 +1581,12 @@ impl AdvisorBackend for CodexBackend {
         if let Err(e) =
             create_private_file(&prompt_path).and_then(|mut f| f.write_all(req.prompt.as_bytes()))
         {
-            return ReviewOutcome::Failed(ReviewError {
-                run_id: run_prefix,
-                kind: ReviewErrorKind::ProcessFailed,
-                message: format!("write prompt.md: {e}"),
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-            });
+            return ReviewOutcome::Failed(ReviewError::new(
+                run_prefix,
+                ReviewErrorKind::ProcessFailed,
+                format!("write prompt.md: {e}"),
+                t0.elapsed().as_millis() as u64,
+            ));
         }
         // Pre-create last.json with 0600 permissions before Codex writes to it
         let _ = create_private_file(&last_path);
@@ -1256,23 +1596,23 @@ impl AdvisorBackend for CodexBackend {
             Ok(v) => v,
             Err(e) => {
                 obs::mark_run_as_fault(&run_dir, &run_prefix);
-                return ReviewOutcome::Failed(ReviewError {
-                    run_id: run_prefix,
-                    kind: ReviewErrorKind::ProcessFailed,
-                    message: e,
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                });
+                return ReviewOutcome::Failed(ReviewError::new(
+                    run_prefix,
+                    ReviewErrorKind::ProcessFailed,
+                    e,
+                    t0.elapsed().as_millis() as u64,
+                ));
             }
         };
 
         if let Err(e) = sync_codex_profile(&codex_home) {
             obs::mark_run_as_fault(&run_dir, &run_prefix);
-            return ReviewOutcome::Failed(ReviewError {
-                run_id: run_prefix,
-                kind: ReviewErrorKind::ProcessFailed,
-                message: e,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-            });
+            return ReviewOutcome::Failed(ReviewError::new(
+                run_prefix,
+                ReviewErrorKind::ProcessFailed,
+                e,
+                t0.elapsed().as_millis() as u64,
+            ));
         }
 
         let schema_path = if req.env.cfg.backends.codex.output_schema {
@@ -1280,12 +1620,12 @@ impl AdvisorBackend for CodexBackend {
                 Ok(p) => Some(p),
                 Err(e) => {
                     obs::mark_run_as_fault(&run_dir, &run_prefix);
-                    return ReviewOutcome::Failed(ReviewError {
-                        run_id: run_prefix,
-                        kind: ReviewErrorKind::ProcessFailed,
-                        message: e,
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                    });
+                    return ReviewOutcome::Failed(ReviewError::new(
+                        run_prefix,
+                        ReviewErrorKind::ProcessFailed,
+                        e,
+                        t0.elapsed().as_millis() as u64,
+                    ));
                 }
             }
         } else {
@@ -1306,12 +1646,12 @@ impl AdvisorBackend for CodexBackend {
             Ok(keys) => keys,
             Err(e) => {
                 obs::mark_run_as_fault(&run_dir, &run_prefix);
-                return ReviewOutcome::Failed(ReviewError {
-                    run_id: run_prefix,
-                    kind: ReviewErrorKind::ProcessFailed,
-                    message: safety::scrub(&e),
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                });
+                return ReviewOutcome::Failed(ReviewError::new(
+                    run_prefix,
+                    ReviewErrorKind::ProcessFailed,
+                    safety::scrub(&e),
+                    t0.elapsed().as_millis() as u64,
+                ));
             }
         };
 
@@ -1331,36 +1671,36 @@ impl AdvisorBackend for CodexBackend {
             Ok(f) => f,
             Err(e) => {
                 obs::mark_run_as_fault(&run_dir, &run_prefix);
-                return ReviewOutcome::Failed(ReviewError {
-                    run_id: run_prefix,
-                    kind: ReviewErrorKind::ProcessFailed,
-                    message: format!("open prompt.md: {e}"),
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                });
+                return ReviewOutcome::Failed(ReviewError::new(
+                    run_prefix,
+                    ReviewErrorKind::ProcessFailed,
+                    format!("open prompt.md: {e}"),
+                    t0.elapsed().as_millis() as u64,
+                ));
             }
         };
         let stdout_file = match create_private_file(&stdout_path) {
             Ok(f) => f,
             Err(e) => {
                 obs::mark_run_as_fault(&run_dir, &run_prefix);
-                return ReviewOutcome::Failed(ReviewError {
-                    run_id: run_prefix,
-                    kind: ReviewErrorKind::ProcessFailed,
-                    message: format!("create stdout.jsonl: {e}"),
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                });
+                return ReviewOutcome::Failed(ReviewError::new(
+                    run_prefix,
+                    ReviewErrorKind::ProcessFailed,
+                    format!("create stdout.jsonl: {e}"),
+                    t0.elapsed().as_millis() as u64,
+                ));
             }
         };
         let stderr_file = match create_private_file(&stderr_path) {
             Ok(f) => f,
             Err(e) => {
                 obs::mark_run_as_fault(&run_dir, &run_prefix);
-                return ReviewOutcome::Failed(ReviewError {
-                    run_id: run_prefix,
-                    kind: ReviewErrorKind::ProcessFailed,
-                    message: format!("create stderr.log: {e}"),
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                });
+                return ReviewOutcome::Failed(ReviewError::new(
+                    run_prefix,
+                    ReviewErrorKind::ProcessFailed,
+                    format!("create stderr.log: {e}"),
+                    t0.elapsed().as_millis() as u64,
+                ));
             }
         };
 
@@ -1379,12 +1719,12 @@ impl AdvisorBackend for CodexBackend {
             Ok(c) => c,
             Err(e) => {
                 obs::mark_run_as_fault(&run_dir, &run_prefix);
-                return ReviewOutcome::Failed(ReviewError {
-                    run_id: run_prefix,
-                    kind: ReviewErrorKind::ProcessFailed,
-                    message: format!("spawn codex: {e}"),
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                });
+                return ReviewOutcome::Failed(ReviewError::new(
+                    run_prefix,
+                    ReviewErrorKind::ProcessFailed,
+                    format!("spawn codex: {e}"),
+                    t0.elapsed().as_millis() as u64,
+                ));
             }
         };
         let tree_guard = ProcessTreeGuard::attach(&child);
@@ -1415,11 +1755,20 @@ impl AdvisorBackend for CodexBackend {
                     if Instant::now() >= deadline {
                         tree_guard.terminate_and_wait(&mut child, proc_ref);
                         obs::mark_run_as_fault(&run_dir, &run_prefix);
+                        let partial_stream = parse_codex_stdout_jsonl(&stdout_path);
+                        let (metrology, session_watermark) = build_failed_stream_telemetry(
+                            session_mode,
+                            req.session.as_ref(),
+                            resume_uuid,
+                            &partial_stream,
+                        );
                         return ReviewOutcome::Failed(ReviewError {
                             run_id: run_prefix,
                             kind: ReviewErrorKind::Timeout,
                             message: format!("codex timed out after {}s", req.timeout.as_secs()),
                             elapsed_ms: t0.elapsed().as_millis() as u64,
+                            metrology,
+                            session_watermark,
                         });
                     }
                     thread::sleep(Duration::from_millis(50));
@@ -1427,12 +1776,12 @@ impl AdvisorBackend for CodexBackend {
                 Err(e) => {
                     tree_guard.terminate_and_wait(&mut child, proc_ref);
                     obs::mark_run_as_fault(&run_dir, &run_prefix);
-                    return ReviewOutcome::Failed(ReviewError {
-                        run_id: run_prefix,
-                        kind: ReviewErrorKind::ProcessFailed,
-                        message: format!("wait codex: {e}"),
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                    });
+                    return ReviewOutcome::Failed(ReviewError::new(
+                        run_prefix,
+                        ReviewErrorKind::ProcessFailed,
+                        format!("wait codex: {e}"),
+                        t0.elapsed().as_millis() as u64,
+                    ));
                 }
             }
         };
@@ -1458,25 +1807,40 @@ impl AdvisorBackend for CodexBackend {
             // Scrub BEFORE truncating so mid-token truncation cannot leak secrets!
             let raw_err = stream
                 .stream_error
-                .unwrap_or_else(|| stderr_text.trim().to_string());
-            let scrubbed_err = safety::scrub(&raw_err);
+                .as_deref()
+                .unwrap_or_else(|| stderr_text.trim());
+            let scrubbed_err = safety::scrub(raw_err);
             let bounded_err = safety::truncate_utf8(&scrubbed_err, 600).to_string();
             let kind = classify_codex_error(&bounded_err);
+            let (metrology, session_watermark) = build_failed_stream_telemetry(
+                session_mode,
+                req.session.as_ref(),
+                resume_uuid,
+                &stream,
+            );
             return ReviewOutcome::Failed(ReviewError {
                 run_id: run_prefix,
                 kind,
                 message: format!("codex exited with {status}: {bounded_err}"),
                 elapsed_ms,
+                metrology,
+                session_watermark,
             });
         }
 
         let raw_output = fs::read_to_string(&last_path)
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .or(stream.last_agent_message);
+            .or_else(|| stream.last_agent_message.clone());
 
         let Some(raw_text) = raw_output else {
             obs::mark_run_as_fault(&run_dir, &run_prefix);
+            let (metrology, session_watermark) = build_failed_stream_telemetry(
+                session_mode,
+                req.session.as_ref(),
+                resume_uuid,
+                &stream,
+            );
             if let Some(stream_err) = stream.stream_error {
                 let scrubbed = safety::scrub(&stream_err);
                 let bounded = safety::truncate_utf8(&scrubbed, 600).to_string();
@@ -1486,6 +1850,8 @@ impl AdvisorBackend for CodexBackend {
                     kind,
                     message: bounded,
                     elapsed_ms,
+                    metrology,
+                    session_watermark,
                 });
             }
             return ReviewOutcome::Failed(ReviewError {
@@ -1493,6 +1859,8 @@ impl AdvisorBackend for CodexBackend {
                 kind: ReviewErrorKind::InvalidOutput,
                 message: "codex produced no final JSON output".into(),
                 elapsed_ms,
+                metrology,
+                session_watermark,
             });
         };
 
@@ -1500,6 +1868,12 @@ impl AdvisorBackend for CodexBackend {
             Ok(p) => p,
             Err(e) => {
                 obs::mark_run_as_fault(&run_dir, &run_prefix);
+                let (metrology, session_watermark) = build_failed_stream_telemetry(
+                    session_mode,
+                    req.session.as_ref(),
+                    resume_uuid,
+                    &stream,
+                );
                 let scrubbed_preview = safety::scrub(&raw_text);
                 return ReviewOutcome::Failed(ReviewError {
                     run_id: run_prefix,
@@ -1509,27 +1883,31 @@ impl AdvisorBackend for CodexBackend {
                         safety::truncate_utf8(&scrubbed_preview, 200)
                     ),
                     elapsed_ms,
+                    metrology,
+                    session_watermark,
                 });
             }
         };
 
         let resumed_tid_owned = resume_uuid.map(str::to_string);
-        let (turn_usage, next_session) = compute_codex_turn_usage_and_session(
+        let stream_meta = stream.stream_metrology();
+        let accounting = compute_codex_turn_usage_and_session(
             session_mode,
             req.session,
             resumed_tid_owned.as_deref(),
             stream.thread_id,
             stream.usage,
-            stream.api_turns,
+            stream_meta,
             req.model,
             req.effort,
         );
 
         ReviewOutcome::Succeeded(ReviewResponse {
             run_id: run_prefix,
-            session: next_session,
+            session: accounting.session,
             output: parsed,
-            usage: turn_usage,
+            usage: accounting.usage,
+            metrology: Some(accounting.metrology),
             elapsed_ms,
         })
     }
@@ -2379,8 +2757,14 @@ mod tests {
     #[test]
     fn codex_cumulative_usage_computes_exact_per_turn_deltas_and_context_occupancy() {
         let tid = "019b0000-0000-7000-8000-000000000001";
+        let meta_turns = |api_turns_est: u32, tool_waves: u32| CodexStreamMetrology {
+            api_turns_est,
+            tool_waves,
+            ..CodexStreamMetrology::default()
+        };
+
         // Turn 1 (fresh thread): 18711 in, 768 cached, 1127 out
-        let (u1, s1) = compute_codex_turn_usage_and_session(
+        let a1 = compute_codex_turn_usage_and_session(
             SessionMode::Persistent,
             None,
             None,
@@ -2391,19 +2775,22 @@ mod tests {
                 output_tokens: 1_127,
                 readonly_tools: 0,
             },
-            1,
+            meta_turns(1, 0),
             Some("acme/model-x".into()),
             Some("high".into()),
         );
-        let s1 = s1.unwrap();
-        assert_eq!(u1.input_tokens, 18_711);
-        assert_eq!(u1.cached_tokens, 768);
-        assert_eq!(u1.output_tokens, 1_127);
+        let s1 = a1.session.unwrap();
+        assert_eq!(a1.usage.input_tokens, 18_711);
+        assert_eq!(a1.usage.cached_tokens, 768);
+        assert_eq!(a1.usage.output_tokens, 1_127);
         assert_eq!(s1.last_input_tokens, 18_711);
         assert_eq!(s1.raw_cum_input_tokens, 18_711);
+        assert_eq!(a1.metrology.usage_mode, Some(UsageMode::NewThread));
+        assert_eq!(a1.metrology.usage_gap, Some(false));
+        assert_eq!(a1.metrology.est_context_tokens, Some(18_711));
 
         // Turn 2 (resumed): Codex reports cumulative 40035 in, 19456 cached, 1838 out
-        let (u2, s2) = compute_codex_turn_usage_and_session(
+        let a2 = compute_codex_turn_usage_and_session(
             SessionMode::Persistent,
             Some(s1),
             Some(tid),
@@ -2414,20 +2801,22 @@ mod tests {
                 output_tokens: 1_838,
                 readonly_tools: 0,
             },
-            1,
+            meta_turns(1, 0),
             Some("acme/model-x".into()),
             Some("high".into()),
         );
-        let s2 = s2.unwrap();
-        assert_eq!(u2.input_tokens, 21_324);
-        assert_eq!(u2.cached_tokens, 18_688);
-        assert_eq!(u2.output_tokens, 711);
+        let s2 = a2.session.unwrap();
+        assert_eq!(a2.usage.input_tokens, 21_324);
+        assert_eq!(a2.usage.cached_tokens, 18_688);
+        assert_eq!(a2.usage.output_tokens, 711);
         assert_eq!(s2.last_input_tokens, 21_324);
         assert_eq!(s2.raw_cum_input_tokens, 40_035);
+        assert_eq!(a2.metrology.usage_mode, Some(UsageMode::CumulativeDelta));
+        assert_eq!(a2.metrology.usage_gap, Some(false));
 
         // Turn 3 (resumed with 2 parallel read-only tools across 2 API turns):
         // cumulative 86671 in (+46636 delta across 2 API turns => ~23318 est context occupancy!)
-        let (u3, s3) = compute_codex_turn_usage_and_session(
+        let a3 = compute_codex_turn_usage_and_session(
             SessionMode::Persistent,
             Some(s2),
             Some(tid),
@@ -2438,30 +2827,446 @@ mod tests {
                 output_tokens: 3_000,
                 readonly_tools: 2,
             },
-            2,
+            meta_turns(2, 1),
             Some("acme/model-x".into()),
             Some("high".into()),
         );
-        let s3 = s3.unwrap();
-        assert_eq!(u3.input_tokens, 46_636);
+        let s3 = a3.session.unwrap();
+        assert_eq!(a3.usage.input_tokens, 46_636);
         assert_eq!(s3.last_input_tokens, 23_318);
         assert_eq!(s3.reviews, 3);
+        assert_eq!(a3.metrology.usage_mode, Some(UsageMode::CumulativeDelta));
 
-        // Turn 4 (omitted usage payload): MUST preserve prior cumulative watermark!
-        let (u4, s4) = compute_codex_turn_usage_and_session(
+        // Turn 4 (omitted usage payload): MUST preserve prior cumulative watermark & accumulate gap!
+        let a4 = compute_codex_turn_usage_and_session(
             SessionMode::Persistent,
             Some(s3),
             Some(tid),
             Some(tid.into()),
             ReviewUsage::default(),
-            1,
+            meta_turns(1, 0),
             Some("acme/model-x".into()),
             Some("high".into()),
         );
-        let s4 = s4.unwrap();
-        assert_eq!(u4.input_tokens, 0);
+        let s4 = a4.session.unwrap();
+        assert_eq!(a4.usage.input_tokens, 0);
         assert_eq!(s4.raw_cum_input_tokens, 86_671);
         assert_eq!(s4.last_input_tokens, 23_318);
+        assert_eq!(s4.usage_gap_turns, 1);
+        assert_eq!(s4.usage_gap_reviews, 1);
+        assert_eq!(s4.usage_gap_tools, 0);
+        assert_eq!(a4.metrology.usage_mode, Some(UsageMode::MissingUsage));
+        assert_eq!(a4.metrology.usage_gap, Some(true));
+        assert_eq!(a4.metrology.est_context_tokens, None);
+
+        // Turn 5 (usage resumes after Turn 4 gap): cumulative delta 70_000 spans Turn 4 (1 turn)
+        // + Turn 5 (1 turn) = effective_divisor 2 => est_context_tokens = 35_000 (NO false rotation!)
+        // and resets all gap counters to 0.
+        let a5 = compute_codex_turn_usage_and_session(
+            SessionMode::Persistent,
+            Some(s4),
+            Some(tid),
+            Some(tid.into()),
+            ReviewUsage {
+                input_tokens: 156_671,
+                cached_tokens: 110_000,
+                output_tokens: 4_500,
+                readonly_tools: 0,
+            },
+            meta_turns(1, 0),
+            Some("acme/model-x".into()),
+            Some("high".into()),
+        );
+        let s5 = a5.session.unwrap();
+        assert_eq!(a5.usage.input_tokens, 70_000);
+        assert_eq!(a5.usage.cached_tokens, 50_000);
+        assert_eq!(a5.usage.output_tokens, 1_500);
+        assert_eq!(s5.last_input_tokens, 35_000);
+        assert_eq!(s5.raw_cum_input_tokens, 156_671);
+        assert_eq!(s5.usage_gap_turns, 0);
+        assert_eq!(s5.usage_gap_reviews, 0);
+        assert_eq!(s5.usage_gap_tools, 0);
+        assert_eq!(a5.metrology.usage_mode, Some(UsageMode::CumulativeDelta));
+        assert_eq!(a5.metrology.usage_gap, Some(true));
+        assert_eq!(a5.metrology.est_context_tokens, Some(35_000));
+
+        // Turn 6 (normal turn after gap cleared): usage_gap returns to false
+        let a6 = compute_codex_turn_usage_and_session(
+            SessionMode::Persistent,
+            Some(s5),
+            Some(tid),
+            Some(tid.into()),
+            ReviewUsage {
+                input_tokens: 196_671,
+                cached_tokens: 145_000,
+                output_tokens: 5_200,
+                readonly_tools: 0,
+            },
+            meta_turns(1, 0),
+            Some("acme/model-x".into()),
+            Some("high".into()),
+        );
+        let s6 = a6.session.unwrap();
+        assert_eq!(a6.usage.input_tokens, 40_000);
+        assert_eq!(s6.last_input_tokens, 40_000);
+        assert_eq!(a6.metrology.usage_gap, Some(false));
+    }
+
+    #[test]
+    fn codex_wave_state_machine_handles_anon_dedup_fallback_parallel_errors_and_truncation() {
+        // 1. `+∅ -∅ +B -B +C -C`: 3 sequential waves, 0 unmatched, no anonymous leak
+        let seq1 = [
+            r#"{"type":"item.started","item":{"type":"command_execution"}}"#,
+            r#"{"type":"item.completed","item":{"type":"command_execution"}}"#,
+            r#"{"type":"item.started","item":{"id":"B","type":"tool_call"}}"#,
+            r#"{"type":"item.completed","item":{"id":"B","type":"tool_call"}}"#,
+            r#"{"type":"item.started","item":{"id":"C","type":"mcp_tool_call"}}"#,
+            r#"{"type":"item.completed","item":{"id":"C","type":"mcp_tool_call"}}"#,
+            r#"{"type":"item.completed","item":{"id":"msg_1","type":"agent_message","text":"{\"retract_ids\":[],\"notes\":[]}"}}"#,
+        ]
+        .join("\n");
+        let s1 = parse_codex_stdout_jsonl_str(&seq1);
+        assert_eq!(s1.tool_waves, 3);
+        assert_eq!(s1.usage.readonly_tools, 3);
+        assert_eq!(s1.unmatched_events, 0);
+        assert_eq!(s1.api_turns_est(), 4);
+
+        // 2. `+A -A -A` (+ duplicate started `+A +A -A` and late `+A`): deduped cleanly
+        let seq2 = [
+            r#"{"type":"item.started","item":{"id":"A","type":"command_execution"}}"#,
+            r#"{"type":"item.started","item":{"id":"A","type":"command_execution"}}"#,
+            r#"{"type":"item.completed","item":{"id":"A","type":"command_execution"}}"#,
+            r#"{"type":"item.completed","item":{"id":"A","type":"command_execution"}}"#,
+            r#"{"type":"item.started","item":{"id":"A","type":"command_execution"}}"#,
+        ]
+        .join("\n");
+        let s2 = parse_codex_stdout_jsonl_str(&seq2);
+        assert_eq!(s2.tool_waves, 1);
+        assert_eq!(s2.usage.readonly_tools, 1);
+        assert_eq!(s2.unmatched_events, 0);
+        assert_eq!(s2.api_turns_est(), 2);
+
+        // 3. `-A -B +C -C`: completion-only fallback wave 1 closed when `+C` starts wave 2
+        let seq3 = [
+            r#"{"type":"item.completed","item":{"id":"A","type":"file_change"}}"#,
+            r#"{"type":"item.completed","item":{"id":"B","type":"web_search"}}"#,
+            r#"{"type":"item.started","item":{"id":"C","type":"local_shell_call"}}"#,
+            r#"{"type":"item.completed","item":{"id":"C","type":"local_shell_call"}}"#,
+        ]
+        .join("\n");
+        let s3 = parse_codex_stdout_jsonl_str(&seq3);
+        assert_eq!(s3.tool_waves, 2);
+        assert_eq!(s3.usage.readonly_tools, 3);
+        assert_eq!(s3.unmatched_events, 2);
+        assert_eq!(s3.api_turns_est(), 3);
+
+        // 4. `+A +B -B -A +C -C`: parallel wave 1 + sequential wave 2
+        let seq4 = [
+            r#"{"type":"item.started","item":{"id":"A","type":"command_execution"}}"#,
+            r#"{"type":"item.started","item":{"id":"B","type":"custom_tool_call"}}"#,
+            r#"{"type":"item.completed","item":{"id":"B","type":"custom_tool_call"}}"#,
+            r#"{"type":"item.completed","item":{"id":"A","type":"command_execution"}}"#,
+            r#"{"type":"item.started","item":{"id":"C","type":"command_execution"}}"#,
+            r#"{"type":"item.completed","item":{"id":"C","type":"command_execution"}}"#,
+        ]
+        .join("\n");
+        let s4 = parse_codex_stdout_jsonl_str(&seq4);
+        assert_eq!(s4.tool_waves, 2);
+        assert_eq!(s4.usage.readonly_tools, 3);
+        assert_eq!(s4.unmatched_events, 0);
+        assert_eq!(s4.api_turns_est(), 3);
+
+        // 5. `reasoning`/`agent_message` closes unmatched_wave_open but NEVER active named/anon tools
+        let seq5 = [
+            r#"{"type":"item.completed","item":{"id":"U1","type":"command_execution"}}"#,
+            r#"{"type":"item.completed","item":{"id":"r1","type":"reasoning"}}"#,
+            r#"{"type":"item.completed","item":{"id":"U2","type":"command_execution"}}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"item.started","item":{"id":"N1","type":"command_execution"}}"#,
+            r#"{"type":"item.completed","item":{"id":"r2","type":"reasoning"}}"#,
+            r#"{"type":"item.started","item":{"id":"N2","type":"command_execution"}}"#,
+            r#"{"type":"item.completed","item":{"id":"N1","type":"command_execution"}}"#,
+            r#"{"type":"item.completed","item":{"id":"N2","type":"command_execution"}}"#,
+        ]
+        .join("\n");
+        let s5 = parse_codex_stdout_jsonl_str(&seq5);
+        // U1 = wave 1, r1 closes unmatched wave, U2 = wave 2, turn.started closes unmatched wave,
+        // N1 + N2 (with r2 interleaved while N1 active) = wave 3!
+        assert_eq!(s5.tool_waves, 3);
+        assert_eq!(s5.reasoning_turns, 2);
+        assert_eq!(s5.usage.readonly_tools, 4);
+        assert_eq!(s5.unmatched_events, 2);
+        assert_eq!(s5.api_turns_est(), 4);
+
+        // 6. `item.type == "error"`, empty `itype`, and unknown non-tool types are excluded from
+        //    tool counts, while top-level `error` / `turn.failed` still set `stream_error`.
+        let seq6 = [
+            r#"{"type":"item.started","item":{"id":"e1","type":"error"}}"#,
+            r#"{"type":"item.completed","item":{"id":"e1","type":"error","message":"non-fatal item err"}}"#,
+            r#"{"type":"item.completed","item":{"id":"x1","type":""}}"#,
+            r#"{"type":"item.completed","item":{"id":"x2","type":"todo_list"}}"#,
+            r#"{"type":"turn.failed","error":{"message":"context_length_exceeded"}}"#,
+        ]
+        .join("\n");
+        let s6 = parse_codex_stdout_jsonl_str(&seq6);
+        assert_eq!(s6.tool_waves, 0);
+        assert_eq!(s6.usage.readonly_tools, 0);
+        assert_eq!(s6.unmatched_events, 0);
+        assert_eq!(s6.stream_error.as_deref(), Some("context_length_exceeded"));
+
+        let seq6_err = r#"{"type":"error","message":"429 rate limit exceeded"}"#;
+        let s6_err = parse_codex_stdout_jsonl_str(seq6_err);
+        assert_eq!(
+            s6_err.stream_error.as_deref(),
+            Some("429 rate limit exceeded")
+        );
+
+        // 7. Truncated JSONL + unclosed started item + one-sided missing ID
+        let seq7 = [
+            r#"{"type":"item.started","item":{"id":"T1","type":"command_execution"}}"#,
+            r#"{"type":"item.completed","item":{"type":"command_execution"}}"#,
+            r#"{"type":"item.completed","item":{"id":"cut_off""#,
+        ]
+        .join("\n");
+        let s7 = parse_codex_stdout_jsonl_str(&seq7);
+        assert_eq!(s7.tool_waves, 1);
+        assert_eq!(s7.usage.readonly_tools, 1);
+        // 1 unmatched anonymous completion + 1 trailing unclosed named start T1
+        assert_eq!(s7.unmatched_events, 2);
+        assert_eq!(s7.api_turns_est(), 2);
+    }
+
+    #[test]
+    fn codex_turn_completed_replaces_usage_atomically_and_clamps_cached_exceeding_input() {
+        // First turn.completed has cached=5000, second omits cached_input_tokens -> MUST NOT carry over 5000!
+        let atomic_jsonl = [
+            r#"{"type":"turn.completed","usage":{"input_tokens":10000,"cached_input_tokens":5000,"output_tokens":300}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":20000,"output_tokens":450}}"#,
+        ]
+        .join("\n");
+        let s = parse_codex_stdout_jsonl_str(&atomic_jsonl);
+        assert_eq!(s.usage.input_tokens, 20_000);
+        assert_eq!(s.usage.cached_tokens, 0);
+        assert_eq!(s.usage.output_tokens, 450);
+        assert!(!s.usage_anomaly);
+
+        // Second turn.completed with missing usage object resets snapshot to 0 (no carry-over)
+        let reset_empty = [
+            r#"{"type":"turn.completed","usage":{"input_tokens":10000,"cached_input_tokens":5000,"output_tokens":300}}"#,
+            r#"{"type":"turn.completed"}"#,
+        ]
+        .join("\n");
+        let s_empty = parse_codex_stdout_jsonl_str(&reset_empty);
+        assert_eq!(s_empty.usage.input_tokens, 0);
+        assert_eq!(s_empty.usage.cached_tokens, 0);
+        assert_eq!(s_empty.usage.output_tokens, 0);
+
+        // cached_input_tokens > input_tokens is clamped and flagged as usage_anomaly
+        let anomalous = r#"{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":1500,"output_tokens":100}}"#;
+        let s_anom = parse_codex_stdout_jsonl_str(anomalous);
+        assert_eq!(s_anom.usage.input_tokens, 1000);
+        assert_eq!(s_anom.usage.cached_tokens, 1000);
+        assert_eq!(s_anom.usage.output_tokens, 100);
+        assert!(s_anom.usage_anomaly);
+    }
+
+    #[test]
+    fn codex_usage_modes_cover_cached_clamp_thread_change_counter_reset_and_multi_gap_tools() {
+        let tid_a = "019b0000-0000-7000-8000-00000000000a";
+        let tid_b = "019b0000-0000-7000-8000-00000000000b";
+        let meta = |api_turns_est: u32, tool_waves: u32| CodexStreamMetrology {
+            api_turns_est,
+            tool_waves,
+            ..CodexStreamMetrology::default()
+        };
+
+        // 1. Direct call with cached > input clamps and marks anomaly
+        let a_clamp = compute_codex_turn_usage_and_session(
+            SessionMode::Persistent,
+            None,
+            None,
+            Some(tid_a.into()),
+            ReviewUsage {
+                input_tokens: 10_000,
+                cached_tokens: 12_500,
+                output_tokens: 200,
+                readonly_tools: 0,
+            },
+            meta(1, 0),
+            None,
+            None,
+        );
+        assert_eq!(a_clamp.usage.input_tokens, 10_000);
+        assert_eq!(a_clamp.usage.cached_tokens, 10_000);
+        assert_eq!(a_clamp.metrology.usage_anomaly, Some(true));
+        assert_eq!(a_clamp.metrology.usage_mode, Some(UsageMode::NewThread));
+        let s_a = a_clamp.session.unwrap();
+        assert_eq!(s_a.raw_cum_cached_tokens, 10_000);
+
+        // 2. Counter reset (raw_input < prev.raw_cum_input_tokens)
+        let a_reset = compute_codex_turn_usage_and_session(
+            SessionMode::Persistent,
+            Some(s_a.clone()),
+            Some(tid_a),
+            Some(tid_a.into()),
+            ReviewUsage {
+                input_tokens: 6_000,
+                cached_tokens: 2_000,
+                output_tokens: 150,
+                readonly_tools: 0,
+            },
+            meta(1, 0),
+            None,
+            None,
+        );
+        assert_eq!(a_reset.metrology.usage_mode, Some(UsageMode::CounterReset));
+        assert_eq!(a_reset.usage.input_tokens, 6_000);
+        assert_eq!(a_reset.usage.cached_tokens, 2_000);
+        assert_eq!(a_reset.usage.output_tokens, 150);
+        let s_reset = a_reset.session.unwrap();
+        assert_eq!(s_reset.raw_cum_input_tokens, 6_000);
+        assert_eq!(s_reset.last_input_tokens, 6_000);
+
+        // 3. Thread ID change (resumed tid_a, observed tid_b) starts fresh handle & mode=ThreadChanged
+        let a_changed = compute_codex_turn_usage_and_session(
+            SessionMode::Persistent,
+            Some(s_a.clone()),
+            Some(tid_a),
+            Some(tid_b.into()),
+            ReviewUsage {
+                input_tokens: 14_000,
+                cached_tokens: 1_000,
+                output_tokens: 300,
+                readonly_tools: 0,
+            },
+            meta(1, 0),
+            None,
+            None,
+        );
+        assert_eq!(
+            a_changed.metrology.usage_mode,
+            Some(UsageMode::ThreadChanged)
+        );
+        assert_eq!(a_changed.usage.input_tokens, 14_000);
+        let s_b = a_changed.session.unwrap();
+        assert_eq!(s_b.session_id, tid_b);
+        assert_eq!(s_b.reviews, 1);
+        assert_eq!(s_b.raw_cum_input_tokens, 14_000);
+
+        // 4. Multi-review gap with tools: Turn 2 missing (2 waves, 2 tools), Turn 3 resumes (1 wave, 1 tool)
+        let a_gap = compute_codex_turn_usage_and_session(
+            SessionMode::Persistent,
+            Some(s_b),
+            Some(tid_b),
+            Some(tid_b.into()),
+            ReviewUsage {
+                input_tokens: 0,
+                cached_tokens: 0,
+                output_tokens: 0,
+                readonly_tools: 2,
+            },
+            meta(3, 2),
+            None,
+            None,
+        );
+        let s_gap = a_gap.session.unwrap();
+        assert_eq!(s_gap.usage_gap_turns, 3);
+        assert_eq!(s_gap.usage_gap_reviews, 1);
+        assert_eq!(s_gap.usage_gap_tools, 2);
+
+        // Turn 3 cumulative = 14_000 + 150_000 = 164_000 across 3 gap turns + 2 current turns = 5 turns
+        let a_resume = compute_codex_turn_usage_and_session(
+            SessionMode::Persistent,
+            Some(s_gap),
+            Some(tid_b),
+            Some(tid_b.into()),
+            ReviewUsage {
+                input_tokens: 164_000,
+                cached_tokens: 120_000,
+                output_tokens: 2_300,
+                readonly_tools: 1,
+            },
+            meta(2, 1),
+            None,
+            None,
+        );
+        let s_resumed = a_resume.session.unwrap();
+        assert_eq!(a_resume.usage.input_tokens, 150_000);
+        assert_eq!(s_resumed.last_input_tokens, 30_000);
+        assert_eq!(a_resume.metrology.est_context_tokens, Some(30_000));
+        assert_eq!(a_resume.metrology.usage_gap, Some(true));
+        assert_eq!(s_resumed.usage_gap_turns, 0);
+        assert_eq!(s_resumed.usage_gap_reviews, 0);
+        assert_eq!(s_resumed.usage_gap_tools, 0);
+    }
+
+    #[test]
+    fn failed_stream_telemetry_updates_watermark_or_gap_only_when_provider_activity_occurred() {
+        let tid = "019b0000-0000-7000-8000-00000000000c";
+        let prev = SessionHandle {
+            backend: "codex".into(),
+            session_id: tid.into(),
+            raw_cum_input_tokens: 50_000,
+            raw_cum_cached_tokens: 30_000,
+            raw_cum_output_tokens: 1_000,
+            last_input_tokens: 25_000,
+            reviews: 2,
+            ..SessionHandle::default()
+        };
+
+        // 1. Empty stream (e.g., 429 rate limit or pre-connect timeout) -> no watermark update
+        let empty = parse_codex_stdout_jsonl_str("");
+        let (m0, w0) =
+            build_failed_stream_telemetry(SessionMode::Persistent, Some(&prev), Some(tid), &empty);
+        assert!(m0.is_none());
+        assert!(w0.is_none());
+
+        // 2. InvalidOutput with turn.completed.usage -> AdvanceRawCumulative
+        let with_usage = parse_codex_stdout_jsonl_str(&[
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"not json"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":80000,"cached_input_tokens":55000,"output_tokens":1600}}"#,
+        ].join("\n"));
+        let (m1, w1) = build_failed_stream_telemetry(
+            SessionMode::Persistent,
+            Some(&prev),
+            Some(tid),
+            &with_usage,
+        );
+        assert_eq!(m1.unwrap().usage_mode, Some(UsageMode::CumulativeDelta));
+        assert_eq!(
+            w1,
+            Some(SessionWatermarkUpdate::AdvanceRawCumulative {
+                session_id: tid.into(),
+                raw_cum_input_tokens: 80_000,
+                raw_cum_cached_tokens: 55_000,
+                raw_cum_output_tokens: 1_600,
+            })
+        );
+
+        // 3. Timeout after 1 tool wave without turn.completed -> AccumulateUsageGap
+        let partial_timeout = parse_codex_stdout_jsonl_str(
+            &[
+                r#"{"type":"item.started","item":{"id":"c1","type":"command_execution"}}"#,
+                r#"{"type":"item.completed","item":{"id":"c1","type":"command_execution"}}"#,
+            ]
+            .join("\n"),
+        );
+        let (m2, w2) = build_failed_stream_telemetry(
+            SessionMode::Persistent,
+            Some(&prev),
+            Some(tid),
+            &partial_timeout,
+        );
+        assert_eq!(m2.unwrap().usage_mode, Some(UsageMode::MissingUsage));
+        assert_eq!(
+            w2,
+            Some(SessionWatermarkUpdate::AccumulateUsageGap {
+                session_id: tid.into(),
+                gap_turns: 2,
+                gap_reviews: 1,
+                gap_tools: 1,
+            })
+        );
     }
 
     #[test]
