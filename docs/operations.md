@@ -20,7 +20,7 @@ From an external terminal, select a conversation with `--conv <id-prefix>` or `-
 
 | Command | What it does |
 |---|---|
-| `on` / `off` | Enable or disable the advisor for this conversation. `on` seeds the cursor at the transcript end. `off` bumps the generation, which preempts in-flight reviews, and terminates them safely (PID + start time check). |
+| `on` / `off` | Enable or disable the advisor for this conversation. `on` is **idempotent**: if the conversation is already effectively enabled, it returns immediately under `state.lock` without waiting on `reviewer.lock` or disturbing active finals, WIP budgets, immunity, or the backend session. When transitioning disabled → enabled, `on` pre-scans the transcript tail outside locks, acquires locks in canonical order (`reviewer.lock → state.lock`), reconciles any active delivery attempt, re-validates the transcript fingerprint before applying the tail seed, enqueues any prior session into `sessions_to_cleanup` (bumping `session_epoch`, setting `needs_context_digest`, and preserving `ConfirmedDelivered` guard entries), hands off via `release_reviewer_lock_and_handoff`, and drains queued session cleanups. `off` bumps the generation, which preempts in-flight reviews, and terminates them safely (PID + start time check). |
 | `ui <on\|off\|inherit> [--workspace\|--global]` | Control whether delivered advice appears as a collapsible System Message row in the chat UI (`off` delivers silently via `ephemeralMessage`; default scope: this conversation). |
 | `status` | Strictly read-only (zero disk writes, zero model-discovery subprocesses on cold/stale cache): shows on/off, UI visibility, health and last error, backend, cached/configured model & effort, review count, tokens, outbox counts (including live queued blockers and `inflight`), verification tool calls, and separate `queued_cards` (Blocker-first), `inflight`, and `recent_delivered` lists. |
 | `list` | Recent conversations with enabled/health state, review count, live `CARDS` column highlighting `[BLOCKER]`, and workspace. Ranks Blocker-bearing conversations first before `--limit` truncation (`--latest` stays strictly chronological). |
@@ -43,13 +43,14 @@ From an external terminal, select a conversation with `--conv <id-prefix>` or `-
 |---|---|
 | `data_dir`, `global_config_toml`, `plugin_hooks_json` | Paths resolve, the config validates, hooks use flat arrays. |
 | `reasoning_privacy_setting` | Informational: whether agent thinking is sent to the reviewer. |
-| `codex_binary`, `codex_profile`, `codex_models` | Codex found, overlay profile written, catalog readable. |
+| `codex_binary`, `codex_profile`, `codex_models` | Codex found, static minimal overlay profile written, catalog readable. |
+| `codex_resume_strict_config_canary` | **Runs offline** (always executed, including under `--skip-live-canary` and `ctl diag`): invokes production `build_codex_exec_args_with_caps` in `resume` mode with `--strict-config`, probed per-CLI flags, zero retries, and canary MCP servers in a throwaway `CODEX_HOME`. Verifies profile presence, zero MCP launches, zero config/feature/profile/argument errors, and positive reachability to session/provider lookup. |
 | `codex_mcp_suppression_canary` | In a throwaway `CODEX_HOME` (with both request and stream retries disabled on the offline canary provider), configured MCP servers (bare and dotted keys) are **not** started under `--strict-config`. Uses a platform-native sentinel (`/bin/sh` on Unix; `powershell.exe` calling .NET `System.IO.File::WriteAllText` via an environment variable on Windows, requiring no PowerShell modules). |
 | `codex_tool_call_canary` | With the production model, effort (resolved via the same `model::resolve_for_backend` path as live reviews), `--strict-config`, and `output_schema`, the model ran a platform-native read command (`cat` on Unix; `Get-Content` on Windows) and echoed a random token from a probe file. **If this fails, the reviewer cannot verify anything.** |
 | `codex_readonly_write_refusal_canary` | The model attempted a platform-native file write (`touch` on Unix; `Set-Content` on Windows) and the read-only sandbox refused it. Reported as inconclusive if no tool call happened. |
 | `codex_strict_config_and_schema` | The run succeeded under `--strict-config` and produced a parseable JSON reply. |
 
-The live canaries call your real model provider and take a few seconds each.
+The offline checks (`codex_binary`, `codex_profile`, `codex_models`, and `codex_resume_strict_config_canary`) always run even when `--skip-live-canary` is passed (including inside `ctl diag`). The remaining live canaries call your real model provider and take a few seconds each. To test persistent Codex session continuity end-to-end (`exec → resume → delete --force`, verifying UUID continuity and reporting `usage_mode` and delta `cached_tokens`), run `agy-advisor probe` ([src/probe.rs](../src/probe.rs)).
 
 ## Storage layout
 
@@ -60,7 +61,9 @@ Everything lives under the data directory ([configuration.md](./configuration.md
 ├── advisor.toml, WATCHDOG.md         optional user config / focus
 ├── global-error.jsonl                errors before a conversation is known, panics (1 MiB, rotated to .1)
 ├── schema/notes.schema.json          used only when output_schema = true
-├── backends/codex/models.cache.json
+├── backends/
+│   ├── codex/models.cache.json
+│   └── codex-caps.cache.json         per-binary Codex CLI capability cache
 ├── diag/                             exported bundles
 └── conversations/<conv-id>_<hash>/
     ├── state.json, guard.json        conversation state, emission-guard history
@@ -88,8 +91,8 @@ Codex additionally gets `$CODEX_HOME/agy-advisor.config.toml` ([backends.md](./b
 There are three per-conversation JSONL streams, each with a single writer: hooks write `hook.jsonl`; the process holding `reviewer.lock` writes `reviewer.jsonl` and `advisor.jsonl`. This avoids cross-process locking and Windows rotation conflicts ([ADR 0005](./adr/0005-split-jsonl-observability.md)).
 
 - `hook.jsonl`: `{ts_ms, pid, hook, inv, turn, gen, elapsed_ms, action, reason, detail}`. Reason codes are listed in [lifecycle.md](./lifecycle.md#reading-hookjsonl).
-- `reviewer.jsonl`: `reviewer_start`, `batch_scan` (cursor range, dead bytes skipped, meaningful steps, `wip_batch` / `final_batch`), `backend_invoke_start` / `backend_invoke_end` (model, effort and source, prompt bytes, elapsed, tool calls, tokens, error), `session_rotate` (`token_budget`, `max_reviews`, …), `reviewer_exit` (`idle_timeout`, `min_batch_steps_not_met`, `max_reviews_per_turn`, …).
-- `advisor.jsonl`: one audit record per backend run, including boundary (`in_progress` / `paused_awaiting_async` / `final`), every raw note and its disposition (queued pending / late card / replaced undelivered / duplicate / budget / platitude / quarantined / stale generation / dead branch / discarded async pause) and retracted ids.
+- `reviewer.jsonl`: `reviewer_start`, `batch_scan` (cursor range, dead bytes skipped, meaningful steps, `wip_batch` / `final_batch`), `backend_invoke_start` / `backend_invoke_end` (model, effort and source, prompt bytes, elapsed, tool calls, tokens, shadow metrology, error), `session_rotate` (`token_budget`, `max_reviews`, `idle_cache_ttl`, `model_switch_no_hot_resume`, `effort_switch_no_hot_resume`, …), `session_cleanup` (post-review deferred cleanup status and elapsed time), `reviewer_exit` (`idle_timeout`, `min_batch_steps_not_met`, `max_reviews_per_turn`, …).
+- `advisor.jsonl`: one audit record per backend run, including boundary (`in_progress` / `paused_awaiting_async` / `final`), shadow metrology (`api_turns_est`, `tool_waves`, `usage_mode`, `est_context_tokens`, `idle_ms`, `rotation_reason`, `digest_bytes`, `goal_recovered`, `masked_count`, `live_bytes`), every raw note and its disposition (queued pending / late card / replaced undelivered / duplicate / budget / platitude / quarantined / stale generation / dead branch / discarded async pause) and retracted ids.
 
 `ctl logs` merges them into one timeline:
 

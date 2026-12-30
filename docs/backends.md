@@ -28,30 +28,42 @@ A backend provides:
 
 ### Isolated profile
 
-The adapter uses the user's real `CODEX_HOME`, so provider settings, catalogs and credentials (keychain / `auth.json`) apply unchanged and are never copied ([ADR 0004](./adr/0004-isolated-codex-profile.md)). On top of that it maintains an overlay profile, `$CODEX_HOME/agy-advisor.config.toml` (mode `0600`, removed on `uninstall`), selected with `-p agy-advisor`:
+The adapter uses the user's real `CODEX_HOME`, so provider settings, catalogs and credentials (keychain / `auth.json`) apply unchanged and are never copied ([ADR 0004](./adr/0004-isolated-codex-profile.md)). On top of that it maintains a strictly **static minimal** overlay profile, `$CODEX_HOME/agy-advisor.config.toml` (mode `0600`, written atomically only when content differs, removed on `uninstall`), selected with `-p agy-advisor`:
 
 - `approval_policy = "never"`, `sandbox_mode = "read-only"`;
 - `notify = []` so the user's notification scripts never fire for background reviews;
 - `project_doc_max_bytes = 0` so Codex does not load AGENTS.md again (the advisor injects scrubbed project context itself);
-- `web_search = "disabled"`;
-- `enabled = false` for every MCP server found in the user's global config and in workspace `.codex/config.toml` files.
+- `web_search = "disabled"`.
 
-The profile is regenerated only when those source configs change (an mtime check).
+Keeping the profile version-invariant ensures concurrent processes running different Codex CLI versions against a shared `CODEX_HOME` never race on `--strict-config` profile deserialization ([ADR 0012](./adr/0012-cache-aware-rotation-and-observation-masking.md)). MCP server disables are never placed in the profile file (standalone partial `[mcp_servers.<k>]` tables fail `--strict-config` validation) and are passed per invocation via one inline override instead.
+
+### Per-binary capability probing
+
+Version-dependent CLI isolation and cache-stability flags are probed once per `(binary, CODEX_HOME)` by `load_or_probe_codex_caps` ([src/backend/codex.rs](../src/backend/codex.rs)) and persisted atomically to `<data_dir>/backends/codex-caps.cache.json` (keyed by canonical binary path, mtime, file size, and `CODEX_HOME` hash; capped at 16 entries; never invoked by read-only `ctl status`; falls back to baseline flags without poisoning the cache if probing fails):
+
+- `codex features list` probes non-removed support for `--disable memories` and `--disable multi_agent_v2`.
+- Offline `--strict-config` resume probes verify support for `-c memories.use_memories=false`, `-c memories.generate_memories=false`, and `-c include_environment_context_time=false` (combined fast-path probe with independent fallback).
 
 ### Invocation
 
-`build_codex_exec_args` builds the command line. In summary:
+`build_codex_exec_args_with_caps` ([src/backend/codex.rs](../src/backend/codex.rs)) builds the command line:
 
 - `codex exec --strict-config -p agy-advisor …` for a new session, or `codex exec --strict-config -p agy-advisor resume <thread-id> …` for a persistent one. `--strict-config` and `-p` come before `resume`, matching `doctor`.
-- `--json`, `--skip-git-repo-check`, `--ignore-rules`, read-only sandbox, `approval_policy="never"`. For new sessions also `-C <workspace>` and `--ephemeral` when `session_mode = "ephemeral"`.
+- Read-only sandbox, `approval_policy="never"`, JSONL stdout, git-repo/rules bypass flags, plus `-C <workspace>` and `--ephemeral` (when configured) for new sessions.
 - When a custom model provider is active, its request / stream retries are capped through `-c model_providers.<provider>.…` overrides, so an offline gateway fails within seconds instead of minutes.
-- One inline `mcp_servers={…}` override that disables every discovered MCP key, including dotted and scoped names.
-- `--disable` for hooks, plugins, apps, browser / computer use, image generation, multi-agent, connection-retry and daemon features.
-- `-m <model>` and `-c model_reasoning_effort=…` unless `inherit`.
-- `--output-schema <schema>` **only** when `output_schema = true` (next section).
-- `-o <run>.last.json` (the last agent message) and the prompt on stdin.
+- One inline `mcp_servers={…}` override that disables every discovered MCP key from global and trusted ancestor `.codex/config.toml` files, including dotted and scoped names.
+- Static baseline `--disable` flags for hooks, plugins, apps, browser / computer use, image generation, multi-agent, connection-retry and daemon features, followed by the probed per-CLI flags (`memories`, `multi_agent_v2`, `memories.*`, `include_environment_context_time`) after the positional prefix.
+- Model, reasoning effort (unless `inherit`), optional `--output-schema` (only when `output_schema = true`), and `-o <run>.last.json` with the prompt on stdin.
 
-The child runs with `current_dir = workspace`, `AGY_ADVISOR_CHILD=1`, and `CODEX_THREAD_ID` removed. On Unix it runs in its own process group; on Windows Codex child processes spawn with `CREATE_NO_WINDOW` and are assigned to a Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, falling back to `Child::kill` if assignment fails) so timeouts and preemptions terminate the full process tree without flashing console windows. Its stdio is redirected to `run/<seq>-<pid>.{prompt.md,stdout.jsonl,stderr.log}`, which avoids pipe deadlocks. The adapter parses the JSONL event stream for the thread id, token usage (converted from thread-cumulative to per-call), tool-call count and errors.
+The child runs with `current_dir = workspace`, `AGY_ADVISOR_CHILD=1`, and `CODEX_THREAD_ID` removed. On Unix it runs in its own process group; on Windows Codex child processes spawn with `CREATE_NO_WINDOW` and are assigned to a Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, falling back to `Child::kill` if assignment fails) so timeouts and preemptions terminate the full process tree without flashing console windows. Its stdio is redirected to `run/<seq>-<pid>.{prompt.md,stdout.jsonl,stderr.log}`, which avoids pipe deadlocks.
+
+### Wave-based `api_turns` & usage-gap metrology
+
+Codex `exec resume --json` reports thread-cumulative `total_token_usage` in `turn.completed.usage`, and a single reviewer invocation may run multiple parallel tool calls per API round-trip or encounter turns with omitted usage. `parse_codex_stdout_jsonl_str` and `compute_codex_turn_usage_and_session` ([src/backend/codex.rs](../src/backend/codex.rs)) turn the raw event stream into accurate per-invocation deltas and single-call context occupancy estimates ([ADR 0012](./adr/0012-cache-aware-rotation-and-observation-masking.md)):
+
+- **Tool waves & API turns**: tracks active named and anonymous tool items (using an explicit tool `item.type` allowlist) across parallel waves (`tool_waves`), `reasoning` items, and `unmatched_events` (closing orphaned tools on `turn.started` and EOF), estimating `api_turns_est = max(tool_waves + 1, reasoning_items, 1)`. Each `turn.completed` replaces the usage snapshot atomically and clamps anomalous `cached_input_tokens > input_tokens`.
+- **Usage modes & gap accounting**: classifies every turn as `NewThread`, `CumulativeDelta`, `CounterReset`, `ThreadChanged`, or `MissingUsage` (`UsageMode`). When usage is omitted on a resumed thread (or on a failed/timed-out run with partial stream activity, propagated via `SessionWatermarkUpdate::AdvanceRawCumulative` / `AccumulateUsageGap`), gap counters (`usage_gap_turns`, `usage_gap_reviews`, `usage_gap_tools`) accumulate on `SessionHandle` so the next cumulative delta divides across the bounded gap-aware effective divisor to compute `est_context_tokens`.
+- **Shadow telemetry**: `ReviewMetrology` is flattened onto `advisor.jsonl` and `reviewer.jsonl` (`backend_invoke_end`) for empirical verification of cache hits and rotation triggers.
 
 ### Structured output (`output_schema`)
 
@@ -63,14 +75,16 @@ Codex maps `--output-schema` to a strict JSON-schema text format on the Response
 
 The default is therefore `output_schema = false`. The reply shape comes from the prompt contract ([reviewer.md](./reviewer.md#reply-contract)) and the tolerant parser. Enable the schema only if `agy-advisor doctor` still reports `codex_tool_call_canary` as OK with it on. `ctl status` warns when recent reviews made zero tool calls. See [ADR 0006](./adr/0006-output-schema-opt-in.md).
 
-### Sessions
+### Sessions and health checks
 
-- `session_mode = "persistent"` (default): threads are resumed. When rotated, reset or garbage-collected they are deleted with `codex delete --force <uuid>` (only after validating the UUID).
-- `session_mode = "ephemeral"`: every call passes `--ephemeral`, so no Codex session files are written (nothing appears in Codex history). The advisor makes up for the lost memory by adding a recent-transcript digest and the list of advice already delivered to each update.
+- `session_mode = "persistent"` (default): threads are resumed. When rotated, reset or garbage-collected they are enqueued on `sessions_to_cleanup` and deleted post-review with `codex delete --force <uuid>` (only after validating the UUID).
+- `session_mode = "ephemeral"`: every call passes `--ephemeral`, so no Codex session files are written (nothing appears in Codex history). The advisor supplies a structured `[Context digest]` (including branch-valid confirmed-delivered prior advice) on each update.
+- **Offline resume canary (`codex_resume_strict_config_canary`)**: runs on every `doctor` invocation (including `--skip-live-canary` and `ctl diag`) in an isolated throwaway `CODEX_HOME` using production `build_codex_exec_args_with_caps`, a dummy resume UUID, zero retries, and canary MCP servers. It verifies profile presence, zero MCP spawns, zero config/feature/profile/argument rejections, and positive reachability to session/provider lookup ([operations.md](./operations.md#doctor)).
+- **Live persistent roundtrip probe (`probe_codex_persistent_roundtrip`)**: `agy-advisor probe` ([src/probe.rs](../src/probe.rs)) honors `backends.codex.bin`, executes a live `exec → resume → delete --force` cycle in an isolated temp directory, validates UUID continuity, and reports `usage_mode` alongside delta `cached_tokens` and `input_tokens`.
 
 ### Model catalog
 
-`codex debug models` output is cached in `<data_dir>/backends/codex/models.cache.json`. The cache is invalidated by the mtimes of `config.toml` and of the configured `model_catalog_json`.
+`codex debug models` output is cached in `<data_dir>/backends/codex/models.cache.json`. The cache is invalidated by the mtimes of `config.toml` and `model_catalog_json`, as well as binary identity (`canonical_bin_path`, mtime, file size), `CODEX_HOME` identity hash, and provider identity hash (`model_provider`, `base_url`, `model_catalog_json`).
 
 ## Model and effort selection
 
@@ -89,7 +103,7 @@ Model and effort are resolved **per backend id**, because model names from diffe
 2. Otherwise the requested effort is clamped to the nearest supported rung on the ladder `off < minimal < low < medium < high < xhigh < ultra < persistent/max`; ties go to the higher rung. `ctl status` then shows `effort: high (clamped from medium)`.
 3. If the model publishes no efforts, an explicit effort is passed through as-is and `inherit` passes nothing.
 
-Switching backend always rotates the session. Switching model or effort rotates it only when the backend cannot change them on resume.
+Switching backend always rotates the session. Switching model or effort rotates it when the backend reports `model_switch_on_resume = false` or `effort_switch_on_resume = false`. `CodexBackend` sets both to `false` so model and effort switches start a clean cold thread instead of invalidating or mis-applying mid-thread prompt caches ([ADR 0012](./adr/0012-cache-aware-rotation-and-observation-masking.md)). To prevent rotation flapping when the model catalog is temporarily unavailable, `ResolvedModelSelection::catalog_available` ([src/model.rs](../src/model.rs)) guards effort switches: if the catalog is unavailable and the resolved model still matches the active session, the session's existing effective effort is preserved.
 
 ## Adding a backend
 
