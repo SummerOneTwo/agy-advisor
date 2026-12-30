@@ -319,6 +319,143 @@ fn cmd_list(data_dir: &Path, limit: usize) -> Result<(), String> {
 
 fn cmd_toggle(data_dir: &Path, target: &ConvTarget, enable: bool) -> Result<(), String> {
     let (conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
+
+    if enable {
+        // Fast idempotent check under `state.lock`: if conversation is already effectively
+        // enabled, return a pure no-op without waiting on `reviewer.lock` or wiping Finals,
+        // WIP concern charges, immunity, or rotating an active healthy session!
+        let pre_info = {
+            let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
+            match load_state(&conv_dir)? {
+                None => {
+                    let mut st = State {
+                        conv_id: conv_id.clone(),
+                        workspace_root: env::current_dir()
+                            .unwrap_or_else(|_| PathBuf::from("."))
+                            .to_string_lossy()
+                            .to_string(),
+                        enabled_override: Some(true),
+                        ..State::default()
+                    };
+                    persist_state(&conv_dir, &mut st)?;
+                    println!("Advisor turned ON for conversation {conv_id}.");
+                    return Ok(());
+                }
+                Some(st) => {
+                    let ws = current_workspace_for_state(Some(&st));
+                    let cfg = Config::load(data_dir, Some(&ws)).config;
+                    if st.effective_enabled(&cfg) {
+                        println!("Advisor is already ON for conversation {conv_id}.");
+                        return Ok(());
+                    }
+                    (
+                        st.transcript_path.clone(),
+                        st.two_phase_plan_mode,
+                        st.last_user_input_sha256.clone(),
+                    )
+                }
+            }
+        };
+
+        // Transitioning disabled -> enabled:
+        // 1. Pre-scan transcript tail OUTSIDE locks first (avoiding holding state.lock on large files).
+        let (tr_path_hint, two_phase_hint, user_hash_hint) = pre_info;
+        let pre_scanned = if !tr_path_hint.is_empty() {
+            let tr = PathBuf::from(&tr_path_hint);
+            transcript::prescan_tail_seed(&tr, two_phase_hint, &user_hash_hint)?
+        } else {
+            None
+        };
+
+        // 2. Acquire locks in canonical order `reviewer.lock -> state.lock` (matching `cmd_reset` Phase 2).
+        let rev_lock = ReviewerLockGuard::acquire_blocking(&conv_dir, Duration::from_secs(10))?;
+        let transition_res = (|| -> Result<Option<(PathBuf, bool)>, String> {
+            let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
+            let mut st = load_state(&conv_dir)?.unwrap_or_else(|| State {
+                conv_id: conv_id.clone(),
+                workspace_root: env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .to_string_lossy()
+                    .to_string(),
+                ..State::default()
+            });
+            let ws = current_workspace_for_state(Some(&st));
+            let cfg = Config::load(data_dir, Some(&ws)).config;
+            if st.effective_enabled(&cfg) {
+                // Another concurrent `ctl on` already enabled it while we waited for reviewer.lock.
+                return Ok(None);
+            }
+
+            let outbox = Outbox::new(&conv_dir);
+            let empty_report = crate::transcript::SyncReport::default();
+            // Propagate reconcile errors cleanly (never swallow!).
+            let _ = reconcile_active_attempt(
+                &conv_dir,
+                &mut st,
+                &outbox,
+                &empty_report,
+                ReconcileContext::ControlOn,
+            )?;
+
+            // Re-verify transcript len/mtime under lock before applying pre-scanned tail seed;
+            // propagate any read/seed error BEFORE mutating state so state is never half-wiped.
+            if !st.transcript_path.is_empty() {
+                let tr = PathBuf::from(&st.transcript_path);
+                let live_fp = transcript::transcript_fingerprint(&tr)?;
+                let reuse_prescan = pre_scanned.and_then(|ps| {
+                    let same_path = st.transcript_path == tr_path_hint;
+                    let same_mode = ps.two_phase_input == st.two_phase_plan_mode;
+                    let same_fp = ps.fingerprint.is_some() && ps.fingerprint == live_fp;
+                    (same_path && same_mode && same_fp).then_some(ps)
+                });
+                if let Some(scanned) = reuse_prescan {
+                    transcript::apply_prescanned_tail_seed(&mut st, scanned);
+                } else if let Some(rescanned) = transcript::prescan_tail_seed(
+                    &tr,
+                    st.two_phase_plan_mode,
+                    &st.last_user_input_sha256,
+                )? {
+                    transcript::apply_prescanned_tail_seed(&mut st, rescanned);
+                }
+            }
+
+            // Enqueue any pre-existing backend session for deferred cleanup, bump session_epoch,
+            // force fresh context digest, and preserve valid ConfirmedDelivered guard entries!
+            if let Some(old) = st.backend_session.take() {
+                st.enqueue_session_cleanup(old);
+            }
+            st.session_epoch = st.session_epoch.saturating_add(1);
+            st.enabled_override = Some(true);
+            st.needs_context_digest = true;
+            let has_cleanups = !st.sessions_to_cleanup.is_empty();
+            persist_state(&conv_dir, &mut st)?;
+            Ok(Some((ws, has_cleanups)))
+        })();
+
+        let _ = reviewer::release_reviewer_lock_and_handoff(
+            rev_lock, false, data_dir, &conv_id, &conv_dir, None, None, true,
+        );
+        let transitioned = transition_res?;
+        match transitioned {
+            None => {
+                println!("Advisor is already ON for conversation {conv_id}.");
+            }
+            Some((ws, has_cleanups)) => {
+                if has_cleanups {
+                    let loaded = Config::load(data_dir, Some(&ws));
+                    let host_env = HostEnv {
+                        data_dir: data_dir.to_path_buf(),
+                        workspace_root: ws,
+                        cfg: loaded.config,
+                    };
+                    reviewer::drain_session_cleanup_queue(&conv_dir, &host_env);
+                }
+                println!("Advisor turned ON for conversation {conv_id}.");
+            }
+        }
+        return Ok(());
+    }
+
     let proc_to_kill = {
         let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
         let mut st = load_state(&conv_dir)?.unwrap_or_else(|| State {
@@ -331,53 +468,28 @@ fn cmd_toggle(data_dir: &Path, target: &ConvTarget, enable: bool) -> Result<(), 
         });
         let outbox = Outbox::new(&conv_dir);
         let empty_report = crate::transcript::SyncReport::default();
-        st.enabled_override = Some(enable);
-        let mut kill_proc = None;
-        let mut new_gen_to_write = None;
-        if enable {
-            let _ = reconcile_active_attempt(
-                &conv_dir,
-                &mut st,
-                &outbox,
-                &empty_report,
-                ReconcileContext::ControlOn,
-            );
-            if !st.transcript_path.is_empty() {
-                let tr = PathBuf::from(&st.transcript_path);
-                let _ = transcript::seed_state_from_tail(&mut st, &tr);
-            }
-            st.needs_context_digest = true;
-        } else {
-            let _ = reconcile_active_attempt(
-                &conv_dir,
-                &mut st,
-                &outbox,
-                &empty_report,
-                ReconcileContext::ControlOff,
-            );
-            // Strictly enumerate & migrate live pending notes before closing generation!
-            let prev_pending = outbox.list_pending_for_gen_close_checked(st.generation)?;
-            for p in &prev_pending {
-                st.record_receipt(p.note.id.clone(), "carded", st.branch_max_step, None);
-            }
-            st.clear_final_targets();
-            st.generation = st.generation.saturating_add(1);
-            new_gen_to_write = Some(st.generation);
-            kill_proc = st.backend_proc.take();
-            persist_state(&conv_dir, &mut st)?;
-            outbox.move_to_cards_checked(&prev_pending)?;
-            outbox.prune_cards(50);
-            if let Some(new_gen) = new_gen_to_write {
-                let _ = write_generation_file(&conv_dir, new_gen);
-            }
+        st.enabled_override = Some(false);
+        let _ = reconcile_active_attempt(
+            &conv_dir,
+            &mut st,
+            &outbox,
+            &empty_report,
+            ReconcileContext::ControlOff,
+        )?;
+        // Strictly enumerate & migrate live pending notes before closing generation!
+        let prev_pending = outbox.list_pending_for_gen_close_checked(st.generation)?;
+        for p in &prev_pending {
+            st.record_receipt(p.note.id.clone(), "carded", st.branch_max_step, None);
         }
-        if enable {
-            // Invariant 5: persist state.json strictly BEFORE writing generation barrier!
-            persist_state(&conv_dir, &mut st)?;
-            if let Some(new_gen) = new_gen_to_write {
-                let _ = write_generation_file(&conv_dir, new_gen);
-            }
-        }
+        st.clear_final_targets();
+        st.generation = st.generation.saturating_add(1);
+        let new_gen = st.generation;
+        let kill_proc = st.backend_proc.take();
+        // Invariant 5: persist state.json strictly BEFORE moving outbox files or writing generation barrier!
+        persist_state(&conv_dir, &mut st)?;
+        outbox.move_to_cards_checked(&prev_pending)?;
+        outbox.prune_cards(50);
+        let _ = write_generation_file(&conv_dir, new_gen);
         kill_proc
     };
 
@@ -385,11 +497,7 @@ fn cmd_toggle(data_dir: &Path, target: &ConvTarget, enable: bool) -> Result<(), 
         let _ = safe_kill_proc_group(p);
     }
 
-    println!(
-        "Advisor turned {} for conversation {}.",
-        if enable { "ON" } else { "OFF" },
-        conv_id
-    );
+    println!("Advisor turned OFF for conversation {conv_id}.");
     Ok(())
 }
 
@@ -555,6 +663,9 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
                 (None, _) => format!("(default) [{effort_source}]"),
             };
             println!("  effort  : {effort_str}");
+            if let Some(ref warn) = loaded.global_load_warning {
+                println!("  warning : {}", safety::scrub(warn));
+            }
             println!("  tip     : run `agy-advisor ctl list` or pass `--latest`");
             return Ok(());
         }
@@ -637,6 +748,9 @@ fn cmd_status(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
         if ui_on { "on" } else { "off" }
     );
     println!("  health        : {health_str}");
+    if let Some(ref warn) = loaded.global_load_warning {
+        println!("  config_warn   : {}", safety::scrub(warn));
+    }
     if let Some(ref err) = st.health.last_error {
         println!("  last_error    : {}", safety::truncate_utf8(err, 160));
     }
@@ -1331,13 +1445,10 @@ fn cmd_reset(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
         if st.reset_target_generation == Some(target_gen) {
             st.reset_target_generation = None;
         }
-        let mut to_clean = Vec::new();
         if let Some(s) = st.backend_session.take() {
-            to_clean.push(s);
+            st.enqueue_session_cleanup(s);
         }
-        if let Some(s) = st.session_to_cleanup.take() {
-            to_clean.push(s);
-        }
+        let to_clean = st.take_sessions_to_cleanup();
         st.session_epoch = st.session_epoch.saturating_add(1);
         st.health.reset();
         st.consecutive_quarantines = 0;
@@ -1517,12 +1628,13 @@ pub fn perform_gc(
             #[cfg(not(unix))]
             let renamed_ok = false;
 
-            (
-                renamed_ok,
-                trash_dir,
-                current_workspace_for_state(Some(&st)),
-                [st.backend_session, st.session_to_cleanup],
-            )
+            let ws = current_workspace_for_state(Some(&st));
+            let mut sessions = st.sessions_to_cleanup;
+            if let Some(active) = st.backend_session {
+                sessions.push(active);
+            }
+
+            (renamed_ok, trash_dir, ws, sessions)
         };
 
         let (renamed_ok, trash_dir, ws, sessions) = staged;
@@ -1563,7 +1675,11 @@ pub fn perform_gc(
             workspace_root: ws,
             cfg: loaded.config,
         };
-        for sess in sessions.into_iter().flatten() {
+        let mut seen = BTreeSet::new();
+        for sess in sessions {
+            if !seen.insert((sess.backend.clone(), sess.session_id.clone())) {
+                continue;
+            }
             if let Ok(be) = create_backend(&sess.backend) {
                 be.end_session(&env_ctx, &sess);
             }

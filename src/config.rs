@@ -272,6 +272,10 @@ impl Default for BackendsConfig {
     }
 }
 
+pub const MIN_WORKSPACE_IDLE_ROTATE_SECS: u64 = 300;
+pub const MIN_WORKSPACE_ROTATE_INPUT_TOKENS: u64 = 16_000;
+pub const MIN_WORKSPACE_ROTATE_MAX_REVIEWS: u32 = 3;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -297,6 +301,7 @@ pub struct Config {
     pub show_ui: bool,
     pub rotate_input_tokens: u64,
     pub rotate_max_reviews: u32,
+    pub idle_rotate_secs: u64,
     pub log_level: LogLevel,
     pub keep_normal_runs: usize,
     pub keep_failed_runs: usize,
@@ -328,8 +333,9 @@ impl Default for Config {
             include_reasoning: true,
             wip_concern: WipConcern::Steer,
             show_ui: true,
-            rotate_input_tokens: 96_000,
+            rotate_input_tokens: 64_000,
             rotate_max_reviews: 30,
+            idle_rotate_secs: 1800,
             log_level: LogLevel::Info,
             keep_normal_runs: 20,
             keep_failed_runs: 10,
@@ -362,6 +368,7 @@ pub struct LoadedConfig {
     pub workspace_path: Option<PathBuf>,
     pub global_raw: Option<toml::Table>,
     pub workspace_raw: Option<toml::Table>,
+    pub global_load_warning: Option<String>,
 }
 
 /// Sanitize untrusted workspace `.agents/advisor.toml` before merging:
@@ -435,6 +442,68 @@ fn sanitize_workspace_overlay(
         tbl.remove("max_wip_concerns_per_turn");
     }
 
+    // Explicit privacy vs cost/DoS matrix for session rotation thresholds:
+    // - `idle_rotate_secs`: global 0 cannot be re-enabled by workspace; global > 0 ignores
+    //   workspace 0 or > global and clamps workspace floor to MIN_WORKSPACE_IDLE_ROTATE_SECS (300s).
+    if let Some(ws_idle_val) = tbl.get("idle_rotate_secs")
+        && let Some(ws_idle_i) = ws_idle_val.as_integer()
+        && ws_idle_i >= 0
+    {
+        let ws_idle = ws_idle_i as u64;
+        if global_cfg.idle_rotate_secs == 0
+            || global_cfg.idle_rotate_secs < MIN_WORKSPACE_IDLE_ROTATE_SECS
+            || ws_idle == 0
+            || ws_idle > global_cfg.idle_rotate_secs
+        {
+            tbl.remove("idle_rotate_secs");
+        } else {
+            let clamped = ws_idle.max(MIN_WORKSPACE_IDLE_ROTATE_SECS);
+            tbl.insert(
+                "idle_rotate_secs".to_string(),
+                toml::Value::Integer(clamped as i64),
+            );
+        }
+    }
+
+    // - `rotate_input_tokens`: clamp workspace to [16_000, global.rotate_input_tokens]
+    //   (if global < 16_000, keep global).
+    if let Some(ws_tok_val) = tbl.get("rotate_input_tokens")
+        && let Some(ws_tok_i) = ws_tok_val.as_integer()
+        && ws_tok_i >= 0
+    {
+        let ws_tok = ws_tok_i as u64;
+        if global_cfg.rotate_input_tokens < MIN_WORKSPACE_ROTATE_INPUT_TOKENS
+            || ws_tok > global_cfg.rotate_input_tokens
+        {
+            tbl.remove("rotate_input_tokens");
+        } else {
+            let clamped = ws_tok.max(MIN_WORKSPACE_ROTATE_INPUT_TOKENS);
+            tbl.insert(
+                "rotate_input_tokens".to_string(),
+                toml::Value::Integer(clamped as i64),
+            );
+        }
+    }
+
+    // - `rotate_max_reviews`: clamp workspace to [3, global.rotate_max_reviews]
+    //   (if global < 3, keep global).
+    if let Some(ws_rev_val) = tbl.get("rotate_max_reviews")
+        && let Some(ws_rev_i) = ws_rev_val.as_integer()
+        && ws_rev_i >= 0
+    {
+        let ws_rev = ws_rev_i as u64;
+        let global_rev = global_cfg.rotate_max_reviews as u64;
+        if global_cfg.rotate_max_reviews < MIN_WORKSPACE_ROTATE_MAX_REVIEWS || ws_rev > global_rev {
+            tbl.remove("rotate_max_reviews");
+        } else {
+            let clamped = ws_rev.max(MIN_WORKSPACE_ROTATE_MAX_REVIEWS as u64);
+            tbl.insert(
+                "rotate_max_reviews".to_string(),
+                toml::Value::Integer(clamped as i64),
+            );
+        }
+    }
+
     // Prevent untrusted workspace config from controlling global data GC retention
     tbl.remove("gc_days");
     tbl.remove("notify_desktop");
@@ -456,22 +525,50 @@ impl Config {
         let base_val = toml::Value::try_from(Config::default())
             .unwrap_or_else(|_| toml::Value::Table(toml::Table::new()));
 
-        // Layer 1: validate global config independently so bad workspace TOML can NEVER wipe it
+        // Layer 1: validate global config independently so bad workspace TOML can NEVER wipe it.
+        // If global TOML has an invalid value on one key (e.g. a bad enum or type on a new field),
+        // recover valid/safety keys (especially `include_reasoning = false` and `redact_path_globs`)
+        // instead of silently discarding the whole file, and emit a diagnostic warning.
         let mut global_merged = base_val.clone();
         let global_candidate = data_dir.join("advisor.toml");
         let mut global_path = None;
         let mut global_raw = None;
-        if let Ok(content) = fs::read_to_string(&global_candidate)
-            && let Ok(val) = content.parse::<toml::Value>()
-        {
-            let mut candidate_merged = global_merged.clone();
-            deep_merge_toml(&mut candidate_merged, val.clone());
-            if candidate_merged.clone().try_into::<Config>().is_ok() {
-                global_merged = candidate_merged;
-                if let Some(tbl) = val.as_table() {
-                    global_raw = Some(tbl.clone());
+        let mut global_load_warning = None;
+        if let Ok(content) = fs::read_to_string(&global_candidate) {
+            match content.parse::<toml::Value>() {
+                Ok(val) => {
+                    let mut candidate_merged = global_merged.clone();
+                    deep_merge_toml(&mut candidate_merged, val.clone());
+                    match candidate_merged.clone().try_into::<Config>() {
+                        Ok(_) => {
+                            global_merged = candidate_merged;
+                            if let Some(tbl) = val.as_table() {
+                                global_raw = Some(tbl.clone());
+                            }
+                            global_path = Some(global_candidate);
+                        }
+                        Err(parse_err) => {
+                            global_load_warning = Some(format!(
+                                "invalid global config in {}: {parse_err}; preserved valid safety settings and fell back to defaults for invalid field(s)",
+                                global_candidate.display()
+                            ));
+                            if let Some(tbl) = val.as_table() {
+                                let recovered =
+                                    recover_valid_global_toml_keys(&mut global_merged, tbl);
+                                if !recovered.is_empty() {
+                                    global_raw = Some(recovered);
+                                    global_path = Some(global_candidate);
+                                }
+                            }
+                        }
+                    }
                 }
-                global_path = Some(global_candidate);
+                Err(syntax_err) => {
+                    global_load_warning = Some(format!(
+                        "failed to parse TOML syntax in {}: {syntax_err}",
+                        global_candidate.display()
+                    ));
+                }
             }
         }
         let global_cfg = global_merged
@@ -517,6 +614,7 @@ impl Config {
             workspace_path,
             global_raw,
             workspace_raw,
+            global_load_warning,
         }
     }
 
@@ -606,8 +704,9 @@ review_pure_chat = false
 include_reasoning = true
 wip_concern = "steer"             # "defer" | "steer"
 show_ui = true                    # show collapsible System Message row in UI (false = hidden)
-rotate_input_tokens = 96000
+rotate_input_tokens = 64000
 rotate_max_reviews = 30
+idle_rotate_secs = 1800           # rotate idle persistent session after N seconds (0 disables)
 log_level = "info"                # "info" | "debug"
 keep_normal_runs = 20
 keep_failed_runs = 10
@@ -650,6 +749,63 @@ fn deep_merge_toml(base: &mut toml::Value, overlay: toml::Value) {
         }
         (slot, other) => *slot = other,
     }
+}
+
+/// Recover all valid keys from a global `advisor.toml` table whose full deserialization failed,
+/// ensuring invalid values on one field (e.g. a bad enum or integer) never silently drop
+/// privacy/safety settings such as `include_reasoning = false` or custom `redact_path_globs`.
+fn recover_valid_global_toml_keys(
+    global_merged: &mut toml::Value,
+    tbl: &toml::Table,
+) -> toml::Table {
+    let mut accepted = toml::Table::new();
+    for (k, v) in tbl {
+        let mut trial_tbl = toml::Table::new();
+        trial_tbl.insert(k.clone(), v.clone());
+        let mut candidate = global_merged.clone();
+        deep_merge_toml(&mut candidate, toml::Value::Table(trial_tbl));
+        if candidate.clone().try_into::<Config>().is_ok() {
+            *global_merged = candidate;
+            accepted.insert(k.clone(), v.clone());
+            continue;
+        }
+        // If `[backends]` partially failed, recover valid individual backend keys too.
+        if k == "backends"
+            && let Some(backends_tbl) = v.as_table()
+        {
+            let mut accepted_backends = toml::Table::new();
+            for (bk, bv) in backends_tbl {
+                let Some(sub_tbl) = bv.as_table() else {
+                    continue;
+                };
+                let mut accepted_sub = toml::Table::new();
+                for (sk, sv) in sub_tbl {
+                    let mut inner = toml::Table::new();
+                    inner.insert(sk.clone(), sv.clone());
+                    let mut bwrap = toml::Table::new();
+                    bwrap.insert(bk.clone(), toml::Value::Table(inner));
+                    let mut top = toml::Table::new();
+                    top.insert("backends".to_string(), toml::Value::Table(bwrap));
+                    let mut sub_cand = global_merged.clone();
+                    deep_merge_toml(&mut sub_cand, toml::Value::Table(top));
+                    if sub_cand.clone().try_into::<Config>().is_ok() {
+                        *global_merged = sub_cand;
+                        accepted_sub.insert(sk.clone(), sv.clone());
+                    }
+                }
+                if !accepted_sub.is_empty() {
+                    accepted_backends.insert(bk.clone(), toml::Value::Table(accepted_sub));
+                }
+            }
+            if !accepted_backends.is_empty() {
+                accepted.insert(
+                    "backends".to_string(),
+                    toml::Value::Table(accepted_backends),
+                );
+            }
+        }
+    }
+    accepted
 }
 
 pub fn resolve_home_dir(home_env: Option<&str>, userprofile_env: Option<&str>) -> PathBuf {
@@ -1300,5 +1456,148 @@ max_wip_concerns_per_turn = 1
         let loaded_narrow = Config::load(data.path(), Some(ws.path()));
         assert_eq!(loaded_narrow.config.stop_wait_on, StopWaitOn::FileEdits);
         assert_eq!(loaded_narrow.config.max_wip_concerns_per_turn, 1);
+    }
+
+    #[test]
+    fn rotation_defaults_template_and_examples_match_p0b_targets() {
+        let def = Config::default();
+        assert_eq!(def.rotate_input_tokens, 64_000);
+        assert_eq!(def.rotate_max_reviews, 30);
+        assert_eq!(def.idle_rotate_secs, 1800);
+
+        let tmpl: Config = toml::from_str(Config::default_toml_template()).unwrap();
+        assert_eq!(tmpl.rotate_input_tokens, 64_000);
+        assert_eq!(tmpl.rotate_max_reviews, 30);
+        assert_eq!(tmpl.idle_rotate_secs, 1800);
+
+        let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/advisor.toml");
+        let example_text = fs::read_to_string(&example_path).unwrap();
+        let example_cfg: Config = toml::from_str(&example_text).unwrap();
+        assert_eq!(example_cfg.rotate_input_tokens, 64_000);
+        assert_eq!(example_cfg.rotate_max_reviews, 30);
+        assert_eq!(example_cfg.idle_rotate_secs, 1800);
+    }
+
+    #[test]
+    fn workspace_overlay_enforces_s4_rotation_dos_and_privacy_matrix() {
+        let data = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join(".agents")).unwrap();
+
+        // Case 1: Global idle_rotate_secs = 0 -> workspace CANNOT re-enable
+        fs::write(data.path().join("advisor.toml"), "idle_rotate_secs = 0\n").unwrap();
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "idle_rotate_secs = 600\n",
+        )
+        .unwrap();
+        let l1 = Config::load(data.path(), Some(ws.path()));
+        assert_eq!(l1.config.idle_rotate_secs, 0);
+
+        // Case 2: Global idle_rotate_secs = 1800 -> ws 0 or > global ignored; ws 1 clamped to 300; ws 600 allowed
+        fs::write(
+            data.path().join("advisor.toml"),
+            "idle_rotate_secs = 1800\nrotate_input_tokens = 64000\nrotate_max_reviews = 30\n",
+        )
+        .unwrap();
+
+        // ws attempts disable (0) and DoS (0 tokens, 0 reviews)
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "idle_rotate_secs = 0\nrotate_input_tokens = 0\nrotate_max_reviews = 0\n",
+        )
+        .unwrap();
+        let l2 = Config::load(data.path(), Some(ws.path()));
+        assert_eq!(l2.config.idle_rotate_secs, 1800);
+        assert_eq!(l2.config.rotate_input_tokens, 16_000);
+        assert_eq!(l2.config.rotate_max_reviews, 3);
+
+        // ws attempts DoS tiny idle_rotate_secs = 1 and raising tokens/reviews above global
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "idle_rotate_secs = 1\nrotate_input_tokens = 200000\nrotate_max_reviews = 100\n",
+        )
+        .unwrap();
+        let l3 = Config::load(data.path(), Some(ws.path()));
+        assert_eq!(l3.config.idle_rotate_secs, 300);
+        assert_eq!(l3.config.rotate_input_tokens, 64_000);
+        assert_eq!(l3.config.rotate_max_reviews, 30);
+
+        // ws attempts raising idle_rotate_secs above global (3600) while tightening tokens/reviews within bounds
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "idle_rotate_secs = 3600\nrotate_input_tokens = 32000\nrotate_max_reviews = 10\n",
+        )
+        .unwrap();
+        let l4 = Config::load(data.path(), Some(ws.path()));
+        assert_eq!(l4.config.idle_rotate_secs, 1800);
+        assert_eq!(l4.config.rotate_input_tokens, 32_000);
+        assert_eq!(l4.config.rotate_max_reviews, 10);
+
+        // ws tightens idle_rotate_secs cleanly to 600
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "idle_rotate_secs = 600\n",
+        )
+        .unwrap();
+        let l5 = Config::load(data.path(), Some(ws.path()));
+        assert_eq!(l5.config.idle_rotate_secs, 600);
+
+        // Case 3: Global values already below workspace floors -> keep global verbatim
+        fs::write(
+            data.path().join("advisor.toml"),
+            "idle_rotate_secs = 120\nrotate_input_tokens = 8000\nrotate_max_reviews = 2\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "idle_rotate_secs = 60\nrotate_input_tokens = 4000\nrotate_max_reviews = 1\n",
+        )
+        .unwrap();
+        let l6 = Config::load(data.path(), Some(ws.path()));
+        assert_eq!(l6.config.idle_rotate_secs, 120);
+        assert_eq!(l6.config.rotate_input_tokens, 8_000);
+        assert_eq!(l6.config.rotate_max_reviews, 2);
+    }
+
+    #[test]
+    fn invalid_global_field_preserves_safety_defaults_and_emits_diagnostic() {
+        let data = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join(".agents")).unwrap();
+
+        fs::write(
+            data.path().join("advisor.toml"),
+            r#"
+include_reasoning = false
+redact_path_globs = ["*.corp", "secrets/**"]
+idle_rotate_secs = "not_a_number"
+[backends.codex]
+bin = "/opt/trusted/codex"
+effort = "high"
+"#,
+        )
+        .unwrap();
+        // Untrusted workspace tries to re-enable reasoning!
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "include_reasoning = true\nredact_path_globs = [\"*.ws\"]\n",
+        )
+        .unwrap();
+
+        let loaded = Config::load(data.path(), Some(ws.path()));
+        assert!(
+            loaded.global_load_warning.is_some(),
+            "invalid global config must emit a clear diagnostic"
+        );
+        assert!(
+            !loaded.config.include_reasoning,
+            "invalid unrelated field must NEVER silently reset include_reasoning = false"
+        );
+        assert!(loaded.config.redact_path_globs.contains(&"*.corp".into()));
+        assert!(loaded.config.redact_path_globs.contains(&"*.ws".into()));
+        assert_eq!(loaded.config.backends.codex.bin, "/opt/trusted/codex");
+        assert_eq!(loaded.config.backends.codex.effort, "high");
+        assert_eq!(loaded.config.idle_rotate_secs, 1800);
     }
 }

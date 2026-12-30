@@ -372,36 +372,71 @@ fn step_is_meta_only_planner(step: &RawStep) -> bool {
         && step.content.trim().is_empty()
 }
 
-/// First attach or `/advisor on` tail seeding (docs/lifecycle.md):
-/// Positions `meta` at the last complete `\n` in `transcript.jsonl`, replays trailing lines
-/// (expanding window up to 1 MiB so at least `digest_scan_window(DIGEST_MAX_BYTES)` = 96 KiB
-/// preceding the final `review_cursor.byte_offset` is covered for dead-range reconstruction when
-/// possible), and initializes `trusted_dead_range_floor_offset` to the verified scan floor so
-/// `build_tail_digest` never exposes unverified discarded bytes preceding the tail window.
-pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result<(), String> {
-    if !transcript_path.exists() {
-        return Ok(());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptFingerprint {
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// Stat `transcript_path` returning `Ok(None)` strictly on `NotFound`, and propagating all other
+/// filesystem errors (permission denied, broken symlink, etc.) cleanly.
+pub fn transcript_fingerprint(path: &Path) -> Result<Option<TranscriptFingerprint>, String> {
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            if !m.is_file() {
+                return Err(format!(
+                    "transcript path {} is not a regular file",
+                    path.display()
+                ));
+            }
+            Ok(Some(TranscriptFingerprint {
+                len: m.len(),
+                modified: m.modified().ok(),
+            }))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("stat {}: {e}", path.display())),
     }
+}
+
+/// Result of scanning `transcript.jsonl` tail outside locks so callers (e.g. `ctl on`) can verify
+/// the transcript fingerprint under `reviewer.lock -> state.lock` before applying atomically.
+pub struct PreScannedTail {
+    pub fingerprint: Option<TranscriptFingerprint>,
+    pub two_phase_input: bool,
+    end_offset: u64,
+    line_count: u64,
+    chosen_start: u64,
+    branch_max: i64,
+    in_plan: bool,
+    two_phase: bool,
+    in_ctrl: bool,
+    last_user_hash: String,
+    trailing_open_user_turn: Option<(i64, u64, u64)>,
+    awaiting_host_stop_step: Option<(i64, u64)>,
+    step_offsets: std::collections::BTreeMap<i64, u64>,
+    step_meta: std::collections::BTreeMap<i64, StepMeta>,
+    user_turn_steps: Vec<i64>,
+    dead_ranges: Vec<ByteRange>,
+    turn_substantive_tools: u32,
+    turn_has_mutations: bool,
+    turn_first_substantive_step: Option<i64>,
+    turn_first_mutation_step: Option<i64>,
+    turn_first_edit_step: Option<i64>,
+}
+
+/// Scan the tail of `transcript_path` without holding `state.lock`, returning `Ok(None)` if the
+/// transcript file does not exist yet or `Err` on any I/O failure (never mutating `State`!).
+pub fn prescan_tail_seed(
+    transcript_path: &Path,
+    two_phase_plan_mode: bool,
+    last_user_input_sha256: &str,
+) -> Result<Option<PreScannedTail>, String> {
+    let Some(fp_before) = transcript_fingerprint(transcript_path)? else {
+        return Ok(None);
+    };
     let (end_offset, line_count) = scan_last_complete_line(transcript_path)?;
     let min_digest_coverage = digest_scan_window(DIGEST_MAX_BYTES);
-
-    // Reset branch-tracking state cleanly so repeated `/advisor on` never leaks stale offsets
-    state.step_offsets.clear();
-    state.step_meta.clear();
-    state.step_offsets_floor_step = 0;
-    state.user_turn_steps.clear();
-    state.dead_ranges.clear();
-    state.turn_substantive_tools = 0;
-    state.turn_has_mutations = false;
-    state.turn_first_substantive_step = None;
-    state.turn_first_mutation_step = None;
-    state.turn_first_edit_step = None;
-    state.signals = ReviewSignals::default();
-    state.signals_need_rescan = false;
-    state.awaiting_host_stop = None;
-    state.clear_final_targets();
-    state.wip_concern_charges.clear();
-    state.clear_immunity();
 
     struct TailReplayResult {
         chosen_start: u64,
@@ -411,7 +446,7 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
         in_ctrl: bool,
         last_user_hash: String,
         trailing_open_user_turn: Option<(i64, u64, u64)>,
-        awaiting_host_stop: Option<AwaitingHostStop>,
+        awaiting_host_stop_step: Option<(i64, u64)>,
         step_offsets: std::collections::BTreeMap<i64, u64>,
         step_meta: std::collections::BTreeMap<i64, StepMeta>,
         user_turn_steps: Vec<i64>,
@@ -453,11 +488,11 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
             chosen_start,
             branch_max: -1,
             in_plan: false,
-            two_phase: state.two_phase_plan_mode,
+            two_phase: two_phase_plan_mode,
             in_ctrl: false,
-            last_user_hash: state.last_user_input_sha256.clone(),
+            last_user_hash: last_user_input_sha256.to_string(),
             trailing_open_user_turn: None,
-            awaiting_host_stop: None,
+            awaiting_host_stop_step: None,
             step_offsets: Default::default(),
             step_meta: Default::default(),
             user_turn_steps: Vec::new(),
@@ -517,7 +552,7 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
                         res.in_plan = res.two_phase;
                         res.in_ctrl = false;
                         res.trailing_open_user_turn = None;
-                        res.awaiting_host_stop = None;
+                        res.awaiting_host_stop_step = None;
                         res.turn_substantive_tools = 0;
                         res.turn_has_mutations = false;
                         res.turn_first_substantive_step = None;
@@ -575,7 +610,7 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
                             res.turn_first_substantive_step = None;
                             res.turn_first_mutation_step = None;
                             res.turn_first_edit_step = None;
-                            res.awaiting_host_stop = None;
+                            res.awaiting_host_stop_step = None;
                             res.trailing_open_user_turn =
                                 Some((idx, line_start_offset, line_start_no));
                         }
@@ -596,19 +631,15 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
                                 }
                             }
                             if step.tool_calls.is_empty() {
-                                res.awaiting_host_stop = Some(AwaitingHostStop {
-                                    generation: state.generation,
-                                    branch_epoch: state.branch_epoch,
-                                    human_turn_seq: local_turn_seq,
-                                    loop_seq: state.loop_seq,
-                                    through_byte_offset: cur_offset,
-                                    step: idx,
-                                });
+                                res.awaiting_host_stop_step = Some((idx, cur_offset));
                             } else {
                                 let sig = classify_row_signal(&step, false);
                                 if sig.substantive_tool_count > 0 {
-                                    if res.awaiting_host_stop.is_some_and(|aw| idx > aw.step) {
-                                        res.awaiting_host_stop = None;
+                                    if res
+                                        .awaiting_host_stop_step
+                                        .is_some_and(|(aw_step, _)| idx > aw_step)
+                                    {
+                                        res.awaiting_host_stop_step = None;
                                     }
                                     res.turn_substantive_tools = res
                                         .turn_substantive_tools
@@ -648,9 +679,11 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
                         if !is_meta_generic {
                             let sig = classify_row_signal(&step, false);
                             if (sig.is_priority || step.step_type == "ERROR_MESSAGE")
-                                && res.awaiting_host_stop.is_some_and(|aw| idx > aw.step)
+                                && res
+                                    .awaiting_host_stop_step
+                                    .is_some_and(|(aw_step, _)| idx > aw_step)
                             {
-                                res.awaiting_host_stop = None;
+                                res.awaiting_host_stop_step = None;
                             }
                             res.step_meta.insert(
                                 idx,
@@ -684,7 +717,55 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
         }
     }
 
+    let fp_after = transcript_fingerprint(transcript_path)?;
+    let stable_fp = fp_after.filter(|after| *after == fp_before);
+
     let res = best_result.expect("TAIL_SEED_WINDOWS is non-empty");
+    Ok(Some(PreScannedTail {
+        fingerprint: stable_fp,
+        two_phase_input: two_phase_plan_mode,
+        end_offset,
+        line_count,
+        chosen_start: res.chosen_start,
+        branch_max: res.branch_max,
+        in_plan: res.in_plan,
+        two_phase: res.two_phase,
+        in_ctrl: res.in_ctrl,
+        last_user_hash: res.last_user_hash,
+        trailing_open_user_turn: res.trailing_open_user_turn,
+        awaiting_host_stop_step: res.awaiting_host_stop_step,
+        step_offsets: res.step_offsets,
+        step_meta: res.step_meta,
+        user_turn_steps: res.user_turn_steps,
+        dead_ranges: res.dead_ranges,
+        turn_substantive_tools: res.turn_substantive_tools,
+        turn_has_mutations: res.turn_has_mutations,
+        turn_first_substantive_step: res.turn_first_substantive_step,
+        turn_first_mutation_step: res.turn_first_mutation_step,
+        turn_first_edit_step: res.turn_first_edit_step,
+    }))
+}
+
+/// Atomically apply a `PreScannedTail` onto `state` in memory (infallible, zero disk I/O).
+pub fn apply_prescanned_tail_seed(state: &mut State, res: PreScannedTail) {
+    // Reset branch-tracking state cleanly so repeated tail seeds never leak stale offsets
+    state.step_offsets.clear();
+    state.step_meta.clear();
+    state.step_offsets_floor_step = 0;
+    state.user_turn_steps.clear();
+    state.dead_ranges.clear();
+    state.turn_substantive_tools = 0;
+    state.turn_has_mutations = false;
+    state.turn_first_substantive_step = None;
+    state.turn_first_mutation_step = None;
+    state.turn_first_edit_step = None;
+    state.signals = ReviewSignals::default();
+    state.signals_need_rescan = false;
+    state.awaiting_host_stop = None;
+    state.clear_final_targets();
+    state.wip_concern_charges.clear();
+    state.clear_immunity();
+
     let chosen_start = res.chosen_start;
     let first_indexed_step = res.step_offsets.keys().next().copied().unwrap_or(0);
     for (k, v) in res.step_offsets {
@@ -702,10 +783,10 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
     state.trusted_floor_initialized = true;
 
     state.meta = ByteCursor {
-        byte_offset: end_offset,
-        line_no: line_count,
+        byte_offset: res.end_offset,
+        line_no: res.line_count,
     };
-    state.transcript_size = end_offset;
+    state.transcript_size = res.end_offset;
     state.branch_max_step = res.branch_max;
     state.in_plan_mode = res.in_plan;
     state.two_phase_plan_mode = res.two_phase;
@@ -733,13 +814,19 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
             async_overflow: false,
         };
     } else {
-        state.awaiting_host_stop = res.awaiting_host_stop.map(|mut aw| {
-            aw.human_turn_seq = state.human_turn_seq;
-            aw
-        });
+        state.awaiting_host_stop =
+            res.awaiting_host_stop_step
+                .map(|(step, through_byte_offset)| AwaitingHostStop {
+                    generation: state.generation,
+                    branch_epoch: state.branch_epoch,
+                    human_turn_seq: state.human_turn_seq,
+                    loop_seq: state.loop_seq,
+                    through_byte_offset,
+                    step,
+                });
         state.review_cursor = ReviewCursor {
-            byte_offset: end_offset,
-            line_no: line_count,
+            byte_offset: res.end_offset,
+            line_no: res.line_count,
             max_reviewed_step: res.branch_max,
             in_control_turn: res.in_ctrl,
             pairing: Default::default(),
@@ -758,6 +845,22 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
     state.turn_first_mutation_step = res.turn_first_mutation_step;
     state.turn_first_edit_step = res.turn_first_edit_step;
     state.needs_context_digest = true;
+}
+
+/// First attach or `/advisor on` tail seeding (docs/lifecycle.md):
+/// Positions `meta` at the last complete `\n` in `transcript.jsonl`, replays trailing lines
+/// (expanding window up to 1 MiB so at least `digest_scan_window(DIGEST_MAX_BYTES)` = 96 KiB
+/// preceding the final `review_cursor.byte_offset` is covered for dead-range reconstruction when
+/// possible), and initializes `trusted_dead_range_floor_offset` to the verified scan floor so
+/// `build_tail_digest` never exposes unverified discarded bytes preceding the tail window.
+pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result<(), String> {
+    if let Some(scanned) = prescan_tail_seed(
+        transcript_path,
+        state.two_phase_plan_mode,
+        &state.last_user_input_sha256,
+    )? {
+        apply_prescanned_tail_seed(state, scanned);
+    }
     Ok(())
 }
 
@@ -1072,7 +1175,7 @@ pub fn sync_transcript(
                     // backend session while preserving source_step < idx Guard history!
                     state.session_epoch = state.session_epoch.saturating_add(1);
                     if let Some(old) = state.backend_session.take() {
-                        state.session_to_cleanup = Some(old);
+                        state.enqueue_session_cleanup(old);
                     }
                     state.needs_context_digest = true;
                     state.rewind = None;

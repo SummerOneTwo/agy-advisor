@@ -644,6 +644,74 @@ pub struct ProcRef {
     pub start_time_secs: u64,
 }
 
+fn deserialize_sessions_to_cleanup<'de, D>(deserializer: D) -> Result<Vec<SessionHandle>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct SessionsToCleanupVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for SessionsToCleanupVisitor {
+        type Value = Vec<SessionHandle>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("null, a single SessionHandle object, or an array of SessionHandle objects")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Vec::new())
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Vec::new())
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let handle =
+                SessionHandle::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+            if handle.session_id.trim().is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![handle])
+            }
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut out = Vec::new();
+            let mut seen = BTreeSet::new();
+            while let Some(handle) = seq.next_element::<SessionHandle>()? {
+                if handle.session_id.trim().is_empty() {
+                    continue;
+                }
+                if seen.insert((handle.backend.clone(), handle.session_id.clone())) {
+                    out.push(handle);
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_any(SessionsToCleanupVisitor)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
@@ -744,7 +812,13 @@ pub struct State {
 
     pub review_cursor: ReviewCursor,
     pub backend_session: Option<SessionHandle>,
-    pub session_to_cleanup: Option<SessionHandle>,
+    #[serde(
+        default,
+        alias = "session_to_cleanup",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_sessions_to_cleanup"
+    )]
+    pub sessions_to_cleanup: Vec<SessionHandle>,
     pub reconcile_note: Option<String>,
     pub receipts: Vec<Receipt>,
     pub consecutive_quarantines: u32,
@@ -826,7 +900,7 @@ impl Default for State {
             reset_target_generation: None,
             review_cursor: ReviewCursor::default(),
             backend_session: None,
-            session_to_cleanup: None,
+            sessions_to_cleanup: Vec::new(),
             reconcile_note: None,
             receipts: Vec::new(),
             consecutive_quarantines: 0,
@@ -915,6 +989,79 @@ impl State {
             }
             self.trusted_floor_initialized = true;
         }
+
+        // Normalize cleanup queue (dedup by (backend, session_id) and never include active session)
+        let existing = std::mem::take(&mut self.sessions_to_cleanup);
+        for handle in existing {
+            self.enqueue_session_cleanup(handle);
+        }
+    }
+
+    /// Enqueue a superseded backend session handle for deferred best-effort cleanup.
+    /// Deduplicates by `(backend, session_id)` and never enqueues the active `backend_session`.
+    pub fn enqueue_session_cleanup(&mut self, handle: SessionHandle) {
+        if handle.session_id.trim().is_empty() {
+            return;
+        }
+        if self.backend_session.as_ref().is_some_and(|active| {
+            active.backend == handle.backend && active.session_id == handle.session_id
+        }) {
+            return;
+        }
+        if self
+            .sessions_to_cleanup
+            .iter()
+            .any(|c| c.backend == handle.backend && c.session_id == handle.session_id)
+        {
+            return;
+        }
+        self.sessions_to_cleanup.push(handle);
+    }
+
+    /// Snapshot queued sessions for cleanup, deduplicated by `(backend, session_id)` and
+    /// excluding the currently active `backend_session`, without removing them from state.
+    pub fn pending_sessions_to_cleanup(&self) -> Vec<SessionHandle> {
+        let active = self
+            .backend_session
+            .as_ref()
+            .map(|s| (s.backend.as_str(), s.session_id.as_str()));
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for h in &self.sessions_to_cleanup {
+            if h.session_id.trim().is_empty() {
+                continue;
+            }
+            let key = (h.backend.as_str(), h.session_id.as_str());
+            if active == Some(key) {
+                continue;
+            }
+            if seen.insert(key) {
+                out.push(h.clone());
+            }
+        }
+        out
+    }
+
+    /// Remove specific `(backend, session_id)` entries from `sessions_to_cleanup` after best-effort
+    /// cleanup completes, preserving any newly enqueued concurrent entries.
+    pub fn remove_cleaned_sessions(&mut self, cleaned: &[(String, String)]) -> bool {
+        if cleaned.is_empty() || self.sessions_to_cleanup.is_empty() {
+            return false;
+        }
+        let before = self.sessions_to_cleanup.len();
+        self.sessions_to_cleanup.retain(|h| {
+            !cleaned
+                .iter()
+                .any(|(b, id)| h.backend == *b && h.session_id == *id)
+        });
+        self.sessions_to_cleanup.len() != before
+    }
+
+    /// Take all queued sessions for cleanup, deduplicated and excluding the active `backend_session`.
+    pub fn take_sessions_to_cleanup(&mut self) -> Vec<SessionHandle> {
+        let out = self.pending_sessions_to_cleanup();
+        self.sessions_to_cleanup.clear();
+        out
     }
 
     pub fn earliest_pending_final(&self) -> Option<&FinalSlot> {
@@ -2167,5 +2314,81 @@ mod tests {
         assert_eq!(st.remaining_wip_concerns(2), 0);
         st.invalidate_wip_charges_on_rewind(28);
         assert_eq!(st.remaining_wip_concerns(2), 1);
+    }
+
+    #[test]
+    fn sessions_to_cleanup_deserializes_legacy_field_dedups_and_protects_active_session() {
+        // 1. Legacy single-slot `session_to_cleanup` object migrates into `sessions_to_cleanup`
+        let legacy_single = r#"{
+            "conv_id": "legacy-clean-1",
+            "session_to_cleanup": {
+                "backend": "codex",
+                "session_id": "019b0000-0000-7000-8000-000000000001"
+            }
+        }"#;
+        let mut st1: State = serde_json::from_str(legacy_single).unwrap();
+        st1.migrate_legacy();
+        assert_eq!(st1.sessions_to_cleanup.len(), 1);
+        assert_eq!(
+            st1.sessions_to_cleanup[0].session_id,
+            "019b0000-0000-7000-8000-000000000001"
+        );
+
+        // 2. Legacy `"session_to_cleanup": null` deserializes to empty Vec
+        let legacy_null = r#"{"conv_id":"legacy-null","session_to_cleanup":null}"#;
+        let st_null: State = serde_json::from_str(legacy_null).unwrap();
+        assert!(st_null.sessions_to_cleanup.is_empty());
+
+        // 3. `enqueue_session_cleanup` deduplicates by (backend, session_id) and never enqueues active
+        let h_active = SessionHandle {
+            backend: "codex".into(),
+            session_id: "019b0000-0000-7000-8000-0000000000aa".into(),
+            ..SessionHandle::default()
+        };
+        let h_old_1 = SessionHandle {
+            backend: "codex".into(),
+            session_id: "019b0000-0000-7000-8000-000000000001".into(),
+            ..SessionHandle::default()
+        };
+        let h_old_2 = SessionHandle {
+            backend: "codex".into(),
+            session_id: "019b0000-0000-7000-8000-000000000002".into(),
+            ..SessionHandle::default()
+        };
+        let mut st = State {
+            backend_session: Some(h_active.clone()),
+            ..State::default()
+        };
+        st.enqueue_session_cleanup(h_active.clone());
+        st.enqueue_session_cleanup(h_old_1.clone());
+        st.enqueue_session_cleanup(h_old_1.clone());
+        st.enqueue_session_cleanup(h_old_2.clone());
+        st.enqueue_session_cleanup(SessionHandle {
+            backend: "codex".into(),
+            session_id: "   ".into(),
+            ..SessionHandle::default()
+        });
+        assert_eq!(st.sessions_to_cleanup.len(), 2);
+        assert_eq!(
+            st.pending_sessions_to_cleanup()
+                .iter()
+                .map(|s| s.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "019b0000-0000-7000-8000-000000000001",
+                "019b0000-0000-7000-8000-000000000002"
+            ]
+        );
+
+        // 4. `remove_cleaned_sessions` removes only targeted entries and preserves concurrent additions
+        assert!(st.remove_cleaned_sessions(&[(
+            "codex".into(),
+            "019b0000-0000-7000-8000-000000000001".into()
+        )]));
+        assert_eq!(st.sessions_to_cleanup.len(), 1);
+        assert_eq!(
+            st.sessions_to_cleanup[0].session_id,
+            "019b0000-0000-7000-8000-000000000002"
+        );
     }
 }

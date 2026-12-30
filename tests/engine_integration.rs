@@ -3470,3 +3470,826 @@ fn ctl_gc_abandoned_deletion_hands_off_pending_final_target_on_identical_snapsho
         "unserviced Pending FinalTarget MUST trigger handoff even when exit_snap == post_snap"
     );
 }
+
+#[test]
+fn ctl_on_idempotent_noop_disabled_to_enabled_reseed_cleanup_and_error_propagation() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    let spec = tmp.path().join("spec.json");
+    fs::write(&spec, r#"{"responses":[{"notes":[]}]}"#).unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nInitial work\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}"#,
+        ],
+    );
+    let tr_len_1 = fs::metadata(&tr).unwrap().len();
+
+    let conv_id = "conv-ctl-on-m6";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let mut st = agy_advisor::state::State {
+        conv_id: conv_id.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        transcript_path: tr.to_string_lossy().into_owned(),
+        human_turn_seq: 2,
+        invocation_count: 5,
+        session_epoch: 3,
+        backend_session: Some(agy_advisor::state::SessionHandle {
+            backend: "script".into(),
+            session_id: "healthy-session-1".into(),
+            reviews: 2,
+            prompt_version: agy_advisor::prompt::PROMPT_PROTOCOL_VERSION,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    st.upsert_final_target(agy_advisor::state::FinalTarget {
+        generation: 0,
+        branch_epoch: 0,
+        human_turn_seq: 2,
+        loop_seq: 0,
+        through_byte_offset: tr_len_1,
+        through_step: 1,
+    });
+    st.record_wip_concern_charge("wip_1".into(), 2, 1);
+    st.latch_immunity(5, 0, 0, 2);
+    st.review_cursor.cursor_version = 7;
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    let mut g = agy_advisor::guard::AdvisorEmissionGuard::load(&conv_dir);
+    g.record_confirmed_delivered(
+        "guard_keep_1".into(),
+        agy_advisor::config::Severity::Concern,
+        1,
+        "Preserve this confirmed delivered guard entry across ctl off and ctl on.",
+    );
+    g.save(&conv_dir).unwrap();
+
+    // 1. Running `ctl on` when ALREADY effectively enabled MUST be an idempotent no-op!
+    let on_noop = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "on",
+        ])
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        on_noop.status.success(),
+        "idempotent ctl on failed: {}",
+        String::from_utf8_lossy(&on_noop.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&on_noop.stdout).contains("already ON"),
+        "expected idempotent notice, got: {}",
+        String::from_utf8_lossy(&on_noop.stdout)
+    );
+    let st_noop = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert_eq!(st_noop.final_targets.len(), 1);
+    assert_eq!(st_noop.wip_concern_charges.len(), 1);
+    assert_eq!(st_noop.immune_start_inv, Some(5));
+    assert_eq!(st_noop.session_epoch, 3);
+    assert_eq!(st_noop.review_cursor.cursor_version, 7);
+    assert_eq!(
+        st_noop
+            .backend_session
+            .as_ref()
+            .map(|s| s.session_id.as_str()),
+        Some("healthy-session-1")
+    );
+
+    // 2. Transition OFF -> append transcript -> transition ON:
+    //    must tail-seed, bump session_epoch, clear & drain old session, set needs_context_digest,
+    //    and preserve ConfirmedDelivered guard!
+    let off_out = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "off",
+        ])
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(off_out.status.success());
+
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nWhile disabled\n</USER_REQUEST>"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Completed while disabled."}"#,
+        ],
+    );
+    let tr_len_2 = fs::metadata(&tr).unwrap().len();
+
+    let on_trans = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "on",
+        ])
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        on_trans.status.success(),
+        "disabled->enabled ctl on failed: {}",
+        String::from_utf8_lossy(&on_trans.stderr)
+    );
+    let st_on = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert_eq!(st_on.enabled_override, Some(true));
+    assert!(st_on.backend_session.is_none());
+    assert!(st_on.sessions_to_cleanup.is_empty());
+    assert_eq!(st_on.session_epoch, 4);
+    assert!(st_on.needs_context_digest);
+    assert_eq!(st_on.review_cursor.byte_offset, tr_len_2);
+    assert_eq!(st_on.review_cursor.cursor_version, 8);
+    let g_after = agy_advisor::guard::AdvisorEmissionGuard::load(&conv_dir);
+    assert!(
+        g_after.entries.iter().any(|e| e.note_id == "guard_keep_1"),
+        "ctl on must preserve ConfirmedDelivered guard entries"
+    );
+
+    // 3. Seed error propagation: point transcript_path at a directory while disabled -> `ctl on`
+    //    MUST fail non-zero and leave enabled_override = Some(false) intact!
+    let off2 = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "off",
+        ])
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(off2.status.success());
+
+    let mut st_bad = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    st_bad.transcript_path = ws.to_string_lossy().into_owned(); // directory, not regular file!
+    agy_advisor::state::persist_state(&conv_dir, &mut st_bad).unwrap();
+
+    let on_err = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "on",
+        ])
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        !on_err.status.success(),
+        "ctl on MUST propagate seed_state_from_tail errors instead of swallowing them"
+    );
+    let st_still_off = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert_eq!(
+        st_still_off.enabled_override,
+        Some(false),
+        "failed ctl on must not flip enabled_override to true"
+    );
+}
+
+#[test]
+fn warm_ask_skips_digest_while_cold_ask_and_idle_ttl_emit_digest_and_preserve_guard() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        json!({
+            "responses": [
+                { "notes": [] },
+                { "notes": [] },
+                { "notes": [] },
+                {
+                    "notes": [
+                        {
+                            "severity": "concern",
+                            "note": "In src/pay.rs:19 missing idempotency key check on retryable charge call."
+                        },
+                        {
+                            "severity": "concern",
+                            "note": "Add timeout bound in src/client.rs:44 for upstream billing webhook."
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nidle_rotate_secs = 1800\nmin_batch_steps = 1\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nBuild payment flow\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Implemented initial payment module."}"#,
+        ],
+    );
+
+    let conv_id = "conv-m9-s1-ask";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Build payment flow"
+        }),
+    );
+
+    let latest_prompt = |seq_prefix: &str| -> String {
+        let run_dir = conv_dir.join("run");
+        for e in fs::read_dir(&run_dir).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(seq_prefix) && name.ends_with(".prompt.md") {
+                return fs::read_to_string(e.path()).unwrap();
+            }
+        }
+        panic!("missing prompt for {seq_prefix}");
+    };
+
+    // Run 1: Cold ask with prior history (start_offset > 0) -> MUST include [Context digest
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nStep two\n</USER_REQUEST>"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Step two done."}"#,
+        ],
+    );
+    let ask1 = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+            "initial check",
+        ])
+        .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(ask1.status.success());
+    let p1 = latest_prompt("000001-");
+    assert!(
+        p1.contains("[Context digest"),
+        "cold ask with prior history MUST include digest:\n{p1}"
+    );
+    let st1 = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    let sess1_id = st1.backend_session.as_ref().unwrap().session_id.clone();
+
+    // Run 2: Warm ask with focus on verified warm Resume -> MUST OMIT [Context digest!
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nStep three\n</USER_REQUEST>"}"#,
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Step three done."}"#,
+        ],
+    );
+    let ask2 = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+            "check error handling",
+        ])
+        .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(ask2.status.success());
+    let p2 = latest_prompt("000002-");
+    assert!(
+        !p2.contains("[Context digest"),
+        "warm ask with focus MUST NOT inject redundant context digest:\n{p2}"
+    );
+    let st2 = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert_eq!(
+        st2.backend_session.as_ref().unwrap().session_id,
+        sess1_id,
+        "warm ask must stay on existing session"
+    );
+
+    // Run 3: Cold ask when backend_session == None AND needs_context_digest == false (M9 regression)
+    // MUST STILL emit [Context digest because batch.start_offset > 0!
+    let mut st_cold = st2;
+    st_cold.backend_session = None;
+    st_cold.needs_context_digest = false;
+    agy_advisor::state::persist_state(&conv_dir, &mut st_cold).unwrap();
+
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":6,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nStep four\n</USER_REQUEST>"}"#,
+            r#"{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Step four done."}"#,
+        ],
+    );
+    let ask3 = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+            "cold focus",
+        ])
+        .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(ask3.status.success());
+    let p3 = latest_prompt("000003-");
+    assert!(
+        p3.contains("[Context digest"),
+        "cold ask with backend_session=None and want_digest=false MUST emit digest:\n{p3}"
+    );
+
+    // Run 4: Idle cache TTL rotation (> 1800s, reviews >= 2) rotates session, logs idle_ms/reviews/tokens,
+    // emits digest, and preserves ConfirmedDelivered guard entries!
+    let mut st_idle = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    let sess = st_idle.backend_session.as_mut().unwrap();
+    sess.reviews = 2;
+    sess.last_input_tokens = 30_000;
+    sess.last_review_at_ms = agy_advisor::state::now_ms().saturating_sub(2_000_000);
+    agy_advisor::state::persist_state(&conv_dir, &mut st_idle).unwrap();
+
+    let mut g = agy_advisor::guard::AdvisorEmissionGuard::load(&conv_dir);
+    g.record_confirmed_delivered(
+        "n_pay_1".into(),
+        agy_advisor::config::Severity::Concern,
+        3,
+        "Missing idempotency key check in src/pay.rs:19 on retryable charge call.",
+    );
+    g.save(&conv_dir).unwrap();
+
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":8,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nStep five\n</USER_REQUEST>"}"#,
+            r#"{"step_index":9,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Step five done."}"#,
+        ],
+    );
+    let ask4 = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(ask4.status.success());
+
+    let p4 = latest_prompt("000004-");
+    assert!(
+        p4.contains("[Context digest"),
+        "idle_cache_ttl rotation MUST emit context digest"
+    );
+    let rev_log = fs::read_to_string(conv_dir.join("reviewer.jsonl")).unwrap();
+    assert!(
+        rev_log.contains("idle_cache_ttl")
+            && rev_log.contains("idle_ms")
+            && rev_log.contains("last_input_tokens"),
+        "expected idle_cache_ttl telemetry in reviewer.jsonl:\n{rev_log}"
+    );
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    let cards = ob.list_cards();
+    assert_eq!(
+        cards.len(),
+        1,
+        "ConfirmedDelivered guard must block duplicate pay.rs note while admitting client.rs"
+    );
+    assert!(cards[0].note.note.contains("src/client.rs:44"));
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_fake_cli_deferred_cleanup_invalid_uuid_cold_effort_and_ephemeral_switch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    let codex_home = tmp.path().join("codex_home");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::write(
+        codex_home.join("config.toml"),
+        "model = \"acme/model-x\"\nmodel_reasoning_effort = \"low\"\n",
+    )
+    .unwrap();
+
+    let event_log = tmp.path().join("fake_codex_events.log");
+    let seq_file = tmp.path().join("fake_codex_seq");
+    fs::write(&seq_file, "0").unwrap();
+    let fake_codex = tmp.path().join("fake-codex-e2e");
+
+    let active_uuid = "019b1111-1111-7111-8111-111111111111";
+    let old_uuid_1 = "019b2222-2222-7222-8222-222222222222";
+    let old_uuid_2 = "019b3333-3333-7333-8333-333333333333";
+    let new_uuid_a = "019b4444-4444-7444-8444-444444444444";
+    let new_uuid_b = "019b5555-5555-7555-8555-555555555555";
+
+    let script = format!(
+        r#"#!/bin/sh
+LOG="{}"
+SEQ_F="{}"
+case "$1" in
+  --version)
+    echo "codex-cli 0.180.0"
+    exit 0
+    ;;
+  features)
+    echo "memories stable true"
+    echo "multi_agent deprecated true"
+    echo "multi_agent_v2 stable true"
+    exit 0
+    ;;
+  debug)
+    echo '{{"models":[{{"slug":"acme/model-x","display_name":"Model X","supported_reasoning_levels":["low","high"]}}]}}'
+    exit 0
+    ;;
+  delete)
+    echo "DELETE:$3" >> "$LOG"
+    exit 0
+    ;;
+  exec)
+    is_resume=0
+    resume_id=""
+    is_eph=0
+    out_file=""
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "resume" ]; then resume_id="$a"; fi
+      if [ "$a" = "resume" ]; then is_resume=1; fi
+      if [ "$a" = "--ephemeral" ]; then is_eph=1; fi
+      if [ "$prev" = "-o" ]; then out_file="$a"; fi
+      prev="$a"
+    done
+    if [ "$resume_id" = "019b1111-2222-7333-8444-555566667777" ]; then
+      echo "Error: thread/resume: no rollout found for thread id $resume_id" >&2
+      exit 1
+    fi
+    n=$(cat "$SEQ_F")
+    n=$((n + 1))
+    echo "$n" > "$SEQ_F"
+    if [ "$is_resume" = "1" ]; then
+      echo "EXEC_RESUME:$resume_id" >> "$LOG"
+      tid="$resume_id"
+    elif [ "$is_eph" = "1" ]; then
+      echo "EXEC_EPHEMERAL" >> "$LOG"
+      tid=""
+    else
+      if [ "$n" = "2" ]; then tid="{new_uuid_a}"; else tid="{new_uuid_b}"; fi
+      echo "EXEC_NEW:$tid" >> "$LOG"
+    fi
+    if [ -n "$tid" ]; then
+      printf '%s\n' "{{\"type\":\"thread.started\",\"thread_id\":\"$tid\"}}"
+    fi
+    printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"{{\"retract_ids\":[],\"notes\":[]}}"}}}}'
+    printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":15000,"cached_input_tokens":5000,"output_tokens":200}}}}'
+    if [ -n "$out_file" ]; then printf '%s' '{{"retract_ids":[],"notes":[]}}' > "$out_file"; fi
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+        event_log.display(),
+        seq_file.display()
+    );
+    fs::write(&fake_codex, script).unwrap();
+    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"codex\"\nmin_batch_steps = 1\n[backends.codex]\nbin = {:?}\nsession_mode = \"persistent\"\neffort = \"low\"\n",
+            fake_codex.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nInitial codex test\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done 1."}"#,
+        ],
+    );
+    let tr_len_1 = fs::metadata(&tr).unwrap().len();
+
+    let conv_id = "conv-codex-p0b";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let mut st = agy_advisor::state::State {
+        conv_id: conv_id.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        transcript_path: tr.to_string_lossy().into_owned(),
+        human_turn_seq: 1,
+        meta: agy_advisor::state::ByteCursor {
+            byte_offset: tr_len_1,
+            line_no: 2,
+        },
+        review_cursor: agy_advisor::state::ReviewCursor {
+            byte_offset: tr_len_1,
+            line_no: 2,
+            max_reviewed_step: 1,
+            ..Default::default()
+        },
+        backend_session: Some(agy_advisor::state::SessionHandle {
+            backend: "codex".into(),
+            session_id: active_uuid.into(),
+            model: Some("acme/model-x".into()),
+            effort: Some("low".into()),
+            created_at_ms: agy_advisor::state::now_ms(),
+            last_review_at_ms: agy_advisor::state::now_ms(),
+            reviews: 1,
+            prompt_version: agy_advisor::prompt::PROMPT_PROTOCOL_VERSION,
+            ..Default::default()
+        }),
+        // Queue duplicate old_uuid_1, distinct old_uuid_2, AND active_uuid (must NEVER be deleted!)
+        sessions_to_cleanup: vec![
+            agy_advisor::state::SessionHandle {
+                backend: "codex".into(),
+                session_id: old_uuid_1.into(),
+                ..Default::default()
+            },
+            agy_advisor::state::SessionHandle {
+                backend: "codex".into(),
+                session_id: old_uuid_1.into(),
+                ..Default::default()
+            },
+            agy_advisor::state::SessionHandle {
+                backend: "codex".into(),
+                session_id: old_uuid_2.into(),
+                ..Default::default()
+            },
+            agy_advisor::state::SessionHandle {
+                backend: "codex".into(),
+                session_id: active_uuid.into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    // Test A (S2): Review runs FIRST, deferred deduped cleanup drains AFTER review finishes,
+    // and active session is NEVER deleted!
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nSecond turn\n</USER_REQUEST>"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done 2."}"#,
+        ],
+    );
+    let ask1 = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("CODEX_HOME", &codex_home)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        ask1.status.success(),
+        "fake codex ask #1 failed: {}",
+        String::from_utf8_lossy(&ask1.stderr)
+    );
+    let events1: Vec<String> = fs::read_to_string(&event_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let exec_pos = events1
+        .iter()
+        .position(|l| l == &format!("EXEC_RESUME:{active_uuid}"))
+        .expect("expected EXEC_RESUME on active_uuid");
+    let del1_pos = events1
+        .iter()
+        .position(|l| l == &format!("DELETE:{old_uuid_1}"))
+        .expect("expected DELETE on old_uuid_1");
+    let del2_pos = events1
+        .iter()
+        .position(|l| l == &format!("DELETE:{old_uuid_2}"))
+        .expect("expected DELETE on old_uuid_2");
+    assert!(
+        exec_pos < del1_pos && exec_pos < del2_pos,
+        "cleanup MUST run AFTER review finishes (non-blocking), got: {events1:?}"
+    );
+    assert_eq!(
+        events1
+            .iter()
+            .filter(|l| *l == &format!("DELETE:{old_uuid_1}"))
+            .count(),
+        1,
+        "duplicate cleanup entry must be deduplicated"
+    );
+    assert!(
+        !events1
+            .iter()
+            .any(|l| l == &format!("DELETE:{active_uuid}")),
+        "active session must NEVER be deleted"
+    );
+    let st_a = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert!(st_a.sessions_to_cleanup.is_empty());
+
+    // Test B (M9): Invalid non-UUID session_id forces New before prompt composition (emitting digest + fresh thread)
+    let mut st_bad_uuid = st_a;
+    st_bad_uuid.backend_session.as_mut().unwrap().session_id = "corrupt-non-uuid".into();
+    st_bad_uuid.needs_context_digest = false;
+    agy_advisor::state::persist_state(&conv_dir, &mut st_bad_uuid).unwrap();
+
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nThird turn\n</USER_REQUEST>"}"#,
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done 3."}"#,
+        ],
+    );
+    let ask2 = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("CODEX_HOME", &codex_home)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(ask2.status.success());
+    let rev_log_b = fs::read_to_string(conv_dir.join("reviewer.jsonl")).unwrap();
+    assert!(rev_log_b.contains("invalid_session_id"));
+    let run2_prompt = fs::read_dir(conv_dir.join("run"))
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("000002-") && n.ends_with(".prompt.md")
+        })
+        .map(|e| fs::read_to_string(e.path()).unwrap())
+        .expect("run 2 prompt must exist");
+    assert!(
+        run2_prompt.contains("[Context digest"),
+        "invalid UUID rotation MUST compose a fresh prompt with [Context digest"
+    );
+    let st_b = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert_eq!(
+        st_b.backend_session.as_ref().unwrap().session_id,
+        new_uuid_a
+    );
+
+    // Test C (S3): Effort change on CodexBackend triggers cold rotation (`effort_switch_no_hot_resume`)
+    // and deletes old UUID AFTER review finishes!
+    let eff = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "effort",
+            "high",
+        ])
+        .env("CODEX_HOME", &codex_home)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(eff.status.success());
+
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":6,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nFourth turn\n</USER_REQUEST>"}"#,
+            r#"{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done 4."}"#,
+        ],
+    );
+    let ask3 = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("CODEX_HOME", &codex_home)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(ask3.status.success());
+    let rev_log_c = fs::read_to_string(conv_dir.join("reviewer.jsonl")).unwrap();
+    assert!(rev_log_c.contains("effort_switch_no_hot_resume"));
+    let events_c = fs::read_to_string(&event_log).unwrap();
+    assert!(
+        events_c.contains(&format!("DELETE:{new_uuid_a}")),
+        "old persistent session must be cleaned up after cold effort rotation:\n{events_c}"
+    );
+
+    // Test D (M9): Persistent -> Ephemeral mode switch enqueues & deletes old persistent session!
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"codex\"\nmin_batch_steps = 1\n[backends.codex]\nbin = {:?}\nsession_mode = \"ephemeral\"\neffort = \"high\"\n",
+            fake_codex.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":8,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nFifth turn\n</USER_REQUEST>"}"#,
+            r#"{"step_index":9,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done 5."}"#,
+        ],
+    );
+    let ask4 = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("CODEX_HOME", &codex_home)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(ask4.status.success());
+    let rev_log_d = fs::read_to_string(conv_dir.join("reviewer.jsonl")).unwrap();
+    assert!(rev_log_d.contains("ephemeral_mode_switch"));
+    let events_d = fs::read_to_string(&event_log).unwrap();
+    assert!(events_d.contains("EXEC_EPHEMERAL"));
+    assert!(
+        events_d.contains(&format!("DELETE:{new_uuid_b}")),
+        "switching to ephemeral must clean up prior persistent session instead of dropping it:\n{events_d}"
+    );
+    let st_d = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert!(st_d.backend_session.is_none());
+    assert!(st_d.sessions_to_cleanup.is_empty());
+}

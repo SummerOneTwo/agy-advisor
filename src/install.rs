@@ -409,10 +409,15 @@ fn best_effort_cleanup_all_sessions(data_dir: &Path) {
                 workspace_root: ws,
                 cfg: loaded.config.clone(),
             };
-            for sess in [st.backend_session, st.session_to_cleanup]
-                .into_iter()
-                .flatten()
-            {
+            let mut all_sessions = st.sessions_to_cleanup;
+            if let Some(active) = st.backend_session {
+                all_sessions.push(active);
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for sess in all_sessions {
+                if !seen.insert((sess.backend.clone(), sess.session_id.clone())) {
+                    continue;
+                }
                 if let Ok(be) = create_backend(&sess.backend) {
                     be.end_session(&env_ctx, &sess);
                 }

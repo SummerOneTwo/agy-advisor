@@ -11,6 +11,7 @@ pub struct ResolvedModelSelection {
     pub effort_source: String,
     pub effort_clamped_from: Option<String>,
     pub context_window: Option<u64>,
+    pub catalog_available: bool,
 }
 
 fn effort_rung(raw: &str) -> Option<i32> {
@@ -104,8 +105,11 @@ pub fn resolve_for_backend(
     loaded_cfg: &LoadedConfig,
     state: &State,
 ) -> ResolvedModelSelection {
-    let catalog: Vec<ModelInfo> = backend.list_models(env).unwrap_or_default();
-    resolve_for_backend_with_catalog(backend, env, loaded_cfg, state, &catalog)
+    let (catalog, catalog_available) = match backend.list_models(env) {
+        Ok(models) if !models.is_empty() => (models, true),
+        _ => (Vec::new(), false),
+    };
+    resolve_for_backend_with_catalog(backend, env, loaded_cfg, state, &catalog, catalog_available)
 }
 
 /// Strictly read-only model/effort resolution (zero subprocesses, zero filesystem writes).
@@ -117,7 +121,8 @@ pub fn resolve_for_backend_readonly(
     state: &State,
 ) -> ResolvedModelSelection {
     let catalog: Vec<ModelInfo> = backend.list_models_cached_only(env);
-    resolve_for_backend_with_catalog(backend, env, loaded_cfg, state, &catalog)
+    let catalog_available = !catalog.is_empty();
+    resolve_for_backend_with_catalog(backend, env, loaded_cfg, state, &catalog, catalog_available)
 }
 
 fn resolve_for_backend_with_catalog(
@@ -126,6 +131,7 @@ fn resolve_for_backend_with_catalog(
     loaded_cfg: &LoadedConfig,
     state: &State,
     catalog: &[ModelInfo],
+    catalog_available: bool,
 ) -> ResolvedModelSelection {
     let bid = backend.id();
     let sess_pref = state.model_overrides.get(bid);
@@ -249,6 +255,7 @@ fn resolve_for_backend_with_catalog(
         effort_source,
         effort_clamped_from,
         context_window: matched_info.and_then(|i| i.context_window),
+        catalog_available,
     }
 }
 
@@ -392,5 +399,63 @@ mod tests {
         };
         let resolved = resolve_for_backend(&ScriptBackend, &env, &loaded, &State::default());
         assert_eq!(resolved.effort_source, "inherit (global)");
+        assert!(resolved.catalog_available);
+    }
+
+    #[test]
+    fn catalog_available_flag_distinguishes_available_from_missing_or_failed_catalog() {
+        use crate::backend::{
+            BackendCaps, BackendInstall, DoctorReport, ReviewOutcome, ReviewRequest,
+        };
+        use crate::state::SessionHandle;
+
+        struct FailingCatalogBackend;
+        impl AdvisorBackend for FailingCatalogBackend {
+            fn id(&self) -> &'static str {
+                "codex"
+            }
+            fn caps(&self) -> BackendCaps {
+                BackendCaps {
+                    persistent_session: true,
+                    structured_output_schema: true,
+                    model_switch_on_resume: false,
+                    effort_switch_on_resume: false,
+                    verification_tools_prompt: "test",
+                }
+            }
+            fn detect(&self, _env: &HostEnv) -> Result<BackendInstall, String> {
+                Err("unavailable".into())
+            }
+            fn list_models(&self, _env: &HostEnv) -> Result<Vec<ModelInfo>, String> {
+                Err("transient catalog failure".into())
+            }
+            fn current_defaults(&self, _env: &HostEnv) -> Result<ModelPref, String> {
+                Ok(ModelPref {
+                    model: Some("acme/model-x".into()),
+                    allow_unlisted: true,
+                    effort: Some("medium".into()),
+                })
+            }
+            fn review(&self, _req: ReviewRequest<'_>) -> ReviewOutcome {
+                unreachable!()
+            }
+            fn end_session(&self, _env: &HostEnv, _handle: &SessionHandle) {}
+            fn doctor(&self, _env: &HostEnv, _run_live_canary: bool) -> DoctorReport {
+                DoctorReport::default()
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let loaded = Config::load(tmp.path(), None);
+        let env = HostEnv {
+            data_dir: tmp.path().to_path_buf(),
+            workspace_root: tmp.path().to_path_buf(),
+            cfg: loaded.config.clone(),
+        };
+        let resolved =
+            resolve_for_backend(&FailingCatalogBackend, &env, &loaded, &State::default());
+        assert!(!resolved.catalog_available);
+        assert_eq!(resolved.model.as_deref(), Some("acme/model-x"));
+        assert_eq!(resolved.effort.as_deref(), Some("low"));
     }
 }

@@ -165,8 +165,18 @@ fn probe_detached_setsid_survival() -> Result<String, String> {
 }
 
 /// Probe: Live Codex persistent-session roundtrip (`exec` -> `resume` -> `delete --force`)
-/// in an isolated RAII TempDir, respecting user `advisor.toml` settings (`backends.codex.bin`).
+/// in an isolated RAII TempDir, respecting user `advisor.toml` settings (`backends.codex.bin`),
+/// verifying real UUID continuity and reporting `usage_mode` + `cached_tokens`.
 fn probe_codex_persistent_roundtrip(data_dir: &Path) -> Result<String, String> {
+    let mut cfg = Config::load(data_dir, None).config;
+    cfg.backends.codex.session_mode = SessionMode::Persistent;
+    probe_codex_persistent_roundtrip_with_cfg(data_dir, cfg)
+}
+
+fn probe_codex_persistent_roundtrip_with_cfg(
+    data_dir: &Path,
+    mut cfg: Config,
+) -> Result<String, String> {
     let probe_root =
         TempDirGuard(env::temp_dir().join(format!("agy-probe-codex-{}", Uuid::new_v4().simple())));
     let ws = probe_root.0.join("ws");
@@ -175,7 +185,6 @@ fn probe_codex_persistent_roundtrip(data_dir: &Path) -> Result<String, String> {
     ensure_private_dir(&conv_dir).map_err(|e| format!("create conv: {e}"))?;
     let _ = fs::write(ws.join("hello.txt"), "hello world\n");
 
-    let mut cfg = Config::load(data_dir, None).config;
     cfg.backends.codex.session_mode = SessionMode::Persistent;
     let host_env = HostEnv {
         data_dir: data_dir.to_path_buf(),
@@ -199,9 +208,23 @@ fn probe_codex_persistent_roundtrip(data_dir: &Path) -> Result<String, String> {
         on_spawn: &noop_spawn,
     });
 
-    let (sess1, ms1) = match res1 {
+    let (sess1, ms1, mode1) = match res1 {
         ReviewOutcome::Succeeded(r) => match r.session {
-            Some(s) => (s, r.elapsed_ms),
+            Some(s) => {
+                if !codex.is_valid_session_id(&s.session_id) {
+                    return Err(format!(
+                        "Turn 1 returned non-UUID thread id '{}'",
+                        safety::truncate_utf8(&s.session_id, 32)
+                    ));
+                }
+                let m = r
+                    .metrology
+                    .as_ref()
+                    .and_then(|m| m.usage_mode)
+                    .map(|u| u.as_str())
+                    .unwrap_or("unknown");
+                (s, r.elapsed_ms, m)
+            }
             None => return Err("Codex exec succeeded but returned no thread UUID".into()),
         },
         ReviewOutcome::Failed(e) => {
@@ -224,15 +247,41 @@ fn probe_codex_persistent_roundtrip(data_dir: &Path) -> Result<String, String> {
         on_spawn: &noop_spawn,
     });
 
-    // Always delete temporary thread via `codex delete --force <uuid>` before returning!
+    // Always delete temporary thread(s) via `codex delete --force <uuid>` before returning!
     codex.end_session(&host_env, &sess1);
 
     match res2 {
-        ReviewOutcome::Succeeded(r2) => Ok(format!(
-            "exec ({ms1}ms) -> resume ({}ms) -> delete --force OK (thread={}...)",
-            r2.elapsed_ms,
-            safety::truncate_utf8(&sess1.session_id, 8)
-        )),
+        ReviewOutcome::Succeeded(r2) => {
+            let sess2 = match r2.session {
+                Some(s2) => {
+                    if s2.session_id != sess1.session_id {
+                        codex.end_session(&host_env, &s2);
+                        return Err(format!(
+                            "Turn 2 resumed unexpected thread id ({}... != {}...)",
+                            safety::truncate_utf8(&s2.session_id, 8),
+                            safety::truncate_utf8(&sess1.session_id, 8)
+                        ));
+                    }
+                    s2
+                }
+                None => {
+                    return Err("Turn 2 resume succeeded but returned no session handle".into());
+                }
+            };
+            let usage_mode = r2
+                .metrology
+                .as_ref()
+                .and_then(|m| m.usage_mode)
+                .map(|u| u.as_str())
+                .unwrap_or("unknown");
+            Ok(format!(
+                "exec ({ms1}ms, usage_mode={mode1}) -> resume ({}ms, usage_mode={usage_mode}, cached_tokens={}, input_tokens={}) -> delete --force OK (thread={}...)",
+                r2.elapsed_ms,
+                r2.usage.cached_tokens,
+                r2.usage.input_tokens,
+                safety::truncate_utf8(&sess2.session_id, 8)
+            ))
+        }
         ReviewOutcome::Failed(e) => Err(format!(
             "Turn 2 resume failed ({:?}): {}",
             e.kind, e.message
@@ -295,5 +344,88 @@ mod tests {
     fn detached_child_survival_probe_writes_marker() {
         let msg = probe_detached_setsid_survival().expect("detached survival probe should pass");
         assert!(msg.contains("survived & wrote marker"), "got: {msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_codex_persistent_roundtrip_verifies_uuid_and_reports_usage_mode_and_cached_tokens() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let fake_codex = tmp.path().join("fake-codex-probe");
+        let delete_marker = tmp.path().join("deleted.log");
+        let tid = "019b9999-aaaa-7bbb-8ccc-dddddddddddd";
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "codex-cli 0.180.0"
+  exit 0
+fi
+if [ "$1" = "features" ]; then
+  echo "memories stable true"
+  echo "multi_agent_v2 stable true"
+  exit 0
+fi
+if [ "$1" = "delete" ]; then
+  echo "$*" >> "{}"
+  exit 0
+fi
+if [ "$1" = "exec" ]; then
+  is_resume=0
+  out_file=""
+  prev=""
+  for a in "$@"; do
+    if [ "$a" = "resume" ]; then is_resume=1; fi
+    if [ "$prev" = "-o" ]; then out_file="$a"; fi
+    prev="$a"
+  done
+  if [ "$is_resume" = "1" ]; then
+    # Capability probe passes dummy UUID without real rollout unless matching our thread
+    if echo "$*" | grep -q "{tid}"; then
+      printf '%s\n' '{{"type":"thread.started","thread_id":"{tid}"}}'
+      printf '%s\n' '{{"type":"item.completed","item":{{"id":"m2","type":"agent_message","text":"{{\"retract_ids\":[],\"notes\":[]}}"}}}}'
+      printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":32000,"cached_input_tokens":18000,"output_tokens":400}}}}'
+      if [ -n "$out_file" ]; then printf '%s' '{{"retract_ids":[],"notes":[]}}' > "$out_file"; fi
+      exit 0
+    else
+      echo "Error: thread/resume: no rollout found for thread id" >&2
+      exit 1
+    fi
+  else
+    printf '%s\n' '{{"type":"thread.started","thread_id":"{tid}"}}'
+    printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"{{\"retract_ids\":[],\"notes\":[]}}"}}}}'
+    printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":12000,"cached_input_tokens":1000,"output_tokens":200}}}}'
+    if [ -n "$out_file" ]; then printf '%s' '{{"retract_ids":[],"notes":[]}}' > "$out_file"; fi
+    exit 0
+  fi
+fi
+exit 1
+"#,
+            delete_marker.display()
+        );
+        fs::write(&fake_codex, script).unwrap();
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.backends.codex.bin = fake_codex.to_string_lossy().into_owned();
+        let summary = probe_codex_persistent_roundtrip_with_cfg(&data, cfg)
+            .expect("persistent roundtrip probe should pass on fake codex");
+        assert!(
+            summary.contains("usage_mode=cumulative_delta"),
+            "expected cumulative_delta usage_mode in summary: {summary}"
+        );
+        assert!(
+            summary.contains("cached_tokens=17000"),
+            "expected cached_tokens delta (18000 - 1000 = 17000) in summary: {summary}"
+        );
+        assert!(summary.contains("019b9999"));
+        let del = fs::read_to_string(&delete_marker).unwrap();
+        assert!(
+            del.contains(tid),
+            "expected delete --force for {tid}: {del}"
+        );
     }
 }

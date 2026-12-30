@@ -27,8 +27,9 @@ include_reasoning = true
 wip_concern = "steer"            # "defer" | "steer"
 show_ui = true                   # show collapsible System Message row in UI (false = hidden)
 
-rotate_input_tokens = 96000
+rotate_input_tokens = 64000
 rotate_max_reviews = 30
+idle_rotate_secs = 1800          # Rotate idle persistent session after N seconds (0 disables)
 log_level = "info"               # "info" | "debug"
 keep_normal_runs = 20
 keep_failed_runs = 10

@@ -927,3 +927,138 @@ fn ctl_status_cold_cache_zero_write_zero_subprocess_and_ctl_list_ranks_blockers_
         "--latest must stay chronological and select newest conv:\n{out_lat}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn doctor_skip_live_canary_and_diag_run_offline_resume_canary_and_detect_regressions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    let codex_home = tmp.path().join("codex_home");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::write(codex_home.join("config.toml"), "model = \"acme/model-x\"\n").unwrap();
+
+    let fake_codex = tmp.path().join("fake-codex-doc");
+    fs::write(
+        &fake_codex,
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo "codex-cli 0.180.0"; exit 0 ;;
+  features)
+    echo "memories stable true"
+    echo "multi_agent_v2 stable true"
+    exit 0 ;;
+  debug)
+    echo '{"models":[{"slug":"acme/model-x","display_name":"Model X","supported_reasoning_levels":["low","high"]}]}'
+    exit 0 ;;
+  exec)
+    echo "Error: thread/resume: thread/resume failed: no rollout found for thread id 019b1111-2222-7333-8444-555566667777" >&2
+    exit 1 ;;
+esac
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"codex\"\n[backends.codex]\nbin = {:?}\n",
+            fake_codex.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    // 1. `doctor --skip-live-canary` MUST still run offline `codex_resume_strict_config_canary` and PASS
+    let (ok_doc, out_doc, err_doc) = run_cmd(
+        &[
+            "doctor",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--skip-live-canary",
+        ],
+        &[("CODEX_HOME", codex_home.to_str().unwrap())],
+    );
+    assert!(
+        ok_doc,
+        "doctor --skip-live-canary failed: {out_doc}\n{err_doc}"
+    );
+    assert!(
+        out_doc.contains("codex_resume_strict_config_canary"),
+        "expected offline resume canary in doctor output:\n{out_doc}"
+    );
+    assert!(data.join("backends/codex-caps.cache.json").is_file());
+
+    // 2. `ctl diag` exports doctor.txt containing `codex_resume_strict_config_canary`
+    let conv_id = "conv-diag-resume-canary";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let mut st = agy_advisor::state::State {
+        conv_id: conv_id.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+    let diag_out = tmp.path().join("diag_out");
+    let (ok_diag, _, err_diag) = run_cmd(
+        &[
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "diag",
+            "--out",
+            diag_out.to_str().unwrap(),
+        ],
+        &[("CODEX_HOME", codex_home.to_str().unwrap())],
+    );
+    assert!(ok_diag, "ctl diag failed: {err_diag}");
+    let doctor_txt = fs::read_to_string(diag_out.join("doctor.txt")).unwrap();
+    assert!(doctor_txt.contains("codex_resume_strict_config_canary"));
+    assert!(doctor_txt.contains("PASS"));
+
+    // 3. Broken fake CLI (unknown feature on resume) MUST FAIL `doctor --skip-live-canary`
+    fs::write(
+        &fake_codex,
+        r#"#!/bin/sh
+# different length forces cache invalidation
+case "$1" in
+  --version) echo "codex-cli 0.180.0"; exit 0 ;;
+  features)
+    echo "memories stable true"
+    echo "multi_agent_v2 stable true"
+    exit 0 ;;
+  debug)
+    echo '{"models":[{"slug":"acme/model-x","display_name":"Model X","supported_reasoning_levels":["low","high"]}]}'
+    exit 0 ;;
+  exec)
+    echo "Error: Unknown feature flag: multi_agent_v2" >&2
+    exit 1 ;;
+esac
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (ok_bad, out_bad, _) = run_cmd(
+        &[
+            "doctor",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--skip-live-canary",
+        ],
+        &[("CODEX_HOME", codex_home.to_str().unwrap())],
+    );
+    assert!(
+        !ok_bad,
+        "doctor MUST fail when resume canary hits Unknown feature flag:\n{out_bad}"
+    );
+    assert!(out_bad.contains("codex_resume_strict_config_canary"));
+    assert!(out_bad.contains("FAIL"));
+}

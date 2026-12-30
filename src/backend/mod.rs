@@ -232,8 +232,18 @@ pub trait AdvisorBackend: Send + Sync {
         Vec::new()
     }
     fn current_defaults(&self, env: &HostEnv) -> Result<ModelPref, String>;
+    /// Validate whether `id` is a structurally usable session identifier for this backend.
+    /// Defaults to `true`; `CodexBackend` enforces UUID syntax matching `codex exec resume`.
+    fn is_valid_session_id(&self, _id: &str) -> bool {
+        true
+    }
     fn review(&self, req: ReviewRequest<'_>) -> ReviewOutcome;
     fn end_session(&self, env: &HostEnv, handle: &SessionHandle);
+    /// Best-effort session cleanup returning an error string for observability logging.
+    fn end_session_checked(&self, env: &HostEnv, handle: &SessionHandle) -> Result<(), String> {
+        self.end_session(env, handle);
+        Ok(())
+    }
     fn doctor(&self, env: &HostEnv, run_live_canary: bool) -> DoctorReport;
 }
 
