@@ -1222,6 +1222,22 @@ struct CommandLedgerEntry {
     task_id: Option<String>,
 }
 
+fn is_still_running_system_msg(content: &str) -> bool {
+    content.to_ascii_lowercase().contains("still running")
+}
+
+fn has_positive_completion_phrasing(content: &str) -> bool {
+    if is_still_running_system_msg(content) {
+        return false;
+    }
+    let low = content.to_ascii_lowercase();
+    low.contains("task finished")
+        || low.contains("finished with result")
+        || low.contains("command finished")
+        || low.contains("completed")
+        || low.contains("exited")
+}
+
 fn sender_matches_task_id(sender: &str, task_id: &str) -> bool {
     let s = sender.trim();
     let t = task_id.trim();
@@ -1663,23 +1679,34 @@ pub fn build_structured_digest_with_budget(
                             };
                             if let Some(cidx) = matched_idx {
                                 let entry = &mut cmd_entries[cidx];
-                                match render::detect_command_body_verdict(&step.content) {
-                                    CommandBodyVerdict::Failed { exit_code } => {
-                                        entry.outcome = CmdOutcome::Failed;
-                                        entry.exit_code = exit_code;
-                                        if !entry.is_sensitive {
-                                            entry.error_snippet =
-                                                render::extract_scrubbed_error_snippet(
-                                                    &step.content,
-                                                    140,
-                                                );
+                                if is_still_running_system_msg(&step.content) {
+                                    // NotificationTimeoutSeconds progress update: task is still running.
+                                    entry.outcome = CmdOutcome::Running;
+                                } else {
+                                    match render::detect_command_body_verdict(&step.content) {
+                                        CommandBodyVerdict::Failed { exit_code } => {
+                                            entry.outcome = CmdOutcome::Failed;
+                                            entry.exit_code = exit_code;
+                                            if !entry.is_sensitive {
+                                                entry.error_snippet =
+                                                    render::extract_scrubbed_error_snippet(
+                                                        &step.content,
+                                                        140,
+                                                    );
+                                            }
                                         }
-                                    }
-                                    CommandBodyVerdict::ExplicitSuccess
-                                    | CommandBodyVerdict::Inconclusive => {
-                                        entry.outcome = CmdOutcome::Succeeded;
-                                        entry.exit_code = None;
-                                        entry.error_snippet = None;
+                                        CommandBodyVerdict::ExplicitSuccess => {
+                                            entry.outcome = CmdOutcome::Succeeded;
+                                            entry.exit_code = None;
+                                            entry.error_snippet = None;
+                                        }
+                                        CommandBodyVerdict::Inconclusive => {
+                                            if has_positive_completion_phrasing(&step.content) {
+                                                entry.outcome = CmdOutcome::Succeeded;
+                                                entry.exit_code = None;
+                                                entry.error_snippet = None;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -3252,6 +3279,21 @@ mod tests {
         assert!(!d_clipped.text.contains("[User Goal]"));
         assert!(!d_clipped.text.contains("TURN_2_ADD_DARK_MODE"));
         assert_eq!(d_clipped.goal_recovered, Some(false));
+
+        // 4. When user_turn_steps is empty (legacy/unpopulated step-to-turn mapping), omit [User Goal]
+        //    cleanly instead of misattributing any USER_INPUT in window!
+        let mut st_empty_turns = st.clone();
+        st_empty_turns.user_turn_steps.clear();
+        let d_empty = build_structured_digest(
+            &tr,
+            &st_empty_turns,
+            hist_target,
+            &[],
+            DIGEST_MAX_BYTES,
+            &cfg,
+        );
+        assert!(!d_empty.text.contains("[User Goal]"));
+        assert_eq!(d_empty.goal_recovered, Some(false));
     }
 
     #[test]
@@ -3567,21 +3609,25 @@ mod tests {
             r#"{"step_index":15,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"npm test\""}}]}"#.to_string(),
             r#"{"step_index":16,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: conv/task-16"}"#.to_string(),
             r#"{"step_index":17,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=conv/task-16 content=Task finished with result: Exit code: 2\nFAIL suite.test.ts"}"#.to_string(),
-            // Cmd 4: still running before before_offset (its completion arrives AFTER before_offset!)
+            // Cmd 4: still running before before_offset (receives a NotificationTimeoutSeconds
+            //        "still running" progress SYSTEM_MESSAGE AND an ambiguous heartbeat message
+            //        before before_offset; actual completion arrives AFTER before_offset!)
             r#"{"step_index":18,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"cargo bench\""}}]}"#.to_string(),
             r#"{"step_index":19,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: conv/task-19"}"#.to_string(),
+            r#"{"step_index":20,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=conv/task-19 content=Background command is still running after 600s: cargo bench"}"#.to_string(),
+            r#"{"step_index":21,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=conv/task-19 content=Progress update: 40% benchmarks processed"}"#.to_string(),
             // Cmd 5 + Edit 5: emitted before before_offset, results sit AFTER before_offset!
             // -> Edit 5 MUST stay [attempted] (NEVER "modified"!), Cmd 5 MUST stay [unknown]!
-            r#"{"step_index":20,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/pending_edit.rs\""}},{"name":"run_command","args":{"CommandLine":"\"cargo clippy\""}}]}"#.to_string(),
+            r#"{"step_index":22,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/pending_edit.rs\""}},{"name":"run_command","args":{"CommandLine":"\"cargo clippy\""}}]}"#.to_string(),
         ];
         let before_prefix = format!("{}\n", lines.join("\n"));
         // Post-horizon rows AFTER before_offset (must NEVER be peeked!)
         let after_horizon = concat!(
-            r#"{"step_index":21,"source":"MODEL","type":"GENERIC","status":"DONE","content":"pending edit succeeded later"}"#,
+            r#"{"step_index":23,"source":"MODEL","type":"GENERIC","status":"DONE","content":"pending edit succeeded later"}"#,
             "\n",
-            r#"{"step_index":22,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Command exited with code 0"}"#,
+            r#"{"step_index":24,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Command exited with code 0"}"#,
             "\n",
-            r#"{"step_index":23,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=conv/task-19 content=Task finished with result: Exit code: 0"}"#,
+            r#"{"step_index":25,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=conv/task-19 content=Task finished with result: Exit code: 0"}"#,
             "\n",
         );
         fs::write(&tr, format!("{before_prefix}{after_horizon}")).unwrap();
@@ -3603,7 +3649,7 @@ mod tests {
             DigestTarget {
                 target_turn_seq: 1,
                 before_offset: before_prefix.len() as u64,
-                batch_first_step: Some(21),
+                batch_first_step: Some(23),
                 batch_contains_user_input: false,
                 is_historical_final: false,
             },
@@ -3663,6 +3709,39 @@ mod tests {
         assert!(
             ledger.contains("`cargo clippy` [unknown]"),
             "command result AFTER before_offset MUST stay [unknown]:\n{ledger}"
+        );
+
+        // Once before_offset includes the actual completion SYSTEM_MESSAGE (step 25), `cargo bench`
+        // transitions from [running] -> [succeeded]!
+        let full_len = (before_prefix.len() + after_horizon.len()) as u64;
+        let st_after = State {
+            human_turn_seq: 1,
+            user_turn_steps: vec![0],
+            review_cursor: ReviewCursor {
+                byte_offset: full_len,
+                line_no: lines.len() as u64 + 3,
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+        let d_after = build_structured_digest(
+            &tr,
+            &st_after,
+            DigestTarget {
+                target_turn_seq: 1,
+                before_offset: full_len,
+                batch_first_step: Some(26),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            &[],
+            DIGEST_MAX_BYTES,
+            &cfg,
+        );
+        assert!(
+            d_after.text.contains("`cargo bench` [succeeded]"),
+            "completed bg task must transition to [succeeded]:\n{}",
+            d_after.text
         );
     }
 

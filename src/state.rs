@@ -1419,11 +1419,12 @@ impl State {
     }
 
     /// Resolve the exact `human_turn_seq` for a live non-control `USER_INPUT` step index using
-    /// `user_turn_steps`. Returns `None` if `user_step_idx` is not tracked (when `user_turn_steps`
-    /// is populated) or if turn counting would underflow (pre-attach tail-seeded turns before
-    /// turn numbering started), preventing mismatched turns from colliding at `0`.
+    /// `user_turn_steps`. Returns `None` if `user_turn_steps` is empty or does not contain
+    /// `user_step_idx` (no proven step-to-turn mapping), or if turn counting would underflow
+    /// (pre-attach tail-seeded turns before turn numbering started), preventing mismatched turns
+    /// from being misattributed or colliding at `0`.
     pub fn exact_turn_seq_for_user_step(&self, user_step_idx: i64) -> Option<u64> {
-        if user_step_idx < 0 {
+        if user_step_idx < 0 || !self.user_turn_steps.contains(&user_step_idx) {
             return None;
         }
         let latest_scanned_turn = if self.pre_counted_user_hash.is_some() {
@@ -1431,9 +1432,6 @@ impl State {
         } else {
             self.human_turn_seq
         };
-        if !self.user_turn_steps.is_empty() && !self.user_turn_steps.contains(&user_step_idx) {
-            return None;
-        }
         let newer_turns = self
             .user_turn_steps
             .iter()
@@ -2513,5 +2511,14 @@ mod tests {
         turn_st.pre_counted_user_hash = Some("abc".into());
         assert_eq!(turn_st.exact_turn_seq_for_user_step(30), Some(0));
         assert_eq!(turn_st.exact_turn_seq_for_user_step(20), None);
+
+        // Empty user_turn_steps (legacy / unpopulated mapping) MUST return None!
+        let empty_turns = State {
+            human_turn_seq: 2,
+            user_turn_steps: Vec::new(),
+            ..State::default()
+        };
+        assert_eq!(empty_turns.exact_turn_seq_for_user_step(0), None);
+        assert_eq!(empty_turns.exact_turn_seq_for_user_step(10), None);
     }
 }
