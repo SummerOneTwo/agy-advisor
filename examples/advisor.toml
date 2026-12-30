@@ -24,6 +24,7 @@ stop_wait_on = "tools"           # "file_edits" | "mutations" | "tools" | "all"
 review_pure_chat = false
 
 include_reasoning = true
+read_file_render = "compact"     # "locator" | "compact" | "full"
 wip_concern = "steer"            # "defer" | "steer"
 show_ui = true                   # show collapsible System Message row in UI (false = hidden)
 

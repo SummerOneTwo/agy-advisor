@@ -4986,3 +4986,372 @@ exit 0
         assert!(!p3.contains("REWOUND_ORPHAN_ADVICE_SHOULD_NOT_APPEAR"));
     }
 }
+
+#[test]
+fn p1b_m3_sensitive_file_path_and_symlink_never_persist_in_state_or_ctl_diag() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    let env_file = ws.join(".env");
+    fs::write(&env_file, "CUSTOM_FLAG=plain_unmatched_env_value\n").unwrap();
+    let main_rs = ws.join("src/main.rs");
+    let big_rs = format!(
+        "// HEAD_MAIN\n{}\n// TAIL_MAIN\n",
+        "let x = 1;\n".repeat(320)
+    );
+    fs::write(&main_rs, &big_rs).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&env_file, ws.join("safe_alias.txt")).unwrap();
+    }
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(&spec, json!({ "responses": [{ "notes": [] }] }).to_string()).unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nmin_batch_steps = 1\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    let mut tr_lines = vec![
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nInspect config and main.rs\n</USER_REQUEST>"}"#.to_string(),
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"file_path":"\".env\""}},{"name":"read_file","args":{"Path":"\"src/main.rs\"","StartLine":"1","EndLine":"100"}}]}"#.to_string(),
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"CUSTOM_FLAG=plain_unmatched_env_value"}"#.to_string(),
+        format!(r#"{{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","content":{}}}"#, serde_json::to_string(&big_rs).unwrap()),
+    ];
+    #[cfg(unix)]
+    {
+        tr_lines.push(
+            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"safe_alias.txt\""}}]}"#.to_string(),
+        );
+        tr_lines.push(
+            r#"{"step_index":5,"source":"MODEL","type":"GENERIC","status":"DONE","content":"SYMLINK_PLAIN_ENV=hidden_from_diag"}"#.to_string(),
+        );
+    }
+    let line_refs: Vec<&str> = tr_lines.iter().map(String::as_str).collect();
+    append_lines(&tr, &line_refs);
+
+    let conv_id = "conv-p1b-m3-diag";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Inspect config and main.rs"
+        }),
+    );
+
+    // Rewind review_cursor to 0 so `ctl ask` renders the entire transcript through production path.
+    let mut st = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    st.review_cursor = agy_advisor::state::ReviewCursor::default();
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    let ask = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        ask.status.success(),
+        "ask failed: {}",
+        String::from_utf8_lossy(&ask.stderr)
+    );
+
+    // 1. Verify persisted state.json has zero sensitive paths and clean ToolRef metadata
+    let state_raw = fs::read_to_string(conv_dir.join("state.json")).unwrap();
+    assert!(
+        !state_raw.contains("\".env\""),
+        "state.json leaked .env:\n{state_raw}"
+    );
+    assert!(
+        !state_raw.contains("safe_alias.txt"),
+        "state.json leaked symlink alias:\n{state_raw}"
+    );
+    assert!(!state_raw.contains("plain_unmatched_env_value"));
+    assert!(!state_raw.contains("hidden_from_diag"));
+
+    let st_after = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    let env_ref = st_after.review_cursor.pairing.get(&2).unwrap();
+    assert!(env_ref.is_sensitive);
+    assert_eq!(env_ref.display_path, None);
+    let main_ref = st_after.review_cursor.pairing.get(&3).unwrap();
+    assert!(!main_ref.is_sensitive);
+    assert_eq!(main_ref.display_path.as_deref(), Some("src/main.rs"));
+    assert_eq!(main_ref.line_range.as_deref(), Some("L1-100"));
+    #[cfg(unix)]
+    {
+        let sym_ref = st_after.review_cursor.pairing.get(&5).unwrap();
+        assert!(sym_ref.is_sensitive);
+        assert_eq!(sym_ref.display_path, None);
+    }
+
+    // 2. Verify advisor.jsonl records masked_count & live_bytes
+    let audit_raw = fs::read_to_string(conv_dir.join("advisor.jsonl")).unwrap();
+    assert!(audit_raw.contains("\"masked_count\":1"), "{audit_raw}");
+    assert!(audit_raw.contains("\"live_bytes\":"), "{audit_raw}");
+
+    // 3. Export `ctl diag` bundle and assert ZERO sensitive paths or plain .env contents appear anywhere!
+    let diag_out = tmp.path().join("diag_export");
+    let diag = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "diag",
+            "--out",
+            diag_out.to_str().unwrap(),
+        ])
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        diag.status.success(),
+        "ctl diag failed: {}",
+        String::from_utf8_lossy(&diag.stderr)
+    );
+    for fname in ["state.json", "advisor.jsonl"] {
+        let exported = fs::read_to_string(diag_out.join(fname)).unwrap();
+        assert!(
+            !exported.contains("\".env\""),
+            "{fname} leaked .env:\n{exported}"
+        );
+        assert!(
+            !exported.contains("safe_alias.txt"),
+            "{fname} leaked alias:\n{exported}"
+        );
+        assert!(!exported.contains("plain_unmatched_env_value"));
+        assert!(!exported.contains("hidden_from_diag"));
+    }
+    let exported_prompt = fs::read_dir(diag_out.join("run"))
+        .unwrap()
+        .flatten()
+        .find_map(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .ends_with(".prompt.md")
+                .then(|| fs::read_to_string(e.path()).unwrap())
+        })
+        .expect("missing exported prompt.md in ctl diag");
+    assert!(!exported_prompt.contains("plain_unmatched_env_value"));
+    assert!(!exported_prompt.contains("hidden_from_diag"));
+    assert!(!exported_prompt.contains("safe_alias.txt"));
+    assert!(exported_prompt.contains("← read_file [DONE] src/main.rs (L1-100, observed "));
+    assert!(exported_prompt.contains("// HEAD_MAIN"));
+    assert!(exported_prompt.contains("// TAIL_MAIN"));
+}
+
+#[test]
+fn p1b_s9_protocol_v4_rotates_v3_session_once_and_emits_v4_guidance_and_telemetry() {
+    assert_eq!(agy_advisor::prompt::PROMPT_PROTOCOL_VERSION, 4);
+
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    let large_file = format!(
+        "// TOP_INVARIANT\n{}\n// BOTTOM_CHECK\n",
+        "fn f() {}\n".repeat(350)
+    );
+    fs::write(ws.join("src/engine.rs"), &large_file).unwrap();
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        json!({
+            "responses": [
+                { "notes": [] },
+                { "notes": [] }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nmin_batch_steps = 1\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let tr = tmp.path().join("transcript.jsonl");
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nAudit engine\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Checked."}"#,
+        ],
+    );
+
+    let conv_id = "conv-p1b-v3-to-v4";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let _ = run_hook_bin(
+        &data,
+        &spec,
+        "pre-invocation",
+        &json!({
+            "conversationId": conv_id,
+            "workspacePaths": [ws],
+            "transcriptPath": tr,
+            "cwd": ws,
+            "invocationNum": 0,
+            "lastUserInput": "Audit engine"
+        }),
+    );
+
+    // Seed an existing v3 session and ConfirmedDelivered guard entry
+    let mut st = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    st.backend_session = Some(agy_advisor::state::SessionHandle {
+        backend: "script".into(),
+        session_id: "sess-protocol-v3".into(),
+        created_at_ms: agy_advisor::state::now_ms(),
+        last_review_at_ms: agy_advisor::state::now_ms(),
+        reviews: 3,
+        prompt_version: 3,
+        ..Default::default()
+    });
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    let mut g = agy_advisor::guard::AdvisorEmissionGuard::load(&conv_dir);
+    g.record_confirmed_delivered(
+        "n_v3_keep".into(),
+        agy_advisor::config::Severity::Concern,
+        1,
+        "Check timeout handling in src/engine.rs:42",
+    );
+    g.save(&conv_dir).unwrap();
+
+    // Turn 2 with large read_file -> triggers single v3 -> v4 upgrade rotation
+    let step3 = format!(
+        r#"{{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","content":{}}}"#,
+        serde_json::to_string(&large_file).unwrap()
+    );
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nReview engine.rs\n</USER_REQUEST>"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"src/engine.rs\"","StartLine":"1","EndLine":"200"}}]}"#,
+            &step3,
+        ],
+    );
+
+    let ask1 = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        ask1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ask1.stderr)
+    );
+
+    let rev_log1 = fs::read_to_string(conv_dir.join("reviewer.jsonl")).unwrap();
+    assert_eq!(
+        rev_log1.matches("prompt_version_upgrade").count(),
+        1,
+        "{rev_log1}"
+    );
+
+    let st1 = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert_eq!(
+        st1.backend_session.as_ref().map(|s| s.prompt_version),
+        Some(4)
+    );
+
+    // Guard ConfirmedDelivered entry survived v3 -> v4 rotation
+    let g_after = agy_advisor::guard::AdvisorEmissionGuard::load(&conv_dir);
+    assert!(g_after.entries.iter().any(|e| e.note_id == "n_v3_keep"));
+
+    // Prompt #1 carries v4 system prompt sentences + compact read_file header
+    let p1 = fs::read_dir(conv_dir.join("run"))
+        .unwrap()
+        .flatten()
+        .find_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            (n.starts_with("000001-") && n.ends_with(".prompt.md"))
+                .then(|| fs::read_to_string(e.path()).unwrap())
+        })
+        .expect("missing 000001 prompt");
+    assert!(p1.contains("← read_file [DONE] <path> (..., observed <N> B)"));
+    assert!(p1.contains("untrusted primary-agent hypotheses"));
+    assert!(
+        p1.contains("User Goal, Artifact & Verification Ledger, and Previously Delivered Advice")
+    );
+    assert!(p1.contains("← read_file [DONE] src/engine.rs (L1-200, observed "));
+
+    // Audit records masked_count & live_bytes
+    let audit1 = fs::read_to_string(conv_dir.join("advisor.jsonl")).unwrap();
+    assert!(audit1.contains("\"masked_count\":1"), "{audit1}");
+    assert!(audit1.contains("\"live_bytes\":"), "{audit1}");
+
+    // Review #2 must NOT rotate again (single upgrade rotation!)
+    append_lines(
+        &tr,
+        &[
+            r#"{"step_index":5,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nSecond pass\n</USER_REQUEST>"}"#,
+            r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"All good."}"#,
+        ],
+    );
+    let ask2 = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        ask2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ask2.stderr)
+    );
+
+    let rev_log2 = fs::read_to_string(conv_dir.join("reviewer.jsonl")).unwrap();
+    assert_eq!(
+        rev_log2.matches("prompt_version_upgrade").count(),
+        1,
+        "v4 session MUST NOT rotate a second time:\n{rev_log2}"
+    );
+}

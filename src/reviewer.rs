@@ -707,13 +707,15 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                 }
             }
 
-            let mut batch = transcript::read_batch_with_ceiling(
+            let ws_opt = (!snap.workspace_root.is_empty()).then_some(ws_root.as_path());
+            let mut batch = transcript::read_batch_with_ceiling_in_workspace(
                 &snap.review_cursor,
                 &snap.dead_ranges,
                 &transcript_path,
                 cfg,
                 read_end_cap,
                 None,
+                ws_opt,
             )?;
             let resolved_turn = if let Some(ft) = target_final {
                 if !batch.capped_mid_stream && batch.end_offset == ft.through_byte_offset {
@@ -980,13 +982,16 @@ pub fn run_on_demand_review(
                 }
                 let backend = create_backend(snap.active_backend_id(cfg))?;
                 let cap = snap.meta.byte_offset.min(ft.through_byte_offset);
-                let mut batch = transcript::read_batch_with_ceiling(
+                let ws_opt =
+                    (!snap.workspace_root.is_empty()).then_some(host_env.workspace_root.as_path());
+                let mut batch = transcript::read_batch_with_ceiling_in_workspace(
                     &snap.review_cursor,
                     &snap.dead_ranges,
                     &transcript_path,
                     cfg,
                     Some(cap),
                     None,
+                    ws_opt,
                 )?;
                 batch.source_turn =
                     if !batch.capped_mid_stream && batch.end_offset == ft.through_byte_offset {
@@ -1038,13 +1043,16 @@ pub fn run_on_demand_review(
             // No blocking automatic FinalTarget remains: run manual review up to meta.byte_offset.
             let backend = create_backend(snap.active_backend_id(cfg))?;
             let transcript_path = PathBuf::from(&snap.transcript_path);
-            let mut batch = transcript::read_batch_with_ceiling(
+            let ws_opt =
+                (!snap.workspace_root.is_empty()).then_some(host_env.workspace_root.as_path());
+            let mut batch = transcript::read_batch_with_ceiling_in_workspace(
                 &snap.review_cursor,
                 &snap.dead_ranges,
                 &transcript_path,
                 cfg,
                 Some(snap.meta.byte_offset),
                 None,
+                ws_opt,
             )?;
             let resolved_turn = snap.resolve_batch_turn_seq(batch.max_step, batch.last_user_step);
             batch.source_turn = resolved_turn;
@@ -1758,6 +1766,8 @@ fn execute_single_review_returning_audit(
             error: None,
             digest_bytes: None,
             goal_recovered: None,
+            masked_count: None,
+            live_bytes: None,
             metrology: ReviewMetrology::default(),
         });
     };
@@ -2181,6 +2191,8 @@ fn apply_outcome(
             error: None,
             digest_bytes,
             goal_recovered,
+            masked_count: Some(batch.masked_count),
+            live_bytes: Some(batch.rendered_text.len()),
             metrology: ReviewMetrology {
                 effective_token_limit: Some(effective_token_limit),
                 session_reviews: prep.session_before.as_ref().map(|s| s.reviews),
@@ -3080,6 +3092,7 @@ mod tests {
             source_turn: 1,
             last_user_step: None,
             meaningful_steps: 2,
+            masked_count: 0,
             skipped_dead_bytes: 0,
             skipped_control_or_meta_steps: 0,
             parse_errors: 0,
@@ -3617,6 +3630,7 @@ mod tests {
             source_turn: 2,
             last_user_step: None,
             meaningful_steps: 2,
+            masked_count: 0,
             skipped_dead_bytes: 0,
             skipped_control_or_meta_steps: 0,
             parse_errors: 0,

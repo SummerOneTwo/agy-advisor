@@ -13,6 +13,9 @@ use crate::config::{Config, Severity, create_private_file, ensure_private_dir, o
 pub const PAUSE_DURATION_MS: u64 = 30 * 60 * 1000;
 pub const MAX_STEP_OFFSETS: usize = 2000;
 pub const MAX_PENDING_ASYNC_HANDLES: usize = 32;
+pub const MAX_TURN_MODIFIED_PATHS: usize = 128;
+pub const TOOL_REF_DISPLAY_PATH_MAX_BYTES: usize = 160;
+pub const TOOL_REF_LINE_RANGE_MAX_BYTES: usize = 24;
 /// Unified digest history lookback and dead-range retention window (256 KiB).
 pub const DIGEST_HISTORY_WINDOW_BYTES: u64 = 256 * 1024;
 /// Pre-P1-A legacy dead-range retention window (`6 * 16_384` = 96 KiB).
@@ -297,6 +300,10 @@ pub struct ToolRef {
     pub summary: String,
     pub is_sensitive: bool,
     pub is_daemon: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_range: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub async_kind: Option<AsyncToolKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -324,6 +331,10 @@ pub struct ReviewCursor {
     pub pending_async: BTreeMap<String, AsyncHandle>,
     /// Set conservatively if more than `MAX_PENDING_ASYNC_HANDLES` concurrent async handles open.
     pub async_overflow: bool,
+    /// Non-sensitive paths edited within the current human turn (cleared on new `USER_INPUT`),
+    /// used to disable `Locator` masking for files modified in the same turn across batches.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub turn_modified_paths: BTreeSet<String>,
 }
 
 impl Default for ReviewCursor {
@@ -338,11 +349,23 @@ impl Default for ReviewCursor {
             current_turn_seq: 0,
             pending_async: BTreeMap::new(),
             async_overflow: false,
+            turn_modified_paths: BTreeSet::new(),
         }
     }
 }
 
 impl ReviewCursor {
+    pub fn record_turn_modified_path(&mut self, path: String) {
+        if path.is_empty() {
+            return;
+        }
+        if self.turn_modified_paths.contains(&path)
+            || self.turn_modified_paths.len() < MAX_TURN_MODIFIED_PATHS
+        {
+            self.turn_modified_paths.insert(path);
+        }
+    }
+
     pub fn has_open_async(&self) -> bool {
         self.async_overflow || !self.pending_async.is_empty()
     }
@@ -2520,5 +2543,41 @@ mod tests {
         };
         assert_eq!(empty_turns.exact_turn_seq_for_user_step(0), None);
         assert_eq!(empty_turns.exact_turn_seq_for_user_step(10), None);
+    }
+
+    #[test]
+    fn tool_ref_and_cursor_legacy_json_compat_and_optional_field_omission() {
+        let legacy_ref =
+            r#"{"name":"read_file","summary":"src/lib.rs","is_sensitive":false,"is_daemon":false}"#;
+        let parsed: ToolRef = serde_json::from_str(legacy_ref).unwrap();
+        assert_eq!(parsed.display_path, None);
+        assert_eq!(parsed.line_range, None);
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized.contains("display_path"));
+        assert!(!serialized.contains("line_range"));
+
+        let modern = ToolRef {
+            name: "read_file".into(),
+            summary: "src/lib.rs".into(),
+            is_sensitive: false,
+            is_daemon: false,
+            display_path: Some("src/lib.rs".into()),
+            line_range: Some("L1-200".into()),
+            ..ToolRef::default()
+        };
+        let encoded = serde_json::to_string(&modern).unwrap();
+        assert!(encoded.contains("\"display_path\":\"src/lib.rs\""));
+        assert!(encoded.contains("\"line_range\":\"L1-200\""));
+        let decoded: ToolRef = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, modern);
+
+        let legacy_cursor = r#"{"byte_offset":42,"line_no":3,"max_reviewed_step":2}"#;
+        let parsed_cur: ReviewCursor = serde_json::from_str(legacy_cursor).unwrap();
+        assert!(parsed_cur.turn_modified_paths.is_empty());
+        assert!(
+            !serde_json::to_string(&parsed_cur)
+                .unwrap()
+                .contains("turn_modified_paths")
+        );
     }
 }

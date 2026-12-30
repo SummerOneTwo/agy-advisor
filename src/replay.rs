@@ -44,6 +44,7 @@ fn collect_replay_batches(
     transcript_path: &Path,
     cfg: &Config,
     step_range: Option<StepRange>,
+    workspace_root: Option<&Path>,
     summary: &mut ReplaySummary,
 ) -> Result<(State, Vec<RenderedReplayBatch>), String> {
     let tmp_root =
@@ -68,12 +69,14 @@ fn collect_replay_batches(
     let mut rendered_batches = Vec::new();
     let mut cursor = st.review_cursor.clone();
     loop {
-        let batch = transcript::read_batch_filtered(
+        let batch = transcript::read_batch_with_ceiling_in_workspace(
             &cursor,
             &st.dead_ranges,
             transcript_path,
             cfg,
+            None,
             step_range,
+            workspace_root,
         )?;
         let advanced = batch.end_offset > cursor.byte_offset;
         if batch.meaningful_steps > 0 {
@@ -108,7 +111,7 @@ pub fn dry_render_single_transcript(
     cfg: &Config,
     summary: &mut ReplaySummary,
 ) -> Result<Vec<String>, String> {
-    let (_, batches) = collect_replay_batches(transcript_path, cfg, None, summary)?;
+    let (_, batches) = collect_replay_batches(transcript_path, cfg, None, None, summary)?;
     Ok(batches.into_iter().map(|b| b.batch.rendered_text).collect())
 }
 
@@ -187,7 +190,13 @@ pub fn run_replay(
 
     if dry_render {
         let mut sum = ReplaySummary::default();
-        let (_, batches) = collect_replay_batches(tr_path, cfg, parsed_range, &mut sum)?;
+        let (_, batches) = collect_replay_batches(
+            tr_path,
+            cfg,
+            parsed_range,
+            borrowed_workspace.as_deref(),
+            &mut sum,
+        )?;
         println!(
             "Dry-render {} ({} lines, {} rewinds, {} batches, {} meaningful steps):",
             tr_path.display(),
@@ -257,7 +266,13 @@ pub fn run_replay(
     let resolved = model::resolve_for_backend(backend.as_ref(), &host_env, &loaded_cfg, &st);
 
     let mut sum = ReplaySummary::default();
-    let (synced_st, batches) = collect_replay_batches(tr_path, &eval_cfg, parsed_range, &mut sum)?;
+    let (synced_st, batches) = collect_replay_batches(
+        tr_path,
+        &eval_cfg,
+        parsed_range,
+        borrowed_workspace.as_deref(),
+        &mut sum,
+    )?;
     if batches.is_empty()
         && let Some(r) = parsed_range
     {
@@ -361,4 +376,48 @@ pub fn run_replay(
         total_out
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ReadFileRenderMode;
+    use tempfile::TempDir;
+
+    #[test]
+    fn transcript_only_replay_with_none_workspace_never_emits_locator() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        let real_file = ws.join("src/app.rs");
+        let body = format!("REPLAY_HEAD_{}_REPLAY_TAIL", "r".repeat(3200));
+        fs::write(&real_file, &body).unwrap();
+
+        let tr = tmp.path().join("transcript.jsonl");
+        let path_arg = serde_json::to_string(&real_file.to_string_lossy()).unwrap();
+        let line0 = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nInspect app\n</USER_REQUEST>"}"#;
+        let line1 = format!(
+            r#"{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"read_file","args":{{"Path":{}}}}}]}}"#,
+            serde_json::to_string(&path_arg).unwrap()
+        );
+        let line2 = format!(
+            r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":{}}}"#,
+            serde_json::to_string(&body).unwrap()
+        );
+        fs::write(&tr, format!("{line0}\n{line1}\n{line2}\n")).unwrap();
+
+        let cfg = Config {
+            read_file_render: ReadFileRenderMode::Locator,
+            ..Config::default()
+        };
+        let mut sum = ReplaySummary::default();
+        let rendered = dry_render_single_transcript(&tr, &cfg, &mut sum).unwrap();
+        let combined = rendered.join("\n");
+        assert!(
+            !combined.contains("content omitted"),
+            "transcript-only replay (workspace_root=None) MUST NEVER emit Locator:\n{combined}"
+        );
+        assert!(combined.contains("REPLAY_HEAD_"));
+        assert!(combined.contains("_REPLAY_TAIL"));
+    }
 }

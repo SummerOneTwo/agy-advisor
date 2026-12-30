@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
-use std::fs::File;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use globset::GlobSet;
@@ -9,14 +9,22 @@ use regex::Regex;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::config::Config;
+use crate::config::{Config, ReadFileRenderMode, strip_windows_verbatim_prefix};
 use crate::safety;
-use crate::state::{AsyncHandle, AsyncToolKind, ToolRef};
+use crate::state::{
+    AsyncHandle, AsyncToolKind, TOOL_REF_DISPLAY_PATH_MAX_BYTES, TOOL_REF_LINE_RANGE_MAX_BYTES,
+    ToolRef,
+};
 
 pub const PRIORITY_ARG_KEYS: &[&str] = &[
     "Path",
     "TargetFile",
     "AbsolutePath",
+    "file_path",
+    "FilePath",
+    "path",
+    "DirectoryPath",
+    "SearchPath",
     "CommandLine",
     "toolSummary",
     "TypeName",
@@ -31,7 +39,20 @@ pub const PATH_ARG_KEYS: &[&str] = &[
     "AbsolutePath",
     "DirectoryPath",
     "SearchPath",
+    "file_path",
+    "FilePath",
+    "path",
 ];
+
+/// Strict allowlist of tools eligible for `Locator` / `Compact` read-file masking (S5).
+/// Directory/search tools (`grep_search`, `find_by_name`, `list_dir`) are intentionally excluded
+/// because their query/filter/snapshot cannot be reproduced from a directory path alone.
+pub const MASKABLE_READ_FILE_TOOLS: &[&str] = &["read_file", "view_file"];
+
+/// Minimum observed output bytes before `Locator` masking activates (S5).
+pub const LOCATOR_MIN_OBSERVED_BYTES: usize = 512;
+pub const COMPACT_HEAD_BYTES: usize = 1024;
+pub const COMPACT_TAIL_BYTES: usize = 600;
 
 /// Tools folded/hidden from transcript rendering (docs/reviewer.md).
 /// Intentionally excludes `ask_question`, `enter_plan_mode`, `exit_plan_mode` so user Q&A
@@ -340,20 +361,522 @@ pub fn decode_arg_string(args: &BTreeMap<String, Value>, key: &str) -> Option<St
     }
 }
 
-pub fn tool_targets_sensitive_path(tc: &RawToolCall, redact_globs: &GlobSet) -> bool {
-    for &key in PATH_ARG_KEYS {
-        if let Some(p) = decode_arg_string(&tc.args, key)
-            && safety::is_sensitive_path(&p, redact_globs)
+fn is_windows_absolute_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if raw.starts_with(r"\\") {
+        return true;
+    }
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn lexically_normalize_slashes(raw: &str) -> String {
+    let norm = raw.trim().replace('\\', "/");
+    if norm.is_empty() {
+        return String::new();
+    }
+    let abs = norm.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in norm.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(&top) = stack.last() {
+                    if top != ".." {
+                        stack.pop();
+                    } else if !abs {
+                        stack.push("..");
+                    }
+                } else if !abs {
+                    stack.push("..");
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    if abs {
+        format!("/{}", stack.join("/"))
+    } else if stack.is_empty() {
+        ".".to_string()
+    } else {
+        stack.join("/")
+    }
+}
+
+fn host_candidate_path(raw: &str, workspace_root: Option<&Path>) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    #[cfg(not(windows))]
+    if is_windows_absolute_path(trimmed) {
+        return None;
+    }
+    if Path::new(trimmed).is_absolute() || is_windows_absolute_path(trimmed) {
+        return Some(PathBuf::from(trimmed));
+    }
+    let ws = workspace_root?;
+    #[cfg(not(windows))]
+    let rel = trimmed.replace('\\', "/");
+    #[cfg(windows)]
+    let rel = trimmed.to_string();
+    Some(ws.join(rel))
+}
+
+/// Run logical, lexically normalized, canonical, and symlink-target sensitive-path checks (M3)
+/// so neither `..` obfuscation nor symlinks to `.env`/keys can bypass redaction.
+pub fn is_sensitive_candidate_path(
+    raw: &str,
+    workspace_root: Option<&Path>,
+    redact_globs: &GlobSet,
+) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if safety::is_sensitive_path(trimmed, redact_globs) {
+        return true;
+    }
+    let lex = lexically_normalize_slashes(trimmed);
+    if !lex.is_empty() && safety::is_sensitive_path(&lex, redact_globs) {
+        return true;
+    }
+    if let Some(cand) = host_candidate_path(trimmed, workspace_root) {
+        if let Ok(canon) = fs::canonicalize(&cand) {
+            let clean = strip_windows_verbatim_prefix(&canon);
+            if safety::is_sensitive_path(&clean.to_string_lossy(), redact_globs) {
+                return true;
+            }
+        } else if let Some(parent) = cand.parent()
+            && let Some(fname) = cand.file_name()
+            && let Ok(canon_parent) = fs::canonicalize(parent)
         {
-            return true;
+            let joined = strip_windows_verbatim_prefix(&canon_parent).join(fname);
+            if safety::is_sensitive_path(&joined.to_string_lossy(), redact_globs) {
+                return true;
+            }
+        }
+        // Also inspect symlink targets (up to 8 hops) so broken/dangling symlinks to `.env`
+        // are still classified as sensitive before any path string is persisted.
+        let mut cur = cand;
+        for _ in 0..8 {
+            match fs::read_link(&cur) {
+                Ok(target) => {
+                    if safety::is_sensitive_path(&target.to_string_lossy(), redact_globs) {
+                        return true;
+                    }
+                    let next = if target.is_absolute() {
+                        target
+                    } else {
+                        cur.parent().map(|p| p.join(&target)).unwrap_or(target)
+                    };
+                    let next_lex = lexically_normalize_slashes(&next.to_string_lossy());
+                    if safety::is_sensitive_path(&next_lex, redact_globs) {
+                        return true;
+                    }
+                    cur = next;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    false
+}
+
+/// Extract ALL candidate decoded paths from a tool call across unified `PATH_ARG_KEYS`
+/// (plus `apply_patch` patch headers when `tc.name == "apply_patch"`).
+pub fn extract_candidate_paths(tc: &RawToolCall) -> Vec<String> {
+    let mut out = Vec::new();
+    for &key in PATH_ARG_KEYS {
+        if let Some(p) = decode_arg_string(&tc.args, key) {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+                out.push(trimmed.to_string());
+            }
         }
     }
     if tc.name == "apply_patch" {
         for p in extract_apply_patch_paths(tc) {
-            if safety::is_sensitive_path(&p, redact_globs) {
-                return true;
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+                out.push(trimmed.to_string());
             }
         }
+    }
+    out
+}
+
+pub fn tool_targets_sensitive_path_in_workspace(
+    tc: &RawToolCall,
+    workspace_root: Option<&Path>,
+    redact_globs: &GlobSet,
+) -> bool {
+    extract_candidate_paths(tc)
+        .iter()
+        .any(|p| is_sensitive_candidate_path(p, workspace_root, redact_globs))
+}
+
+pub fn tool_targets_sensitive_path(tc: &RawToolCall, redact_globs: &GlobSet) -> bool {
+    tool_targets_sensitive_path_in_workspace(tc, None, redact_globs)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ConfinedWorkspaceFile {
+    pub canonical_path: PathBuf,
+    pub rel_path: String,
+}
+
+/// Verify that `raw_path` resolves to an existing, non-sensitive regular file strictly confined
+/// inside `workspace_root` using component-based comparison (never string-prefix matching).
+pub(crate) fn resolve_confined_workspace_file(
+    raw_path: &str,
+    workspace_root: &Path,
+    redact_globs: &GlobSet,
+) -> Option<ConfinedWorkspaceFile> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    if is_sensitive_candidate_path(trimmed, Some(workspace_root), redact_globs) {
+        return None;
+    }
+    #[cfg(not(windows))]
+    if is_windows_absolute_path(trimmed) {
+        return None;
+    }
+
+    let is_abs = Path::new(trimmed).is_absolute() || is_windows_absolute_path(trimmed);
+    let candidate = if is_abs {
+        PathBuf::from(trimmed)
+    } else {
+        #[cfg(not(windows))]
+        let normalized_rel = trimmed.replace('\\', "/");
+        #[cfg(windows)]
+        let normalized_rel = trimmed.to_string();
+
+        let mut depth: i32 = 0;
+        for comp in Path::new(&normalized_rel).components() {
+            match comp {
+                Component::Normal(_) => depth += 1,
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return None;
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        workspace_root.join(&normalized_rel)
+    };
+
+    let canon_ws = strip_windows_verbatim_prefix(&fs::canonicalize(workspace_root).ok()?);
+    let canon_target = strip_windows_verbatim_prefix(&fs::canonicalize(&candidate).ok()?);
+
+    let rel = canon_target.strip_prefix(&canon_ws).ok()?;
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    if safety::is_sensitive_path(&canon_target.to_string_lossy(), redact_globs) {
+        return None;
+    }
+    let meta = fs::metadata(&canon_target).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let rel_path = rel.to_string_lossy().replace('\\', "/");
+    Some(ConfinedWorkspaceFile {
+        canonical_path: canon_target,
+        rel_path,
+    })
+}
+
+fn relativize_if_confined_dir_or_lexical(trimmed: &str, workspace_root: &Path) -> Option<String> {
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    #[cfg(not(windows))]
+    if is_windows_absolute_path(trimmed) {
+        return None;
+    }
+
+    if let Ok(canon_ws_raw) = fs::canonicalize(workspace_root) {
+        let canon_ws = strip_windows_verbatim_prefix(&canon_ws_raw);
+        if let Some(cand) = host_candidate_path(trimmed, Some(workspace_root))
+            && let Ok(canon_cand_raw) = fs::canonicalize(&cand)
+        {
+            let canon_cand = strip_windows_verbatim_prefix(&canon_cand_raw);
+            if let Ok(rel) = canon_cand.strip_prefix(&canon_ws)
+                && !rel.as_os_str().is_empty()
+                && rel.components().all(|c| matches!(c, Component::Normal(_)))
+            {
+                return Some(rel.to_string_lossy().replace('\\', "/"));
+            }
+            // Existing path that resolved OUTSIDE `workspace_root` must NEVER be relativized.
+            return None;
+        }
+
+        // Lexical fallback for non-existent paths (e.g. newly written files or directories)
+        if Path::new(trimmed).is_absolute() {
+            let lex_p = PathBuf::from(lexically_normalize_slashes(trimmed));
+            for root in [&canon_ws, &strip_windows_verbatim_prefix(workspace_root)] {
+                if let Ok(rel) = lex_p.strip_prefix(root)
+                    && !rel.as_os_str().is_empty()
+                    && rel.components().all(|c| matches!(c, Component::Normal(_)))
+                {
+                    return Some(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+            return None;
+        }
+    }
+
+    // Relative path with no `..` escape above workspace root
+    if !Path::new(trimmed).is_absolute() && !is_windows_absolute_path(trimmed) {
+        let normalized_rel = trimmed.replace('\\', "/");
+        let mut depth: i32 = 0;
+        for comp in Path::new(&normalized_rel).components() {
+            match comp {
+                Component::Normal(_) => depth += 1,
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return None;
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        let lex = lexically_normalize_slashes(&normalized_rel);
+        let cleaned = lex.strip_prefix("./").unwrap_or(&lex);
+        if !cleaned.is_empty() && cleaned != "." && !cleaned.starts_with("..") {
+            return Some(cleaned.to_string());
+        }
+    }
+
+    None
+}
+
+fn format_non_sensitive_display_path(
+    raw: &str,
+    workspace_root: Option<&Path>,
+    redact_globs: &GlobSet,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_sensitive_candidate_path(trimmed, workspace_root, redact_globs) {
+        return None;
+    }
+    let chosen = if let Some(ws) = workspace_root {
+        if let Some(confined) = resolve_confined_workspace_file(trimmed, ws, redact_globs) {
+            confined.rel_path
+        } else if let Some(rel) = relativize_if_confined_dir_or_lexical(trimmed, ws) {
+            rel
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+    let scrubbed = safety::scrub(&chosen);
+    if scrubbed.is_empty() || safety::is_sensitive_path(&scrubbed, redact_globs) {
+        return None;
+    }
+    Some(safety::truncate_utf8_strict(
+        &scrubbed,
+        TOOL_REF_DISPLAY_PATH_MAX_BYTES,
+        "...",
+    ))
+}
+
+fn decode_arg_positive_u64(args: &BTreeMap<String, Value>, key: &str) -> Option<u64> {
+    let raw = args.get(key)?;
+    match decode_arg_value(raw) {
+        Value::Number(n) => n.as_u64().filter(|&v| v > 0),
+        Value::String(s) => s.trim().parse::<u64>().ok().filter(|&v| v > 0),
+        _ => None,
+    }
+}
+
+fn extract_tool_line_range(tc: &RawToolCall) -> Option<String> {
+    let start = decode_arg_positive_u64(&tc.args, "StartLine")
+        .or_else(|| decode_arg_positive_u64(&tc.args, "start_line"));
+    let end = decode_arg_positive_u64(&tc.args, "EndLine")
+        .or_else(|| decode_arg_positive_u64(&tc.args, "end_line"));
+    let raw = match (start, end) {
+        (Some(s), Some(e)) => format!("L{s}-{e}"),
+        (Some(s), None) => format!("L{s}-"),
+        (None, Some(e)) => format!("L1-{e}"),
+        (None, None) => return None,
+    };
+    Some(safety::truncate_utf8_strict(
+        &raw,
+        TOOL_REF_LINE_RANGE_MAX_BYTES,
+        "",
+    ))
+}
+
+fn path_str_is_exempt(raw: &str) -> bool {
+    let norm = raw.trim().replace('\\', "/");
+    let comps: Vec<&str> = norm
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    // 1. Spilled tool output files (`/.system_generated/steps/*/output.txt`)
+    for win in comps.windows(2) {
+        if win[0].eq_ignore_ascii_case(".system_generated") && win[1].eq_ignore_ascii_case("steps")
+        {
+            return true;
+        }
+    }
+    // 2. Project rule files under `.agents/rules/`
+    for win in comps.windows(2) {
+        if win[0].eq_ignore_ascii_case(".agents") && win[1].eq_ignore_ascii_case("rules") {
+            return true;
+        }
+    }
+    // 3. Standing rule/watchdog docs by filename
+    if let Some(last) = comps.last()
+        && (last.eq_ignore_ascii_case("AGENTS.md")
+            || last.eq_ignore_ascii_case("GEMINI.md")
+            || last.eq_ignore_ascii_case("WATCHDOG.md"))
+    {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn is_exempt_read_file_path(raw: &str, workspace_root: Option<&Path>) -> bool {
+    if path_str_is_exempt(raw) {
+        return true;
+    }
+    let lex = lexically_normalize_slashes(raw);
+    if path_str_is_exempt(&lex) {
+        return true;
+    }
+    if let Some(cand) = host_candidate_path(raw, workspace_root)
+        && let Ok(canon) = fs::canonicalize(&cand)
+    {
+        let clean = strip_windows_verbatim_prefix(&canon);
+        if path_str_is_exempt(&clean.to_string_lossy()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_maskable_read_file_tool(name: &str) -> bool {
+    MASKABLE_READ_FILE_TOOLS.contains(&name)
+}
+
+pub fn normalize_modified_path_key(raw: &str, workspace_root: Option<&Path>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(ws) = workspace_root
+        && let Ok(canon_ws_raw) = fs::canonicalize(ws)
+    {
+        let canon_ws = strip_windows_verbatim_prefix(&canon_ws_raw);
+        if let Some(cand) = host_candidate_path(trimmed, Some(ws))
+            && let Ok(canon_cand_raw) = fs::canonicalize(&cand)
+        {
+            let canon_cand = strip_windows_verbatim_prefix(&canon_cand_raw);
+            if let Ok(rel) = canon_cand.strip_prefix(&canon_ws)
+                && !rel.as_os_str().is_empty()
+            {
+                return Some(rel.to_string_lossy().replace('\\', "/"));
+            }
+            return Some(canon_cand.to_string_lossy().replace('\\', "/"));
+        }
+        if let Some(rel) = relativize_if_confined_dir_or_lexical(trimmed, ws) {
+            return Some(rel);
+        }
+    }
+    let lex = lexically_normalize_slashes(trimmed);
+    let stripped = lex.strip_prefix("./").unwrap_or(&lex);
+    (!stripped.is_empty()).then(|| stripped.to_string())
+}
+
+fn is_confined_file_modified(
+    display_path: &str,
+    confined: &ConfinedWorkspaceFile,
+    workspace_root: &Path,
+    modified_paths: &BTreeSet<String>,
+) -> bool {
+    if modified_paths.is_empty() {
+        return false;
+    }
+    let canon_str = confined.canonical_path.to_string_lossy().replace('\\', "/");
+    let rel_str = confined.rel_path.as_str();
+    let norm_display = lexically_normalize_slashes(display_path);
+    let norm_display_stripped = norm_display.strip_prefix("./").unwrap_or(&norm_display);
+
+    if modified_paths.contains(rel_str)
+        || modified_paths.contains(&canon_str)
+        || modified_paths.contains(display_path)
+        || modified_paths.contains(norm_display_stripped)
+    {
+        return true;
+    }
+    for entry in modified_paths {
+        if let Some(entry_key) = normalize_modified_path_key(entry, Some(workspace_root))
+            && (entry_key == rel_str
+                || entry_key == canon_str
+                || entry_key == norm_display_stripped)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract non-sensitive normalized paths targeted by any `EXPLICIT_EDIT_TOOLS` call
+/// (including `apply_patch`), for tracking `modified_paths` without ever persisting sensitive paths.
+pub fn extract_non_sensitive_edit_paths(
+    tc: &RawToolCall,
+    workspace_root: Option<&Path>,
+    redact_globs: &GlobSet,
+) -> Vec<String> {
+    if !is_explicit_edit_tool(&tc.name) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for raw in extract_candidate_paths(tc) {
+        if is_sensitive_candidate_path(&raw, workspace_root, redact_globs) {
+            continue;
+        }
+        if let Some(key) = normalize_modified_path_key(&raw, workspace_root) {
+            let scrubbed = safety::scrub(&key);
+            if !scrubbed.is_empty() && !safety::is_sensitive_path(&scrubbed, redact_globs) {
+                let capped =
+                    safety::truncate_utf8_strict(&scrubbed, TOOL_REF_DISPLAY_PATH_MAX_BYTES, "...");
+                if !out.contains(&capped) {
+                    out.push(capped);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn locator_fallback_matches_modified(
+    fb: &LocatorFallback,
+    workspace_root: Option<&Path>,
+    modified_key: &str,
+) -> bool {
+    let canon_str = fb.canonical_path.to_string_lossy().replace('\\', "/");
+    if modified_key == fb.rel_path || modified_key == canon_str {
+        return true;
+    }
+    if let Some(norm) = normalize_modified_path_key(modified_key, workspace_root) {
+        return norm == fb.rel_path || norm == canon_str;
     }
     false
 }
@@ -438,14 +961,7 @@ pub fn extract_apply_patch_paths(tc: &RawToolCall) -> Vec<String> {
         }
     }
 
-    for key in [
-        "Path",
-        "TargetFile",
-        "AbsolutePath",
-        "file_path",
-        "FilePath",
-        "path",
-    ] {
+    for &key in PATH_ARG_KEYS {
         if let Some(p) = decode_arg_string(&tc.args, key) {
             push_unique(&p);
         }
@@ -454,25 +970,29 @@ pub fn extract_apply_patch_paths(tc: &RawToolCall) -> Vec<String> {
 }
 
 /// Extract scrubbed, redaction-aware edit target paths for any `EXPLICIT_EDIT_TOOLS` call
-/// (including `apply_patch`), never exposing paths matching `redact_globs`.
-pub fn extract_edit_targets(tc: &RawToolCall, redact_globs: &GlobSet) -> Vec<String> {
+/// (including `apply_patch`), never exposing paths matching `redact_globs` (logical or canonical).
+pub fn extract_edit_targets_in_workspace(
+    tc: &RawToolCall,
+    workspace_root: Option<&Path>,
+    redact_globs: &GlobSet,
+) -> Vec<String> {
     if !is_explicit_edit_tool(&tc.name) {
         return Vec::new();
     }
     let format_target = |raw: &str| -> String {
         let trimmed = raw.trim();
-        if safety::is_sensitive_path(trimmed, redact_globs) {
+        if is_sensitive_candidate_path(trimmed, workspace_root, redact_globs) {
             "[redacted: sensitive path]".to_string()
         } else {
-            let scrubbed = safety::scrub(trimmed);
-            safety::truncate_utf8_strict(&scrubbed, 160, "...")
+            format_non_sensitive_display_path(trimmed, workspace_root, redact_globs)
+                .unwrap_or_else(|| "[redacted: sensitive path]".to_string())
         }
     };
 
     if tc.name == "apply_patch" {
         let paths = extract_apply_patch_paths(tc);
         if paths.is_empty() {
-            if tool_targets_sensitive_path(tc, redact_globs) {
+            if tool_targets_sensitive_path_in_workspace(tc, workspace_root, redact_globs) {
                 return vec!["[redacted: sensitive path]".to_string()];
             }
             return vec!["<apply_patch target unknown>".to_string()];
@@ -487,26 +1007,8 @@ pub fn extract_edit_targets(tc: &RawToolCall, redact_globs: &GlobSet) -> Vec<Str
         return out;
     }
 
-    let mut candidates = Vec::new();
-    for key in [
-        "Path",
-        "TargetFile",
-        "AbsolutePath",
-        "file_path",
-        "FilePath",
-        "path",
-    ] {
-        if let Some(p) = decode_arg_string(&tc.args, key)
-            && !p.trim().is_empty()
-        {
-            candidates.push(p);
-        }
-    }
-    if tool_targets_sensitive_path(tc, redact_globs)
-        || candidates
-            .iter()
-            .any(|p| safety::is_sensitive_path(p.trim(), redact_globs))
-    {
+    let candidates = extract_candidate_paths(tc);
+    if tool_targets_sensitive_path_in_workspace(tc, workspace_root, redact_globs) {
         return vec!["[redacted: sensitive path]".to_string()];
     }
     if let Some(first) = candidates.into_iter().next() {
@@ -516,12 +1018,22 @@ pub fn extract_edit_targets(tc: &RawToolCall, redact_globs: &GlobSet) -> Vec<Str
     }
 }
 
+/// Extract scrubbed, redaction-aware edit target paths for any `EXPLICIT_EDIT_TOOLS` call
+/// (including `apply_patch`), never exposing paths matching `redact_globs`.
+pub fn extract_edit_targets(tc: &RawToolCall, redact_globs: &GlobSet) -> Vec<String> {
+    extract_edit_targets_in_workspace(tc, None, redact_globs)
+}
+
 /// Extract a single-line scrubbed command summary for `run_command` tool calls.
-pub fn extract_command_line(tc: &RawToolCall, redact_globs: &GlobSet) -> Option<String> {
+pub fn extract_command_line_in_workspace(
+    tc: &RawToolCall,
+    workspace_root: Option<&Path>,
+    redact_globs: &GlobSet,
+) -> Option<String> {
     if tc.name != "run_command" {
         return None;
     }
-    if tool_targets_sensitive_path(tc, redact_globs) {
+    if tool_targets_sensitive_path_in_workspace(tc, workspace_root, redact_globs) {
         return Some("[redacted: sensitive path]".to_string());
     }
     let raw = decode_arg_string(&tc.args, "CommandLine")
@@ -533,6 +1045,10 @@ pub fn extract_command_line(tc: &RawToolCall, redact_globs: &GlobSet) -> Option<
         return None;
     }
     Some(safety::truncate_utf8_strict(&collapsed, 100, "..."))
+}
+
+pub fn extract_command_line(tc: &RawToolCall, redact_globs: &GlobSet) -> Option<String> {
+    extract_command_line_in_workspace(tc, None, redact_globs)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -673,15 +1189,16 @@ pub fn summarize_tool_call(tc: &RawToolCall, is_sensitive: bool) -> String {
     if is_sensitive {
         return "[redacted: sensitive path]".to_string();
     }
-    for key in [
-        "Path",
-        "TargetFile",
-        "AbsolutePath",
-        "CommandLine",
-        "toolSummary",
-        "query",
-        "Url",
-    ] {
+    for &key in PATH_ARG_KEYS {
+        if let Some(s) = decode_arg_string(&tc.args, key) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                let scrubbed = safety::scrub(trimmed);
+                return safety::truncate_utf8(&scrubbed, 80).to_string();
+            }
+        }
+    }
+    for key in ["CommandLine", "toolSummary", "query", "Url"] {
         if let Some(s) = decode_arg_string(&tc.args, key) {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
@@ -900,7 +1417,11 @@ pub(crate) fn strip_generic_timestamp_header(content: &str) -> &str {
     cur.trim_start_matches('\n')
 }
 
-fn render_edit_or_write_tool(tc: &RawToolCall, redact_globs: &GlobSet) -> Option<String> {
+fn render_edit_or_write_tool(
+    tc: &RawToolCall,
+    workspace_root: Option<&Path>,
+    redact_globs: &GlobSet,
+) -> Option<String> {
     let is_edit = matches!(
         tc.name.as_str(),
         "edit_file" | "replace_file_content" | "multi_replace_file_content"
@@ -910,16 +1431,14 @@ fn render_edit_or_write_tool(tc: &RawToolCall, redact_globs: &GlobSet) -> Option
         return None;
     }
 
-    let path = decode_arg_string(&tc.args, "Path")
-        .or_else(|| decode_arg_string(&tc.args, "TargetFile"))
-        .or_else(|| decode_arg_string(&tc.args, "AbsolutePath"))
-        .unwrap_or_else(|| "<unknown>".to_string());
-
-    if safety::is_sensitive_path(&path, redact_globs)
-        || tool_targets_sensitive_path(tc, redact_globs)
-    {
+    if tool_targets_sensitive_path_in_workspace(tc, workspace_root, redact_globs) {
         return Some(format!("  → {} Path=[redacted: sensitive path]\n", tc.name));
     }
+
+    let path = extract_candidate_paths(tc)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "<unknown>".to_string());
 
     let safe_path = safety::scrub(&path);
     let mut out = format!("  → {} Path={}\n", tc.name, safe_path);
@@ -1008,12 +1527,16 @@ fn render_edit_or_write_tool(tc: &RawToolCall, redact_globs: &GlobSet) -> Option
     Some(out)
 }
 
-fn render_generic_tool_call(tc: &RawToolCall, redact_globs: &GlobSet) -> String {
-    if let Some(rendered) = render_edit_or_write_tool(tc, redact_globs) {
+fn render_generic_tool_call(
+    tc: &RawToolCall,
+    workspace_root: Option<&Path>,
+    redact_globs: &GlobSet,
+) -> String {
+    if let Some(rendered) = render_edit_or_write_tool(tc, workspace_root, redact_globs) {
         return rendered;
     }
 
-    if tool_targets_sensitive_path(tc, redact_globs) {
+    if tool_targets_sensitive_path_in_workspace(tc, workspace_root, redact_globs) {
         return format!("  → {} [redacted: sensitive path]\n", tc.name);
     }
 
@@ -1057,30 +1580,68 @@ pub enum AsyncStepEvent {
     CloseOldestTask,
 }
 
+#[derive(Debug, Clone)]
+pub struct LocatorFallback {
+    pub canonical_path: PathBuf,
+    pub rel_path: String,
+    pub fallback_text: String,
+    pub fallback_masked: bool,
+}
+
 pub struct RenderedStep {
     pub text: String,
     pub meaningful: bool,
     pub is_yield_response: bool,
     pub async_events: Vec<AsyncStepEvent>,
     pub pairing_evicted: bool,
+    pub masked: bool,
+    pub locator_fallback: Option<LocatorFallback>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RenderStepOptions {
+#[derive(Debug, Clone, Copy)]
+pub struct RenderOptions<'a> {
+    pub workspace_root: Option<&'a Path>,
+    pub read_file_render: ReadFileRenderMode,
+    pub in_digest: bool,
     pub thinking_max_bytes: usize,
+    pub modified_paths: Option<&'a BTreeSet<String>>,
 }
 
-impl RenderStepOptions {
-    pub const fn live() -> Self {
+impl<'a> RenderOptions<'a> {
+    pub fn live(workspace_root: Option<&'a Path>, read_file_render: ReadFileRenderMode) -> Self {
         Self {
+            workspace_root,
+            read_file_render,
+            in_digest: false,
             thinking_max_bytes: 2048,
+            modified_paths: None,
         }
     }
 
-    pub const fn digest() -> Self {
+    pub fn digest(
+        workspace_root: Option<&'a Path>,
+        read_file_render: ReadFileRenderMode,
+        modified_paths: Option<&'a BTreeSet<String>>,
+    ) -> Self {
         Self {
+            workspace_root,
+            read_file_render,
+            in_digest: true,
             thinking_max_bytes: 512,
+            modified_paths,
         }
+    }
+
+    pub fn with_modified_paths(mut self, modified_paths: Option<&'a BTreeSet<String>>) -> Self {
+        self.modified_paths = modified_paths;
+        self
+    }
+}
+
+fn format_read_file_meta(line_range: Option<&str>, observed_bytes: usize) -> String {
+    match line_range.filter(|s| !s.is_empty()) {
+        Some(lr) => format!("{lr}, observed {observed_bytes} B"),
+        None => format!("observed {observed_bytes} B"),
     }
 }
 
@@ -1360,7 +1921,7 @@ pub fn render_step(
         full_reader,
         cfg,
         redact_globs,
-        RenderStepOptions::live(),
+        RenderOptions::live(None, cfg.read_file_render),
     )
 }
 
@@ -1373,7 +1934,7 @@ pub fn render_step_with_options(
     full_reader: &mut FullTranscriptReader,
     cfg: &Config,
     redact_globs: &GlobSet,
-    opts: RenderStepOptions,
+    opts: RenderOptions<'_>,
 ) -> RenderedStep {
     let Some(step_idx) = step.valid_step_index() else {
         return RenderedStep {
@@ -1382,6 +1943,8 @@ pub fn render_step_with_options(
             is_yield_response: false,
             async_events: Vec::new(),
             pairing_evicted: false,
+            masked: false,
+            locator_fallback: None,
         };
     };
 
@@ -1403,6 +1966,8 @@ pub fn render_step_with_options(
                 is_yield_response: false,
                 async_events: Vec::new(),
                 pairing_evicted: false,
+                masked: false,
+                locator_fallback: None,
             }
         }
         "PLANNER_RESPONSE" => {
@@ -1413,6 +1978,8 @@ pub fn render_step_with_options(
                     is_yield_response: false,
                     async_events: Vec::new(),
                     pairing_evicted: false,
+                    masked: false,
+                    locator_fallback: None,
                 };
             }
 
@@ -1427,9 +1994,22 @@ pub fn render_step_with_options(
                 .map(|fs| fs.tool_calls.as_slice())
                 .unwrap_or(step.tool_calls.as_slice());
 
-            // Record tool pairings (`s + 1 + i`), propagating sensitive-path and async metadata to GENERIC!
+            // Record tool pairings (`s + 1 + i`), checking ALL candidate paths logically and
+            // canonically BEFORE constructing `ToolRef` so sensitive paths are NEVER persisted (M3).
             for (i, tc) in effective_calls.iter().enumerate() {
-                let is_sensitive = tool_targets_sensitive_path(tc, redact_globs);
+                let candidates = extract_candidate_paths(tc);
+                let is_sensitive = candidates
+                    .iter()
+                    .any(|p| is_sensitive_candidate_path(p, opts.workspace_root, redact_globs));
+                let (display_path, line_range) = if is_sensitive {
+                    (None, None)
+                } else {
+                    let dp = candidates.first().and_then(|p| {
+                        format_non_sensitive_display_path(p, opts.workspace_root, redact_globs)
+                    });
+                    let lr = extract_tool_line_range(tc);
+                    (dp, lr)
+                };
                 let async_kind = classify_async_tool(&tc.name);
                 let is_daemon = matches!(
                     async_kind,
@@ -1459,6 +2039,8 @@ pub fn render_step_with_options(
                         summary: summarize_tool_call(tc, is_sensitive),
                         is_sensitive,
                         is_daemon,
+                        display_path,
+                        line_range,
                         async_kind,
                         async_action,
                         async_target,
@@ -1489,6 +2071,8 @@ pub fn render_step_with_options(
                     is_yield_response: false,
                     async_events: Vec::new(),
                     pairing_evicted,
+                    masked: false,
+                    locator_fallback: None,
                 };
             }
 
@@ -1511,7 +2095,11 @@ pub fn render_step_with_options(
                 if is_render_meta_tool(&tc.name) {
                     out.push_str(&format!("  → {} (meta)\n", tc.name));
                 } else {
-                    out.push_str(&render_generic_tool_call(tc, redact_globs));
+                    out.push_str(&render_generic_tool_call(
+                        tc,
+                        opts.workspace_root,
+                        redact_globs,
+                    ));
                 }
             }
 
@@ -1522,6 +2110,8 @@ pub fn render_step_with_options(
                 is_yield_response: is_yield,
                 async_events: Vec::new(),
                 pairing_evicted,
+                masked: false,
+                locator_fallback: None,
             }
         }
         "GENERIC" => {
@@ -1534,11 +2124,19 @@ pub fn render_step_with_options(
                     is_yield_response: false,
                     async_events: Vec::new(),
                     pairing_evicted: false,
+                    masked: false,
+                    locator_fallback: None,
                 };
             }
-            // Extract async lifecycle events BEFORE any early returns (RUNNING / sensitive path).
+            // Funnel Step 1: Preserve existing async lifecycle event extraction verbatim.
             let async_events = extract_generic_async_events(step, step_idx, tool_ref);
-            if tool_ref.is_some_and(|t| t.is_sensitive) {
+
+            // Funnel Step 2: Sensitive path redaction (including defense-in-depth recheck on
+            // `display_path` in case config globs or symlinks changed after PLANNER_RESPONSE).
+            let path_now_sensitive = tool_ref
+                .and_then(|t| t.display_path.as_deref())
+                .is_some_and(|p| is_sensitive_candidate_path(p, opts.workspace_root, redact_globs));
+            if tool_ref.is_some_and(|t| t.is_sensitive) || path_now_sensitive {
                 return RenderedStep {
                     text: format!(
                         "[step {step_idx}] ← {tool_name} [{}]: [redacted: sensitive path]\n",
@@ -1548,8 +2146,12 @@ pub fn render_step_with_options(
                     is_yield_response: false,
                     async_events,
                     pairing_evicted: false,
+                    masked: false,
+                    locator_fallback: None,
                 };
             }
+
+            // Funnel Step 3a: RUNNING backgrounded tools verbatim.
             if step.status == "RUNNING" {
                 let daemon_note = if tool_ref.is_some_and(|t| t.is_daemon) {
                     "background daemon — stays running"
@@ -1562,8 +2164,11 @@ pub fn render_step_with_options(
                     is_yield_response: false,
                     async_events,
                     pairing_evicted: false,
+                    masked: false,
+                    locator_fallback: None,
                 };
             }
+
             let raw_err = step.error_text();
             let status_tag = if !raw_err.is_empty() {
                 let scrubbed_err = safety::scrub(&raw_err);
@@ -1577,31 +2182,144 @@ pub fn render_step_with_options(
             };
             let stripped = strip_generic_timestamp_header(&step.content);
             let scrubbed = safety::scrub(stripped.trim());
-            let bounded = truncate_tool_output_head_tail(&scrubbed, 2048, 1024);
-            let mut text = if bounded.is_empty() {
+            let full_bounded = truncate_tool_output_head_tail(&scrubbed, 2048, 1024);
+            let mut full_rendered = if full_bounded.is_empty() {
                 format!("[step {step_idx}] ← {tool_name} [{status_tag}]\n")
             } else {
-                format!("[step {step_idx}] ← {tool_name} [{status_tag}]:\n{bounded}\n")
+                format!("[step {step_idx}] ← {tool_name} [{status_tag}]:\n{full_bounded}\n")
             };
             if stripped.contains("Showing binary file of type image/") {
-                text.push_str(
+                full_rendered.push_str(
                     "[image file returned to primary agent; text-only reviewer cannot inspect pixels — do not guess visual content]\n",
                 );
             } else if stripped.contains("Showing binary file of type ") {
-                text.push_str("[binary file output not shown to text-only reviewer]\n");
+                full_rendered.push_str("[binary file output not shown to text-only reviewer]\n");
             }
             if !step.media.is_empty() {
-                text.push_str(&format!(
+                full_rendered.push_str(&format!(
                     "[tool returned {} media item(s) invisible to text-only reviewer]\n",
                     step.media.len()
                 ));
             }
-            RenderedStep {
+
+            let verbatim = |text: String, async_events: Vec<AsyncStepEvent>| RenderedStep {
                 text,
                 meaningful: true,
                 is_yield_response: false,
                 async_events,
                 pairing_evicted: false,
+                masked: false,
+                locator_fallback: None,
+            };
+
+            // Funnel Step 3b: Non-DONE (`ERROR`, `INVALID`, `CANCELED`, etc.) or non-empty error -> verbatim.
+            if step.status != "DONE" || !raw_err.is_empty() {
+                return verbatim(full_rendered, async_events);
+            }
+
+            // Funnel Step 4: Exemptions (NEVER bypassed by `in_digest`!):
+            // binary/media, upstream-truncated, `/.system_generated/steps/`, rule docs
+            // (`AGENTS.md`, `GEMINI.md`, `.agents/rules/`, `WATCHDOG.md`), or unverified/unknown tool
+            // (including legacy `ToolRef` missing `display_path` — NEVER guess from 80 B `summary`!).
+            let is_binary_or_media =
+                !step.media.is_empty() || stripped.contains("Showing binary file of type ");
+            let is_upstream_truncated = !step.truncated_fields.is_empty()
+                || stripped.contains("truncated by the byte limit");
+            let Some(tref) = tool_ref else {
+                return verbatim(full_rendered, async_events);
+            };
+            let Some(display_path) = tref.display_path.as_deref().filter(|p| !p.is_empty()) else {
+                return verbatim(full_rendered, async_events);
+            };
+            if is_binary_or_media
+                || is_upstream_truncated
+                || is_exempt_read_file_path(display_path, opts.workspace_root)
+            {
+                return verbatim(full_rendered, async_events);
+            }
+
+            // Funnel Step 5: Strict allowlist (`read_file` and `view_file` ONLY).
+            if !is_maskable_read_file_tool(&tref.name) || scrubbed.is_empty() {
+                return verbatim(full_rendered, async_events);
+            }
+
+            // Funnel Steps 6, 7 & 8:
+            // - Live `Full`: emit verbatim (`masked = false`).
+            // - Live `Compact`: emit compact (1024+600 B + locator header) ONLY if strictly shorter.
+            // - Live `Locator` or `in_digest`: emit `Locator` ONLY for eligible verified unchanged
+            //   on-disk workspace files (> 512 B observed and shorter than full_rendered), falling
+            //   back to `Compact` (strictly shorter) for non-workspace/modified/deleted/missing files.
+            let want_locator =
+                opts.in_digest || opts.read_file_render == ReadFileRenderMode::Locator;
+            let want_compact = opts.in_digest
+                || matches!(
+                    opts.read_file_render,
+                    ReadFileRenderMode::Compact | ReadFileRenderMode::Locator
+                );
+
+            if !want_compact {
+                return verbatim(full_rendered, async_events);
+            }
+
+            let meta = format_read_file_meta(tref.line_range.as_deref(), scrubbed.len());
+
+            // Precompute Step 7 compact-or-full candidate (used directly in `Compact` mode and as
+            // fallback when `Locator` is disallowed or later invalidated by an in-turn edit).
+            let compact_bounded =
+                truncate_tool_output_head_tail(&scrubbed, COMPACT_HEAD_BYTES, COMPACT_TAIL_BYTES);
+            let compact_candidate = format!(
+                "[step {step_idx}] ← {tool_name} [DONE] {display_path} ({meta}):\n{compact_bounded}\n"
+            );
+            let compact_is_shorter = compact_candidate.len() < full_rendered.len();
+            let (compact_or_full_text, compact_or_full_masked) = if compact_is_shorter {
+                (compact_candidate, true)
+            } else {
+                (full_rendered.clone(), false)
+            };
+
+            if want_locator
+                && scrubbed.len() > LOCATOR_MIN_OBSERVED_BYTES
+                && let Some(ws_root) = opts.workspace_root
+                && let Some(confined) =
+                    resolve_confined_workspace_file(display_path, ws_root, redact_globs)
+                && !opts.modified_paths.is_some_and(|mp| {
+                    is_confined_file_modified(display_path, &confined, ws_root, mp)
+                })
+            {
+                let locator_path = safety::truncate_utf8_strict(
+                    &safety::scrub(&confined.rel_path),
+                    TOOL_REF_DISPLAY_PATH_MAX_BYTES,
+                    "...",
+                );
+                let locator_text = format!(
+                    "[step {step_idx}] ← {tool_name} [DONE] {locator_path} ({meta}) [content omitted — re-read on disk only if needed]\n"
+                );
+                if locator_text.len() < full_rendered.len() {
+                    return RenderedStep {
+                        text: locator_text,
+                        meaningful: true,
+                        is_yield_response: false,
+                        async_events,
+                        pairing_evicted: false,
+                        masked: true,
+                        locator_fallback: Some(LocatorFallback {
+                            canonical_path: confined.canonical_path,
+                            rel_path: confined.rel_path,
+                            fallback_text: compact_or_full_text,
+                            fallback_masked: compact_or_full_masked,
+                        }),
+                    };
+                }
+            }
+
+            RenderedStep {
+                text: compact_or_full_text,
+                meaningful: true,
+                is_yield_response: false,
+                async_events,
+                pairing_evicted: false,
+                masked: compact_or_full_masked,
+                locator_fallback: None,
             }
         }
         "SYSTEM_MESSAGE" => {
@@ -1612,6 +2330,8 @@ pub fn render_step_with_options(
                     is_yield_response: false,
                     async_events: Vec::new(),
                     pairing_evicted: false,
+                    masked: false,
+                    locator_fallback: None,
                 };
             }
             let mut async_events = Vec::new();
@@ -1635,6 +2355,8 @@ pub fn render_step_with_options(
                     is_yield_response: false,
                     async_events,
                     pairing_evicted: false,
+                    masked: false,
+                    locator_fallback: None,
                 };
             }
             let scrubbed = safety::scrub(step.content.trim());
@@ -1645,6 +2367,8 @@ pub fn render_step_with_options(
                 is_yield_response: false,
                 async_events,
                 pairing_evicted: false,
+                masked: false,
+                locator_fallback: None,
             }
         }
         "CHECKPOINT" => {
@@ -1658,6 +2382,8 @@ pub fn render_step_with_options(
                 is_yield_response: false,
                 async_events: Vec::new(),
                 pairing_evicted: false,
+                masked: false,
+                locator_fallback: None,
             }
         }
         "ERROR_MESSAGE" => {
@@ -1669,6 +2395,8 @@ pub fn render_step_with_options(
                 is_yield_response: false,
                 async_events: Vec::new(),
                 pairing_evicted: false,
+                masked: false,
+                locator_fallback: None,
             }
         }
         _ => RenderedStep {
@@ -1677,6 +2405,8 @@ pub fn render_step_with_options(
             is_yield_response: false,
             async_events: Vec::new(),
             pairing_evicted: false,
+            masked: false,
+            locator_fallback: None,
         },
     }
 }
@@ -2080,10 +2810,720 @@ mod tests {
             &mut full_reader,
             &cfg,
             &globs,
-            RenderStepOptions::digest(),
+            RenderOptions::digest(None, cfg.read_file_render, None),
         );
         assert!(live_r.text.contains(&"T".repeat(1500)));
         assert!(digest_r.text.contains(&"T".repeat(512)));
         assert!(!digest_r.text.contains(&"T".repeat(513)));
+    }
+
+    #[test]
+    fn m3_unified_path_arg_keys_and_symlink_redaction_never_persist_sensitive_paths() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        let env_file = ws.join(".env");
+        fs::write(&env_file, "PLAIN_CUSTOM_KEY=plain_value\n").unwrap();
+        let normal_file = ws.join("src/normal.rs");
+        fs::write(&normal_file, "fn ok() {}\n").unwrap();
+
+        let compact = tmp.path().join("transcript.jsonl");
+        let cfg = Config::default();
+        let globs = cfg.build_redact_globset();
+
+        // 1. Every key in PATH_ARG_KEYS (including file_path, FilePath, path, DirectoryPath, SearchPath)
+        //    must trigger sensitive detection, zero persisted display_path, and full redaction.
+        for (i, &key) in PATH_ARG_KEYS.iter().enumerate() {
+            let mut pairing = BTreeMap::new();
+            let mut full_reader = FullTranscriptReader::for_compact_path(&compact);
+            let mut args = BTreeMap::new();
+            args.insert(key.to_string(), Value::String("\".env\"".to_string()));
+            // Mix a benign DirectoryPath alongside a sensitive file_path to verify ANY sensitive candidate wins!
+            if key == "file_path" {
+                args.insert(
+                    "DirectoryPath".to_string(),
+                    Value::String("\"src\"".to_string()),
+                );
+                args.insert("StartLine".to_string(), Value::String("1".to_string()));
+                args.insert("EndLine".to_string(), Value::String("50".to_string()));
+            }
+            let planner = RawStep {
+                step_index: Some(10 + (i as i64) * 2),
+                step_type: "PLANNER_RESPONSE".into(),
+                status: "DONE".into(),
+                tool_calls: vec![RawToolCall {
+                    name: "read_file".into(),
+                    args,
+                }],
+                ..Default::default()
+            };
+            let opts = RenderOptions::live(Some(&ws), ReadFileRenderMode::Locator);
+            let pr = render_step_with_options(
+                &planner,
+                1,
+                None,
+                &mut pairing,
+                &mut full_reader,
+                &cfg,
+                &globs,
+                opts,
+            );
+            assert!(
+                pr.text.contains("[redacted: sensitive path]"),
+                "key {key} must redact call: {}",
+                pr.text
+            );
+            assert!(
+                !pr.text.contains(".env"),
+                "key {key} leaked .env: {}",
+                pr.text
+            );
+
+            let tref = pairing.get(&(11 + (i as i64) * 2)).unwrap();
+            assert!(tref.is_sensitive, "key {key} must mark ToolRef sensitive");
+            assert_eq!(
+                tref.display_path, None,
+                "key {key} must NOT persist display_path"
+            );
+            assert_eq!(
+                tref.line_range, None,
+                "key {key} must NOT persist line_range"
+            );
+            assert_eq!(tref.summary, "[redacted: sensitive path]");
+            let tref_json = serde_json::to_string(tref).unwrap();
+            assert!(
+                !tref_json.contains(".env"),
+                "key {key} leaked into ToolRef JSON: {tref_json}"
+            );
+
+            let generic_step = RawStep {
+                step_index: Some(11 + (i as i64) * 2),
+                step_type: "GENERIC".into(),
+                status: "DONE".into(),
+                content: "PLAIN_CUSTOM_KEY=plain_value\nOTHER=12345".into(),
+                ..Default::default()
+            };
+            let gr = render_step_with_options(
+                &generic_step,
+                2,
+                None,
+                &mut pairing,
+                &mut full_reader,
+                &cfg,
+                &globs,
+                opts,
+            );
+            assert!(!gr.text.contains("PLAIN_CUSTOM_KEY"));
+            assert!(!gr.text.contains("plain_value"));
+            assert!(gr.text.contains("[redacted: sensitive path]"));
+            assert!(!gr.masked);
+        }
+
+        // 2. Logical `..` obfuscation (`/repo/.env/sub/..`) caught even without disk file
+        let obf_tc = RawToolCall {
+            name: "read_file".into(),
+            args: BTreeMap::from([(
+                "file_path".into(),
+                Value::String("\"/repo/.env/sub/..\"".into()),
+            )]),
+        };
+        assert!(tool_targets_sensitive_path(&obf_tc, &globs));
+
+        // 3. Unix symlink to `.env` (both existing and dangling) caught by canonical + read_link check
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let safe_alias = ws.join("safe_alias.txt");
+            symlink(&env_file, &safe_alias).unwrap();
+            let dangling_alias = ws.join("dangling_alias.txt");
+            symlink(ws.join(".env.uncreated"), &dangling_alias).unwrap();
+
+            for rel_or_abs in [
+                "safe_alias.txt".to_string(),
+                safe_alias.to_string_lossy().into_owned(),
+                "dangling_alias.txt".to_string(),
+            ] {
+                let mut pairing = BTreeMap::new();
+                let mut full_reader = FullTranscriptReader::for_compact_path(&compact);
+                let planner = RawStep {
+                    step_index: Some(100),
+                    step_type: "PLANNER_RESPONSE".into(),
+                    status: "DONE".into(),
+                    tool_calls: vec![RawToolCall {
+                        name: "read_file".into(),
+                        args: BTreeMap::from([(
+                            "Path".into(),
+                            Value::String(serde_json::to_string(&rel_or_abs).unwrap()),
+                        )]),
+                    }],
+                    ..Default::default()
+                };
+                let opts = RenderOptions::live(Some(&ws), ReadFileRenderMode::Locator);
+                let pr = render_step_with_options(
+                    &planner,
+                    1,
+                    None,
+                    &mut pairing,
+                    &mut full_reader,
+                    &cfg,
+                    &globs,
+                    opts,
+                );
+                assert!(
+                    pr.text.contains("[redacted: sensitive path]"),
+                    "{}",
+                    pr.text
+                );
+                assert!(!pr.text.contains("safe_alias.txt"));
+                assert!(!pr.text.contains("dangling_alias.txt"));
+
+                let tref = pairing.get(&101).unwrap();
+                assert!(tref.is_sensitive);
+                assert_eq!(tref.display_path, None);
+                let tref_json = serde_json::to_string(tref).unwrap();
+                assert!(!tref_json.contains(".env"));
+                assert!(!tref_json.contains("safe_alias"));
+                assert!(!tref_json.contains("dangling_alias"));
+
+                let generic_step = RawStep {
+                    step_index: Some(101),
+                    step_type: "GENERIC".into(),
+                    status: "DONE".into(),
+                    content: "PLAIN_SYMLINK_ENV_DATA=secret_plain".into(),
+                    ..Default::default()
+                };
+                let gr = render_step_with_options(
+                    &generic_step,
+                    2,
+                    None,
+                    &mut pairing,
+                    &mut full_reader,
+                    &cfg,
+                    &globs,
+                    opts,
+                );
+                assert!(!gr.text.contains("PLAIN_SYMLINK_ENV_DATA"));
+                assert!(gr.text.contains("[redacted: sensitive path]"));
+            }
+        }
+
+        // 4. Non-sensitive ToolRef: workspace-relativized, capped at 160 B, line_range capped at 24 B
+        let deep_name = format!("src/{}.rs", "segment_".repeat(30));
+        let mut pairing = BTreeMap::new();
+        let mut full_reader = FullTranscriptReader::for_compact_path(&compact);
+        let planner = RawStep {
+            step_index: Some(200),
+            step_type: "PLANNER_RESPONSE".into(),
+            status: "DONE".into(),
+            tool_calls: vec![
+                RawToolCall {
+                    name: "read_file".into(),
+                    args: BTreeMap::from([
+                        (
+                            "Path".into(),
+                            Value::String(
+                                serde_json::to_string(&normal_file.to_string_lossy()).unwrap(),
+                            ),
+                        ),
+                        ("StartLine".into(), Value::String("1".into())),
+                        ("EndLine".into(), Value::String("200".into())),
+                    ]),
+                },
+                RawToolCall {
+                    name: "read_file".into(),
+                    args: BTreeMap::from([
+                        (
+                            "Path".into(),
+                            Value::String(serde_json::to_string(&deep_name).unwrap()),
+                        ),
+                        (
+                            "StartLine".into(),
+                            Value::String("123456789012345678".into()),
+                        ),
+                        ("EndLine".into(), Value::String("987654321098765432".into())),
+                    ]),
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = render_step_with_options(
+            &planner,
+            1,
+            None,
+            &mut pairing,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            RenderOptions::live(Some(&ws), ReadFileRenderMode::Compact),
+        );
+        let t1 = pairing.get(&201).unwrap();
+        assert!(!t1.is_sensitive);
+        assert_eq!(t1.display_path.as_deref(), Some("src/normal.rs"));
+        assert_eq!(t1.line_range.as_deref(), Some("L1-200"));
+
+        let t2 = pairing.get(&202).unwrap();
+        assert!(t2.display_path.as_ref().unwrap().len() <= TOOL_REF_DISPLAY_PATH_MAX_BYTES);
+        assert!(t2.line_range.as_ref().unwrap().len() <= TOOL_REF_LINE_RANGE_MAX_BYTES);
+
+        // 5. Legacy ToolRef missing display_path NEVER guesses from truncated summary
+        let mut legacy_pairing = BTreeMap::from([(
+            301i64,
+            ToolRef {
+                name: "read_file".into(),
+                summary: "src/normal.rs".into(),
+                is_sensitive: false,
+                is_daemon: false,
+                display_path: None,
+                line_range: None,
+                ..ToolRef::default()
+            },
+        )]);
+        let gen_legacy = RawStep {
+            step_index: Some(301),
+            step_type: "GENERIC".into(),
+            status: "DONE".into(),
+            content: "L".repeat(3000),
+            ..Default::default()
+        };
+        let gl = render_step_with_options(
+            &gen_legacy,
+            2,
+            None,
+            &mut legacy_pairing,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            RenderOptions::digest(Some(&ws), ReadFileRenderMode::Locator, None),
+        );
+        assert!(
+            !gl.masked,
+            "legacy ToolRef missing display_path must stay verbatim"
+        );
+        assert!(!gl.text.contains("src/normal.rs"));
+        assert!(gl.text.contains(&"L".repeat(2000)));
+    }
+
+    #[test]
+    fn s5_masking_funnel_enforces_exemptions_allowlist_confinement_and_in_digest_parity() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let ws_evil = tmp.path().join("ws-evil");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join(".agents/rules")).unwrap();
+        fs::create_dir_all(&ws_evil).unwrap();
+
+        let big_on_disk = "disk_bytes_padding_".repeat(500); // ~9,500 B on disk
+        let confined_file = ws.join("src/service.rs");
+        fs::write(&confined_file, &big_on_disk).unwrap();
+        let evil_file = ws_evil.join("steal.rs");
+        fs::write(&evil_file, "evil sibling content").unwrap();
+        let agents_md = ws.join("AGENTS.md");
+        fs::write(&agents_md, "RULE_CONTENT").unwrap();
+        let rule_md = ws.join(".agents/rules/security.md");
+        fs::write(&rule_md, "SECURITY_RULE_CONTENT").unwrap();
+        let gemini_md = ws.join("GEMINI.md");
+        fs::write(&gemini_md, "GEMINI_RULE_CONTENT").unwrap();
+        let watchdog_md = ws.join("WATCHDOG.md");
+        fs::write(&watchdog_md, "WATCHDOG_RULE_CONTENT").unwrap();
+
+        #[cfg(unix)]
+        let (escape_symlink, agents_symlink) = {
+            use std::os::unix::fs::symlink;
+            let esc = ws.join("src/escape_link.rs");
+            symlink(&evil_file, &esc).unwrap();
+            let ag = ws.join("src/doc_alias.txt");
+            symlink(&agents_md, &ag).unwrap();
+            (esc, ag)
+        };
+
+        let compact = tmp.path().join("transcript.jsonl");
+        let cfg = Config::default();
+        let globs = cfg.build_redact_globset();
+        let body_3500 = format!("HEAD_MARKER_{}_TAIL_MARKER", "x".repeat(3500));
+
+        let run_tool = |tool: &str,
+                        arg_key: &str,
+                        arg_val: &str,
+                        gen_step: RawStep,
+                        opts: RenderOptions<'_>| {
+            let mut pairing = BTreeMap::new();
+            let mut full_reader = FullTranscriptReader::for_compact_path(&compact);
+            let planner = RawStep {
+                step_index: Some(10),
+                step_type: "PLANNER_RESPONSE".into(),
+                status: "DONE".into(),
+                tool_calls: vec![RawToolCall {
+                    name: tool.into(),
+                    args: BTreeMap::from([
+                        (
+                            arg_key.into(),
+                            Value::String(serde_json::to_string(arg_val).unwrap()),
+                        ),
+                        ("StartLine".into(), Value::String("1".into())),
+                        ("EndLine".into(), Value::String("120".into())),
+                    ]),
+                }],
+                ..Default::default()
+            };
+            let _ = render_step_with_options(
+                &planner,
+                1,
+                None,
+                &mut pairing,
+                &mut full_reader,
+                &cfg,
+                &globs,
+                opts,
+            );
+            render_step_with_options(
+                &gen_step,
+                2,
+                None,
+                &mut pairing,
+                &mut full_reader,
+                &cfg,
+                &globs,
+                opts,
+            )
+        };
+
+        let done_gen = |content: String| RawStep {
+            step_index: Some(11),
+            step_type: "GENERIC".into(),
+            status: "DONE".into(),
+            content,
+            ..Default::default()
+        };
+
+        let live_locator = RenderOptions::live(Some(&ws), ReadFileRenderMode::Locator);
+        let digest_opts = RenderOptions::digest(Some(&ws), ReadFileRenderMode::Compact, None);
+
+        // 1. Eligible confined read_file & view_file -> Locator in BOTH live Locator and in_digest,
+        //    reporting observed output bytes (NOT 9,500 B disk file size!).
+        for (tool, key, opts) in [
+            ("read_file", "Path", live_locator),
+            ("view_file", "AbsolutePath", live_locator),
+            ("read_file", "Path", digest_opts),
+            ("view_file", "AbsolutePath", digest_opts),
+        ] {
+            let r = run_tool(
+                tool,
+                key,
+                &confined_file.to_string_lossy(),
+                done_gen(body_3500.clone()),
+                opts,
+            );
+            assert!(r.masked, "{tool} should be locator-masked: {}", r.text);
+            assert!(r.text.contains("content omitted"), "{}", r.text);
+            assert!(
+                r.text.contains(&format!(
+                    "src/service.rs (L1-120, observed {} B)",
+                    body_3500.len()
+                )),
+                "must show workspace-relative path + observed bytes (never disk size): {}",
+                r.text
+            );
+            assert!(!r.text.contains(&big_on_disk.len().to_string()));
+            assert!(r.locator_fallback.is_some());
+        }
+
+        // 2. Step 3: ERROR / INVALID / CANCELED / non-empty error_text -> verbatim even in digest
+        for (status, err_val) in [
+            ("ERROR", None),
+            ("INVALID", None),
+            ("CANCELED", None),
+            ("DONE", Some(Value::String("partial failure".into()))),
+        ] {
+            let mut g = done_gen(body_3500.clone());
+            g.status = status.into();
+            g.error = err_val;
+            let r = run_tool("read_file", "Path", "src/service.rs", g, digest_opts);
+            assert!(!r.masked, "status={status} must stay verbatim in digest");
+            assert!(r.text.contains("HEAD_MARKER_"));
+            assert!(!r.text.contains("content omitted"));
+        }
+
+        // 3. Step 4 exemptions (checked under BOTH live Locator AND in_digest == true!):
+        //    spilled output.txt, AGENTS.md, GEMINI.md, .agents/rules/*, WATCHDOG.md, upstream-truncated, binary/media
+        let exempt_paths = vec![
+            "/Users/dev/.gemini/antigravity/brain/conv-1/.system_generated/steps/42/output.txt"
+                .to_string(),
+            r"C:\Users\dev\.gemini\brain\c\.system_generated\steps\9\output.txt".to_string(),
+            "AGENTS.md".to_string(),
+            "GEMINI.md".to_string(),
+            ".agents/rules/security.md".to_string(),
+            "WATCHDOG.md".to_string(),
+        ];
+        for path in exempt_paths {
+            for opts in [live_locator, digest_opts] {
+                let r = run_tool(
+                    "read_file",
+                    "Path",
+                    &path,
+                    done_gen(body_3500.clone()),
+                    opts,
+                );
+                assert!(
+                    !r.masked,
+                    "exempt path '{path}' MUST NOT be masked (in_digest={}): {}",
+                    opts.in_digest, r.text
+                );
+                assert!(r.text.contains("HEAD_MARKER_"));
+                assert!(!r.text.contains("content omitted"));
+            }
+        }
+        #[cfg(unix)]
+        {
+            // Symlink inside workspace pointing to AGENTS.md is ALSO exempt!
+            let r = run_tool(
+                "read_file",
+                "Path",
+                &agents_symlink.to_string_lossy(),
+                done_gen(body_3500.clone()),
+                digest_opts,
+            );
+            assert!(
+                !r.masked,
+                "symlink to AGENTS.md must stay exempt: {}",
+                r.text
+            );
+        }
+
+        // Upstream truncated (`truncated_fields` or text marker) -> exempt even in digest
+        let mut g_trunc = done_gen(body_3500.clone());
+        g_trunc.truncated_fields = vec!["content".into()];
+        assert!(!run_tool("read_file", "Path", "src/service.rs", g_trunc, digest_opts).masked);
+        let g_byte_lim = done_gen(format!(
+            "Partial read truncated by the byte limit.\n{body_3500}"
+        ));
+        assert!(
+            !run_tool(
+                "read_file",
+                "Path",
+                "src/service.rs",
+                g_byte_lim,
+                digest_opts
+            )
+            .masked
+        );
+
+        // Media / binary -> exempt even in digest
+        let mut g_media = done_gen(body_3500.clone());
+        g_media.media = vec![Value::String("img".into())];
+        assert!(!run_tool("read_file", "Path", "src/service.rs", g_media, digest_opts).masked);
+        let g_bin = done_gen(format!(
+            "Showing binary file of type image/png\n{body_3500}"
+        ));
+        assert!(!run_tool("read_file", "Path", "src/service.rs", g_bin, digest_opts).masked);
+
+        // 4. Step 5 allowlist: grep_search / find_by_name / list_dir NEVER locator-masked!
+        for (tool, key) in [
+            ("grep_search", "SearchPath"),
+            ("find_by_name", "SearchPath"),
+            ("list_dir", "DirectoryPath"),
+        ] {
+            for opts in [live_locator, digest_opts] {
+                let r = run_tool(tool, key, "src", done_gen(body_3500.clone()), opts);
+                assert!(!r.masked, "{tool} must NEVER be masked: {}", r.text);
+                assert!(!r.text.contains("content omitted"));
+                assert!(r.text.contains("HEAD_MARKER_"));
+            }
+        }
+
+        // 5. Step 6 component-based confinement + missing/deleted/modified/replay(None):
+        //    NONE of these may emit Locator (they fall back to Compact when shorter)!
+        let mut rejected_paths = vec![
+            evil_file.to_string_lossy().into_owned(), // sibling prefix `/ws-evil`!
+            "../ws-evil/steal.rs".to_string(),
+            r"..\ws-evil\steal.rs".to_string(),
+            r"C:\ws\src\service.rs".to_string(),
+            r"\\server\share\service.rs".to_string(),
+            "src/does_not_exist.rs".to_string(),
+            "src".to_string(), // directory, not regular file
+        ];
+        #[cfg(unix)]
+        rejected_paths.push(escape_symlink.to_string_lossy().into_owned());
+
+        for bad_path in rejected_paths {
+            for opts in [live_locator, digest_opts] {
+                let r = run_tool(
+                    "read_file",
+                    "Path",
+                    &bad_path,
+                    done_gen(body_3500.clone()),
+                    opts,
+                );
+                assert!(
+                    !r.text.contains("content omitted"),
+                    "rejected path '{bad_path}' MUST NOT emit Locator (in_digest={}): {}",
+                    opts.in_digest,
+                    r.text
+                );
+                // Falls back to Compact (strictly shorter for 3500 B body)
+                assert!(r.masked, "should fall back to Compact: {}", r.text);
+                assert!(r.text.contains("HEAD_MARKER_"));
+                assert!(r.text.contains("_TAIL_MARKER"));
+            }
+        }
+
+        // Transcript-only replay (`workspace_root = None`) NEVER emits Locator!
+        let replay_none = RenderOptions::live(None, ReadFileRenderMode::Locator);
+        let r_replay = run_tool(
+            "read_file",
+            "Path",
+            &confined_file.to_string_lossy(),
+            done_gen(body_3500.clone()),
+            replay_none,
+        );
+        assert!(!r_replay.text.contains("content omitted"));
+        assert!(r_replay.masked);
+        assert!(r_replay.text.contains("HEAD_MARKER_"));
+
+        // Modified in same turn (`modified_paths`) NEVER emits Locator (falls back to Compact)!
+        let modified = BTreeSet::from(["src/service.rs".to_string()]);
+        let mod_opts = live_locator.with_modified_paths(Some(&modified));
+        let r_mod = run_tool(
+            "read_file",
+            "Path",
+            &confined_file.to_string_lossy(),
+            done_gen(body_3500.clone()),
+            mod_opts,
+        );
+        assert!(!r_mod.text.contains("content omitted"));
+        assert!(r_mod.masked);
+        assert!(r_mod.text.contains("HEAD_MARKER_"));
+    }
+
+    #[test]
+    fn s8_compact_only_when_shorter_around_1624_and_evidence_preservation_fixture() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/service.rs"), "short disk placeholder").unwrap();
+        fs::write(ws.join("AGENTS.md"), "rule doc placeholder").unwrap();
+        let compact = tmp.path().join("transcript.jsonl");
+        let cfg = Config::default();
+        let globs = cfg.build_redact_globset();
+
+        let render_mode = |path: &str, content: &str, mode: ReadFileRenderMode| {
+            let mut pairing = BTreeMap::new();
+            let mut full_reader = FullTranscriptReader::for_compact_path(&compact);
+            let planner = RawStep {
+                step_index: Some(20),
+                step_type: "PLANNER_RESPONSE".into(),
+                status: "DONE".into(),
+                tool_calls: vec![RawToolCall {
+                    name: "read_file".into(),
+                    args: BTreeMap::from([
+                        (
+                            "Path".into(),
+                            Value::String(serde_json::to_string(path).unwrap()),
+                        ),
+                        ("StartLine".into(), Value::String("1".into())),
+                        ("EndLine".into(), Value::String("140".into())),
+                    ]),
+                }],
+                ..Default::default()
+            };
+            let opts = RenderOptions::live(Some(&ws), mode);
+            let _ = render_step_with_options(
+                &planner,
+                1,
+                None,
+                &mut pairing,
+                &mut full_reader,
+                &cfg,
+                &globs,
+                opts,
+            );
+            let generic_step = RawStep {
+                step_index: Some(21),
+                step_type: "GENERIC".into(),
+                status: "DONE".into(),
+                content: content.to_string(),
+                ..Default::default()
+            };
+            render_step_with_options(
+                &generic_step,
+                2,
+                None,
+                &mut pairing,
+                &mut full_reader,
+                &cfg,
+                &globs,
+                opts,
+            )
+        };
+
+        // 1. Sweep sizes around 1,624 B: Compact MUST NEVER exceed Full byte length!
+        for size in [
+            100usize, 512, 1000, 1500, 1600, 1624, 1656, 1700, 1740, 1780, 1820, 1900, 2200, 3100,
+            4500,
+        ] {
+            let payload = "a".repeat(size);
+            let full_r = render_mode("src/service.rs", &payload, ReadFileRenderMode::Full);
+            let compact_r = render_mode("src/service.rs", &payload, ReadFileRenderMode::Compact);
+            assert!(
+                compact_r.text.len() <= full_r.text.len(),
+                "Compact bloated output at size={size}: compact={} > full={}",
+                compact_r.text.len(),
+                full_r.text.len()
+            );
+            if size <= 1740 {
+                assert!(
+                    !compact_r.masked,
+                    "size={size} around 1,624 B must stay full (not bloated by marker+header)"
+                );
+                assert_eq!(compact_r.text, full_r.text);
+            }
+            if size >= 2200 {
+                assert!(
+                    compact_r.masked && compact_r.text.len() < full_r.text.len(),
+                    "size={size} must activate strictly-shorter Compact mode"
+                );
+                assert!(compact_r.text.contains(&format!(
+                    "← read_file [DONE] src/service.rs (L1-140, observed {size} B):"
+                )));
+            }
+        }
+
+        // 2. Sanitized evidence-preservation regression fixture:
+        //    head invariant + elided middle boilerplate + tail defect return path (~4,200 B).
+        let head = "// INVARIANT: verify HMAC signature before mutating session state\npub fn handle_request(req: &Request) -> Result<(), Error> {\n";
+        let middle = "    let _padding_helper = compute_normalized_header_value(req);\n".repeat(55);
+        let tail = "\n    // Final commit path\n    if let Err(_write_err) = persist_record(req) {\n        return Ok(()); // DEFECT: swallows persistence error silently\n    }\n    Ok(())\n}\n";
+        let fixture = format!("{head}{middle}{tail}");
+        assert!(fixture.len() > 3500);
+
+        let full_fix = render_mode("src/service.rs", &fixture, ReadFileRenderMode::Full);
+        let compact_fix = render_mode("src/service.rs", &fixture, ReadFileRenderMode::Compact);
+        assert!(compact_fix.masked);
+        assert!(compact_fix.text.len() < full_fix.text.len());
+        assert!(
+            compact_fix
+                .text
+                .contains("verify HMAC signature before mutating session state")
+        );
+        assert!(
+            compact_fix
+                .text
+                .contains("DEFECT: swallows persistence error silently")
+        );
+        assert!(compact_fix.text.contains("omitted text is UNKNOWN"));
+        assert!(compact_fix.text.contains(&format!(
+            "← read_file [DONE] src/service.rs (L1-140, observed {} B):",
+            fixture.trim().len()
+        )));
+
+        // 3. Rule doc fixture (`AGENTS.md`): critical rule at ~1,500 B offset stays visible because
+        //    rule docs are exempt from Compact 1024+600 B masking (retaining full 2048+1024 B)!
+        let rule_mid = format!(
+            "{}\nCRITICAL_MID_RULE: never bypass workspace sanitization\n{}",
+            "# Project Rules\n".repeat(90), // ~1,440 B
+            "- trailing guideline\n".repeat(120),
+        );
+        let agents_r = render_mode("AGENTS.md", &rule_mid, ReadFileRenderMode::Compact);
+        assert!(!agents_r.masked);
+        assert!(agents_r.text.contains("CRITICAL_MID_RULE"));
     }
 }

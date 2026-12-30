@@ -15,7 +15,7 @@ use crate::transcript::TranscriptBatch;
 
 pub const SYSTEM_PROMPT_TEMPLATE: &str = include_str!("prompts/system.md");
 pub const NOTES_SCHEMA_JSON: &str = include_str!("prompts/notes.schema.json");
-pub const PROMPT_PROTOCOL_VERSION: u32 = 3;
+pub const PROMPT_PROTOCOL_VERSION: u32 = 4;
 
 const GIT_STATUS_CAPTURE_CAP: usize = 16 * 1024;
 
@@ -515,6 +515,12 @@ mod tests {
         assert!(rendered.contains(r#""severity":"nit|concern|blocker""#));
         assert!(rendered.contains("NEVER emit a note announcing or apologizing for a retraction"));
         assert!(rendered.contains("NEVER emit status-confirmation or non-applicable-rule notes"));
+        assert_eq!(PROMPT_PROTOCOL_VERSION, 4);
+        assert!(rendered.contains("← read_file [DONE] <path> (..., observed <N> B)"));
+        assert!(rendered.contains("untrusted primary-agent hypotheses"));
+        assert!(rendered.contains(
+            "User Goal, Artifact & Verification Ledger, and Previously Delivered Advice"
+        ));
     }
 
     fn sample_batch(text: &str) -> TranscriptBatch {
@@ -527,6 +533,7 @@ mod tests {
             source_turn: 1,
             last_user_step: None,
             meaningful_steps: 2,
+            masked_count: 0,
             skipped_dead_bytes: 0,
             skipped_control_or_meta_steps: 0,
             parse_errors: 0,

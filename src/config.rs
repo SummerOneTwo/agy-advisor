@@ -147,6 +147,36 @@ pub enum WipConcern {
     Steer,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReadFileRenderMode {
+    Locator,
+    #[default]
+    Compact,
+    Full,
+}
+
+impl ReadFileRenderMode {
+    /// Strict narrowing rank (`locator` (0) < `compact` (1) < `full` (2)).
+    /// Untrusted workspace overlays may narrow (emit less file content) but NEVER widen.
+    pub fn scope_rank(self) -> u8 {
+        match self {
+            ReadFileRenderMode::Locator => 0,
+            ReadFileRenderMode::Compact => 1,
+            ReadFileRenderMode::Full => 2,
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "locator" => Some(ReadFileRenderMode::Locator),
+            "compact" => Some(ReadFileRenderMode::Compact),
+            "full" => Some(ReadFileRenderMode::Full),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionMode {
@@ -297,6 +327,7 @@ pub struct Config {
     pub stop_wait_on: StopWaitOn,
     pub review_pure_chat: bool,
     pub include_reasoning: bool,
+    pub read_file_render: ReadFileRenderMode,
     pub wip_concern: WipConcern,
     pub show_ui: bool,
     pub rotate_input_tokens: u64,
@@ -331,6 +362,7 @@ impl Default for Config {
             stop_wait_on: StopWaitOn::Tools,
             review_pure_chat: false,
             include_reasoning: true,
+            read_file_render: ReadFileRenderMode::Compact,
             wip_concern: WipConcern::Steer,
             show_ui: true,
             rotate_input_tokens: 64_000,
@@ -400,6 +432,15 @@ fn sanitize_workspace_overlay(
         && tbl.get("include_reasoning").and_then(|v| v.as_bool()) == Some(true)
     {
         tbl.remove("include_reasoning");
+    }
+
+    // Strict narrowing for read_file_render: workspace may narrow (`Full -> Compact/Locator`,
+    // `Compact -> Locator`) but NEVER widen (`Locator -> Compact/Full` or `Compact -> Full`).
+    if let Some(ws_rfr_raw) = tbl.get("read_file_render").and_then(|v| v.as_str())
+        && let Some(ws_rfr) = ReadFileRenderMode::parse_str(ws_rfr_raw)
+        && ws_rfr.scope_rank() > global_cfg.read_file_render.scope_rank()
+    {
+        tbl.remove("read_file_render");
     }
 
     // Prevent untrusted workspace config from raising stop_wait above the user's global wait budget
@@ -702,6 +743,7 @@ stop_wait = "off"                 # "off" | "<n>s" | "strict"
 stop_wait_on = "tools"            # "file_edits" | "mutations" | "tools" | "all"
 review_pure_chat = false
 include_reasoning = true
+read_file_render = "compact"      # "locator" | "compact" | "full"
 wip_concern = "steer"             # "defer" | "steer"
 show_ui = true                    # show collapsible System Message row in UI (false = hidden)
 rotate_input_tokens = 64000
@@ -1599,5 +1641,137 @@ effort = "high"
         assert_eq!(loaded.config.backends.codex.bin, "/opt/trusted/codex");
         assert_eq!(loaded.config.backends.codex.effort, "high");
         assert_eq!(loaded.config.idle_rotate_secs, 1800);
+    }
+
+    #[test]
+    fn s4_read_file_render_mode_defaults_narrowing_and_invalid_global_recovery() {
+        assert_eq!(ReadFileRenderMode::default(), ReadFileRenderMode::Compact);
+        assert_eq!(ReadFileRenderMode::Locator.scope_rank(), 0);
+        assert_eq!(ReadFileRenderMode::Compact.scope_rank(), 1);
+        assert_eq!(ReadFileRenderMode::Full.scope_rank(), 2);
+
+        // Default, template, and examples/advisor.toml all match Compact
+        assert_eq!(
+            Config::default().read_file_render,
+            ReadFileRenderMode::Compact
+        );
+        let tmpl: Config = toml::from_str(Config::default_toml_template()).unwrap();
+        assert_eq!(tmpl.read_file_render, ReadFileRenderMode::Compact);
+        let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/advisor.toml");
+        let example_cfg: Config =
+            toml::from_str(&fs::read_to_string(example_path).unwrap()).unwrap();
+        assert_eq!(example_cfg.read_file_render, ReadFileRenderMode::Compact);
+
+        let data = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join(".agents")).unwrap();
+
+        // Global Locator -> workspace CANNOT widen to Compact or Full
+        fs::write(
+            data.path().join("advisor.toml"),
+            "read_file_render = \"locator\"\n",
+        )
+        .unwrap();
+        for widen in ["compact", "full"] {
+            fs::write(
+                ws.path().join(".agents/advisor.toml"),
+                format!("read_file_render = \"{widen}\"\n"),
+            )
+            .unwrap();
+            let loaded = Config::load(data.path(), Some(ws.path()));
+            assert_eq!(
+                loaded.config.read_file_render,
+                ReadFileRenderMode::Locator,
+                "workspace must not widen Locator -> {widen}"
+            );
+        }
+
+        // Global Compact (default or explicit) -> workspace CANNOT widen to Full, MAY narrow to Locator
+        fs::write(
+            data.path().join("advisor.toml"),
+            "read_file_render = \"compact\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "read_file_render = \"full\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(data.path(), Some(ws.path()))
+                .config
+                .read_file_render,
+            ReadFileRenderMode::Compact
+        );
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "read_file_render = \"locator\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(data.path(), Some(ws.path()))
+                .config
+                .read_file_render,
+            ReadFileRenderMode::Locator
+        );
+
+        // Global Full -> workspace MAY narrow to Compact or Locator
+        fs::write(
+            data.path().join("advisor.toml"),
+            "read_file_render = \"full\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "read_file_render = \"compact\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(data.path(), Some(ws.path()))
+                .config
+                .read_file_render,
+            ReadFileRenderMode::Compact
+        );
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "read_file_render = \"locator\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(data.path(), Some(ws.path()))
+                .config
+                .read_file_render,
+            ReadFileRenderMode::Locator
+        );
+
+        // Invalid global read_file_render MUST recover include_reasoning = false & redact_path_globs
+        // and fall back read_file_render to Compact without allowing workspace to widen!
+        fs::write(
+            data.path().join("advisor.toml"),
+            r#"
+include_reasoning = false
+redact_path_globs = ["*.corp-secret"]
+read_file_render = "bogus_render_mode"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "include_reasoning = true\nread_file_render = \"full\"\n",
+        )
+        .unwrap();
+        let recovered = Config::load(data.path(), Some(ws.path()));
+        assert!(recovered.global_load_warning.is_some());
+        assert!(!recovered.config.include_reasoning);
+        assert!(
+            recovered
+                .config
+                .redact_path_globs
+                .contains(&"*.corp-secret".to_string())
+        );
+        assert_eq!(
+            recovered.config.read_file_render,
+            ReadFileRenderMode::Compact
+        );
     }
 }

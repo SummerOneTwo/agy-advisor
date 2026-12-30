@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -6,9 +6,9 @@ use std::path::Path;
 use crate::config::{Config, Severity};
 use crate::outbox::{Outbox, SelectedNote};
 use crate::render::{
-    self, AsyncStepEvent, CommandBodyVerdict, FullTranscriptReader, RawStep, RenderStepOptions,
-    classify_row_signal, extract_user_request, is_control_command, is_explicit_edit_tool,
-    is_render_meta_tool, render_step, render_step_with_options,
+    self, AsyncStepEvent, CommandBodyVerdict, FullTranscriptReader, LocatorFallback, RawStep,
+    RenderOptions, classify_row_signal, extract_user_request, is_control_command,
+    is_explicit_edit_tool, is_render_meta_tool, render_step_with_options,
 };
 use crate::safety;
 pub use crate::state::DIGEST_HISTORY_WINDOW_BYTES;
@@ -91,6 +91,7 @@ pub struct TranscriptBatch {
     /// Highest non-control `USER_INPUT` step index observed inside this batch, if any.
     pub last_user_step: Option<i64>,
     pub meaningful_steps: u32,
+    pub masked_count: u32,
     pub skipped_dead_bytes: u64,
     pub skipped_control_or_meta_steps: u32,
     pub parse_errors: u64,
@@ -826,6 +827,7 @@ pub fn apply_prescanned_tail_seed(state: &mut State, res: PreScannedTail) {
             current_turn_seq: state.human_turn_seq.saturating_sub(1),
             pending_async: Default::default(),
             async_overflow: false,
+            turn_modified_paths: Default::default(),
         };
     } else {
         state.awaiting_host_stop =
@@ -848,6 +850,7 @@ pub fn apply_prescanned_tail_seed(state: &mut State, res: PreScannedTail) {
             current_turn_seq: state.human_turn_seq,
             pending_async: Default::default(),
             async_overflow: false,
+            turn_modified_paths: Default::default(),
         };
     }
     // Re-align step_meta human_turn_seq for the trailing turn if needed, and compute unread signals
@@ -986,7 +989,16 @@ pub fn build_tail_digest_from(
         if in_ctrl {
             continue;
         }
-        let r = render_step(&step, 0, &mut pairing, &mut full_reader, cfg, &redact_globs);
+        let r = render_step_with_options(
+            &step,
+            0,
+            None,
+            &mut pairing,
+            &mut full_reader,
+            cfg,
+            &redact_globs,
+            RenderOptions::digest(None, cfg.read_file_render, None),
+        );
         if !r.text.is_empty() {
             rendered_chunks.push(r.text);
         }
@@ -1305,13 +1317,20 @@ pub fn build_structured_digest_with_budget(
         return StructuredDigest::default();
     }
 
+    struct DigestChunk {
+        text: String,
+        locator_fallback: Option<LocatorFallback>,
+    }
+
+    let ws_opt = (!state.workspace_root.is_empty()).then(|| Path::new(&state.workspace_root));
+
     let mut recovered_user_goal: Option<String> = None;
     let mut edit_entries: Vec<EditLedgerEntry> = Vec::new();
     let mut edit_index_by_target: BTreeMap<String, usize> = BTreeMap::new();
     let mut pending_edit_results: BTreeMap<i64, Vec<(usize, i64, bool)>> = BTreeMap::new();
     let mut cmd_entries: Vec<CommandLedgerEntry> = Vec::new();
     let mut pending_cmd_results: BTreeMap<i64, usize> = BTreeMap::new();
-    let mut recent_chunks: Vec<String> = Vec::new();
+    let mut recent_chunks: Vec<DigestChunk> = Vec::new();
 
     if can_scan && let Ok(mut file) = File::open(transcript_path) {
         let starts_on_line_boundary = if scan_start == 0 {
@@ -1370,6 +1389,62 @@ pub fn build_structured_digest_with_budget(
                 reader_budget.max_line_bytes,
             );
             let redact_globs = cfg.build_redact_globset();
+
+            // Pre-collect non-sensitive edited paths across live rows in `slice` (plus current-turn
+            // modified paths from cursor) so files edited anywhere in the digest window are NEVER
+            // replaced with stale disk `Locator` pointers!
+            let mut modified_paths: BTreeSet<String> =
+                state.review_cursor.turn_modified_paths.clone();
+            {
+                let mut pre_offset = slice_start_offset;
+                let mut pre_ctrl_verified = !window_clipped;
+                let mut pre_in_ctrl = false;
+                for line_bytes in slice.split_inclusive(|&b| b == b'\n') {
+                    if !line_bytes.ends_with(b"\n") {
+                        break;
+                    }
+                    let line_offset = pre_offset;
+                    pre_offset += line_bytes.len() as u64;
+                    if line_bytes.iter().all(|b| b.is_ascii_whitespace())
+                        || state
+                            .dead_ranges
+                            .iter()
+                            .any(|r| r.contains_offset(line_offset))
+                    {
+                        continue;
+                    }
+                    let Ok(line_str) = std::str::from_utf8(line_bytes) else {
+                        continue;
+                    };
+                    let Ok(step) = serde_json::from_str::<RawStep>(line_str) else {
+                        continue;
+                    };
+                    if step.valid_step_index().is_none() {
+                        continue;
+                    }
+                    if step.step_type == "USER_INPUT" {
+                        let req = extract_user_request(&step.content);
+                        pre_ctrl_verified = true;
+                        pre_in_ctrl = is_control_command(&req);
+                        continue;
+                    }
+                    if pre_in_ctrl || !pre_ctrl_verified {
+                        continue;
+                    }
+                    if step.step_type == "PLANNER_RESPONSE"
+                        && !matches!(step.status.as_str(), "CANCELED" | "INVALID")
+                    {
+                        for tc in &step.tool_calls {
+                            for p in
+                                render::extract_non_sensitive_edit_paths(tc, ws_opt, &redact_globs)
+                            {
+                                modified_paths.insert(p);
+                            }
+                        }
+                    }
+                }
+            }
+
             let mut cur_offset = slice_start_offset;
 
             for line_bytes in slice.split_inclusive(|&b| b == b'\n') {
@@ -1430,10 +1505,13 @@ pub fn build_structured_digest_with_budget(
                         &mut full_reader,
                         cfg,
                         &redact_globs,
-                        RenderStepOptions::digest(),
+                        RenderOptions::digest(ws_opt, cfg.read_file_render, Some(&modified_paths)),
                     );
                     if !r.text.is_empty() {
-                        recent_chunks.push(r.text);
+                        recent_chunks.push(DigestChunk {
+                            text: r.text,
+                            locator_fallback: r.locator_fallback,
+                        });
                     }
                     continue;
                 }
@@ -1447,9 +1525,12 @@ pub fn build_structured_digest_with_budget(
                 // cross-window `.env` outputs and `/advisor` control steps from leaking).
                 if !ctrl_verified {
                     if step.step_type == "GENERIC" {
-                        recent_chunks.push(format!(
-                            "[step {step_idx}] ← tool [history boundary — content omitted]\n"
-                        ));
+                        recent_chunks.push(DigestChunk {
+                            text: format!(
+                                "[step {step_idx}] ← tool [history boundary — content omitted]\n"
+                            ),
+                            locator_fallback: None,
+                        });
                     }
                     continue;
                 }
@@ -1470,17 +1551,34 @@ pub fn build_structured_digest_with_budget(
                             .map(|fs| fs.tool_calls.as_slice())
                             .unwrap_or(step.tool_calls.as_slice());
 
+                        let mut newly_modified: Vec<String> = Vec::new();
                         for (i, tc) in effective_calls.iter().enumerate() {
                             let result_step = step_idx + 1 + i as i64;
                             if is_explicit_edit_tool(&tc.name) {
-                                let is_sensitive =
-                                    render::tool_targets_sensitive_path(tc, &redact_globs);
+                                for p in render::extract_non_sensitive_edit_paths(
+                                    tc,
+                                    ws_opt,
+                                    &redact_globs,
+                                ) {
+                                    if modified_paths.insert(p.clone()) {
+                                        newly_modified.push(p);
+                                    }
+                                }
+                                let is_sensitive = render::tool_targets_sensitive_path_in_workspace(
+                                    tc,
+                                    ws_opt,
+                                    &redact_globs,
+                                );
                                 let initial_outcome = if step.status == "DONE" {
                                     EditOutcome::Attempted
                                 } else {
                                     EditOutcome::Unknown
                                 };
-                                for target_path in render::extract_edit_targets(tc, &redact_globs) {
+                                for target_path in render::extract_edit_targets_in_workspace(
+                                    tc,
+                                    ws_opt,
+                                    &redact_globs,
+                                ) {
                                     let entry_idx = if let Some(&existing) =
                                         edit_index_by_target.get(&target_path)
                                     {
@@ -1506,10 +1604,17 @@ pub fn build_structured_digest_with_budget(
                                     ));
                                 }
                             } else if tc.name == "run_command" {
-                                let is_sensitive =
-                                    render::tool_targets_sensitive_path(tc, &redact_globs);
-                                let command = render::extract_command_line(tc, &redact_globs)
-                                    .unwrap_or_else(|| "<command>".to_string());
+                                let is_sensitive = render::tool_targets_sensitive_path_in_workspace(
+                                    tc,
+                                    ws_opt,
+                                    &redact_globs,
+                                );
+                                let command = render::extract_command_line_in_workspace(
+                                    tc,
+                                    ws_opt,
+                                    &redact_globs,
+                                )
+                                .unwrap_or_else(|| "<command>".to_string());
                                 let cmd_idx = cmd_entries.len();
                                 cmd_entries.push(CommandLedgerEntry {
                                     command,
@@ -1523,6 +1628,19 @@ pub fn build_structured_digest_with_budget(
                             }
                         }
 
+                        if !newly_modified.is_empty() {
+                            for chunk in &mut recent_chunks {
+                                if let Some(ref fb) = chunk.locator_fallback
+                                    && newly_modified.iter().any(|k| {
+                                        render::locator_fallback_matches_modified(fb, ws_opt, k)
+                                    })
+                                    && let Some(taken) = chunk.locator_fallback.take()
+                                {
+                                    chunk.text = taken.fallback_text;
+                                }
+                            }
+                        }
+
                         let r = render_step_with_options(
                             &step,
                             physical_line_no,
@@ -1531,13 +1649,20 @@ pub fn build_structured_digest_with_budget(
                             &mut full_reader,
                             cfg,
                             &redact_globs,
-                            RenderStepOptions::digest(),
+                            RenderOptions::digest(
+                                ws_opt,
+                                cfg.read_file_render,
+                                Some(&modified_paths),
+                            ),
                         );
                         if r.pairing_evicted {
                             pairing_evicted = true;
                         }
                         if !r.text.is_empty() {
-                            recent_chunks.push(r.text);
+                            recent_chunks.push(DigestChunk {
+                                text: r.text,
+                                locator_fallback: r.locator_fallback,
+                            });
                         }
                     }
                     "GENERIC" => {
@@ -1547,9 +1672,12 @@ pub fn build_structured_digest_with_budget(
                         }
                         // M4: unpaired GENERIC in clipped or pairing-evicted window -> safe placeholder.
                         if (window_clipped || pairing_evicted) && tool_ref.is_none() {
-                            recent_chunks.push(format!(
-                                "[step {step_idx}] ← tool [history boundary — content omitted]\n"
-                            ));
+                            recent_chunks.push(DigestChunk {
+                                text: format!(
+                                    "[step {step_idx}] ← tool [history boundary — content omitted]\n"
+                                ),
+                                locator_fallback: None,
+                            });
                             continue;
                         }
 
@@ -1650,10 +1778,17 @@ pub fn build_structured_digest_with_budget(
                             &mut full_reader,
                             cfg,
                             &redact_globs,
-                            RenderStepOptions::digest(),
+                            RenderOptions::digest(
+                                ws_opt,
+                                cfg.read_file_render,
+                                Some(&modified_paths),
+                            ),
                         );
                         if !r.text.is_empty() {
-                            recent_chunks.push(r.text);
+                            recent_chunks.push(DigestChunk {
+                                text: r.text,
+                                locator_fallback: r.locator_fallback,
+                            });
                         }
                     }
                     "SYSTEM_MESSAGE" => {
@@ -1719,10 +1854,17 @@ pub fn build_structured_digest_with_budget(
                             &mut full_reader,
                             cfg,
                             &redact_globs,
-                            RenderStepOptions::digest(),
+                            RenderOptions::digest(
+                                ws_opt,
+                                cfg.read_file_render,
+                                Some(&modified_paths),
+                            ),
                         );
                         if !r.text.is_empty() {
-                            recent_chunks.push(r.text);
+                            recent_chunks.push(DigestChunk {
+                                text: r.text,
+                                locator_fallback: r.locator_fallback,
+                            });
                         }
                     }
                     _ => {
@@ -1734,10 +1876,17 @@ pub fn build_structured_digest_with_budget(
                             &mut full_reader,
                             cfg,
                             &redact_globs,
-                            RenderStepOptions::digest(),
+                            RenderOptions::digest(
+                                ws_opt,
+                                cfg.read_file_render,
+                                Some(&modified_paths),
+                            ),
                         );
                         if !r.text.is_empty() {
-                            recent_chunks.push(r.text);
+                            recent_chunks.push(DigestChunk {
+                                text: r.text,
+                                locator_fallback: r.locator_fallback,
+                            });
                         }
                     }
                 }
@@ -1937,12 +2086,17 @@ pub fn build_structured_digest_with_budget(
             let mut selected: Vec<String> = Vec::new();
             let mut used = 0usize;
             for chunk in recent_chunks.into_iter().rev() {
-                if used + chunk.len() > body_budget {
+                let chunk_text = chunk.text;
+                if used + chunk_text.len() > body_budget {
                     if selected.is_empty() {
                         // Even the single newest chunk exceeds remaining budget: strictly clip it!
                         let avail = body_budget.saturating_sub(1);
-                        let mut clipped =
-                            safety::truncate_utf8_head_tail_strict(chunk.trim_end(), avail, 1, 2);
+                        let mut clipped = safety::truncate_utf8_head_tail_strict(
+                            chunk_text.trim_end(),
+                            avail,
+                            1,
+                            2,
+                        );
                         clipped.push('\n');
                         if clipped.len() <= body_budget {
                             used += clipped.len();
@@ -1951,8 +2105,8 @@ pub fn build_structured_digest_with_budget(
                     }
                     break;
                 }
-                used += chunk.len();
-                selected.push(chunk);
+                used += chunk_text.len();
+                selected.push(chunk_text);
             }
             let omitted = total_chunks > selected.len();
             selected.reverse();
@@ -2502,6 +2656,28 @@ pub fn read_batch_with_ceiling(
     end_offset_cap: Option<u64>,
     step_range: Option<StepRange>,
 ) -> Result<TranscriptBatch, String> {
+    read_batch_with_ceiling_in_workspace(
+        cursor,
+        dead_ranges,
+        transcript_path,
+        cfg,
+        end_offset_cap,
+        step_range,
+        None,
+    )
+}
+
+/// Like `read_batch_with_ceiling`, accepting an optional `workspace_root` for component-based
+/// workspace confinement (`Locator` masking is disabled whenever `workspace_root` is `None`).
+pub fn read_batch_with_ceiling_in_workspace(
+    cursor: &ReviewCursor,
+    dead_ranges: &[ByteRange],
+    transcript_path: &Path,
+    cfg: &Config,
+    end_offset_cap: Option<u64>,
+    step_range: Option<StepRange>,
+    workspace_root: Option<&Path>,
+) -> Result<TranscriptBatch, String> {
     let mut next_cursor = cursor.clone();
     let mut batch = TranscriptBatch {
         start_offset: cursor.byte_offset,
@@ -2512,6 +2688,7 @@ pub fn read_batch_with_ceiling(
         source_turn: cursor.current_turn_seq,
         last_user_step: None,
         meaningful_steps: 0,
+        masked_count: 0,
         skipped_dead_bytes: 0,
         skipped_control_or_meta_steps: 0,
         parse_errors: 0,
@@ -2547,6 +2724,15 @@ pub fn read_batch_with_ceiling(
     let mut full_reader = FullTranscriptReader::for_compact_path(transcript_path);
     let redact_globs = cfg.build_redact_globset();
 
+    struct BatchChunk {
+        text: String,
+        masked: bool,
+        locator_fallback: Option<LocatorFallback>,
+    }
+
+    let mut chunks: Vec<BatchChunk> = Vec::new();
+    let mut rendered_bytes = 0usize;
+
     let mut cur_offset = cursor.byte_offset;
     let mut cur_line_no = cursor.line_no;
     let mut buf = Vec::new();
@@ -2558,7 +2744,7 @@ pub fn read_batch_with_ceiling(
         {
             break;
         }
-        if batch.meaningful_steps > 0 && batch.rendered_text.len() >= MAX_BATCH_RENDERED_BYTES {
+        if batch.meaningful_steps > 0 && rendered_bytes >= MAX_BATCH_RENDERED_BYTES {
             batch.capped_mid_stream = true;
             break;
         }
@@ -2619,6 +2805,7 @@ pub fn read_batch_with_ceiling(
                 next_cursor.in_control_turn = false;
                 next_cursor.current_turn_seq = next_cursor.current_turn_seq.saturating_add(1);
                 next_cursor.clear_async();
+                next_cursor.turn_modified_paths.clear();
                 batch.last_user_step = Some(
                     batch
                         .last_user_step
@@ -2632,13 +2819,64 @@ pub fn read_batch_with_ceiling(
             continue;
         }
 
-        let rendered = render_step(
+        let pre_fetched_full = if step.step_type == "PLANNER_RESPONSE" {
+            render::fetch_full_step_if_needed(&step, cur_line_no, &mut full_reader)
+        } else {
+            None
+        };
+
+        // Track non-sensitive edit paths in `turn_modified_paths` and immediately downgrade any
+        // earlier buffered `Locator` chunk in this batch targeting the now-modified file!
+        if step.step_type == "PLANNER_RESPONSE"
+            && !matches!(step.status.as_str(), "CANCELED" | "INVALID")
+        {
+            let effective_calls = pre_fetched_full
+                .as_ref()
+                .filter(|fs| !fs.tool_calls.is_empty())
+                .map(|fs| fs.tool_calls.as_slice())
+                .unwrap_or(step.tool_calls.as_slice());
+            let mut edited_keys: Vec<String> = Vec::new();
+            for tc in effective_calls {
+                for p in render::extract_non_sensitive_edit_paths(tc, workspace_root, &redact_globs)
+                {
+                    next_cursor.record_turn_modified_path(p.clone());
+                    edited_keys.push(p);
+                }
+            }
+            if !edited_keys.is_empty() {
+                for chunk in &mut chunks {
+                    if let Some(ref fb) = chunk.locator_fallback
+                        && edited_keys.iter().any(|k| {
+                            render::locator_fallback_matches_modified(fb, workspace_root, k)
+                        })
+                        && let Some(taken) = chunk.locator_fallback.take()
+                    {
+                        rendered_bytes = rendered_bytes
+                            .saturating_sub(chunk.text.len())
+                            .saturating_add(taken.fallback_text.len());
+                        if chunk.masked && !taken.fallback_masked {
+                            batch.masked_count = batch.masked_count.saturating_sub(1);
+                        } else if !chunk.masked && taken.fallback_masked {
+                            batch.masked_count = batch.masked_count.saturating_add(1);
+                        }
+                        chunk.text = taken.fallback_text;
+                        chunk.masked = taken.fallback_masked;
+                    }
+                }
+            }
+        }
+
+        let render_opts = RenderOptions::live(workspace_root, cfg.read_file_render)
+            .with_modified_paths(Some(&next_cursor.turn_modified_paths));
+        let rendered = render_step_with_options(
             &step,
             cur_line_no,
+            pre_fetched_full.as_ref(),
             &mut next_cursor.pairing,
             &mut full_reader,
             cfg,
             &redact_globs,
+            render_opts,
         );
         apply_async_events(&mut next_cursor, &rendered.async_events);
         let in_range = step_range.is_none_or(|r| r.contains(idx));
@@ -2658,6 +2896,9 @@ pub fn read_batch_with_ceiling(
             }
             batch.last_step = idx;
             batch.meaningful_steps += 1;
+            if rendered.masked {
+                batch.masked_count = batch.masked_count.saturating_add(1);
+            }
             let row_sig = classify_row_signal(&step, false);
             batch.page_facts.has_substantive |= row_sig.is_substantive;
             batch.page_facts.has_non_read_only |= row_sig.is_non_read_only;
@@ -2672,8 +2913,18 @@ pub fn read_batch_with_ceiling(
             batch.skipped_control_or_meta_steps += 1;
         }
         if !rendered.text.is_empty() {
-            batch.rendered_text.push_str(&rendered.text);
+            rendered_bytes = rendered_bytes.saturating_add(rendered.text.len());
+            chunks.push(BatchChunk {
+                text: rendered.text,
+                masked: rendered.masked,
+                locator_fallback: rendered.locator_fallback,
+            });
         }
+    }
+
+    batch.rendered_text = String::with_capacity(rendered_bytes);
+    for c in chunks {
+        batch.rendered_text.push_str(&c.text);
     }
 
     next_cursor.byte_offset = cur_offset;
@@ -3832,5 +4083,260 @@ mod tests {
         assert!(d_capped.text.contains("NEW_TOKEN_LINE_8"));
         assert!(!d_capped.text.contains("NEW_TOKEN_LINE_10"));
         assert!(d_capped.text.contains("src/expanded_two.rs [succeeded]"));
+    }
+
+    #[test]
+    fn s5_batch_and_digest_disable_locator_on_same_turn_edit_deleted_file_and_replay_none_ws() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let ws_evil = tmp.path().join("ws-evil");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(&ws_evil).unwrap();
+
+        fs::write(ws.join("src/unchanged.rs"), "unchanged disk content\n").unwrap();
+        fs::write(
+            ws.join("src/edited_later.rs"),
+            "edited later disk content\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/edited_earlier.rs"),
+            "edited earlier disk content\n",
+        )
+        .unwrap();
+        fs::write(ws.join("AGENTS.md"), "agents rule content\n").unwrap();
+        fs::write(ws_evil.join("other.rs"), "outside workspace content\n").unwrap();
+        // `src/deleted.rs` does NOT exist on disk (simulates deleted file).
+
+        let body_unchanged = format!("UNCHANGED_HEAD_{}_UNCHANGED_TAIL", "u".repeat(3200));
+        let body_edited_later = format!("EDLATER_HEAD_{}_EDLATER_TAIL", "l".repeat(3200));
+        let body_deleted = format!("DELETED_HEAD_{}_DELETED_TAIL", "d".repeat(3200));
+        let body_agents = format!("AGENTS_HEAD_{}_AGENTS_TAIL", "a".repeat(3200));
+        let body_outside = format!("OUTSIDE_HEAD_{}_OUTSIDE_TAIL", "o".repeat(3200));
+        let body_grep = format!("GREP_HEAD_{}_GREP_TAIL", "g".repeat(3200));
+        let body_spilled = format!("SPILLED_HEAD_{}_SPILLED_TAIL", "s".repeat(3200));
+
+        let tr = tmp.path().join("transcript_p1b.jsonl");
+        let lines = vec![
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nAudit masking rules\n</USER_REQUEST>"}"#.to_string(),
+            // Step 1..2: read unchanged.rs -> Locator eligible!
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"src/unchanged.rs\""}}]}"#.to_string(),
+            format!(r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":{}}}"#, serde_json::to_string(&body_unchanged).unwrap()),
+            // Step 3..4: read edited_later.rs BEFORE it is edited at step 5 -> MUST downgrade from Locator to Compact!
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"src/edited_later.rs\""}}]}"#.to_string(),
+            format!(r#"{{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","content":{}}}"#, serde_json::to_string(&body_edited_later).unwrap()),
+            // Step 5..6: edit edited_later.rs and edited_earlier.rs in the same turn!
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/edited_later.rs\""}},{"name":"edit_file","args":{"Path":"\"src/edited_earlier.rs\""}}]}"#.to_string(),
+            r#"{"step_index":6,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#.to_string(),
+            r#"{"step_index":7,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#.to_string(),
+            // Step 8..9: read deleted.rs (missing on disk) -> Compact fallback, NEVER Locator
+            r#"{"step_index":8,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"src/deleted.rs\""}}]}"#.to_string(),
+            format!(r#"{{"step_index":9,"source":"MODEL","type":"GENERIC","status":"DONE","content":{}}}"#, serde_json::to_string(&body_deleted).unwrap()),
+            // Step 10..11: read AGENTS.md -> EXEMPT (verbatim)
+            r#"{"step_index":10,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"AGENTS.md\""}}]}"#.to_string(),
+            format!(r#"{{"step_index":11,"source":"MODEL","type":"GENERIC","status":"DONE","content":{}}}"#, serde_json::to_string(&body_agents).unwrap()),
+            // Step 12..13: read sibling /ws-evil/other.rs -> Compact fallback, NEVER Locator
+            format!(r#"{{"step_index":12,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"read_file","args":{{"Path":{}}}}}]}}"#, serde_json::to_string(&serde_json::to_string(&ws_evil.join("other.rs").to_string_lossy()).unwrap()).unwrap()),
+            format!(r#"{{"step_index":13,"source":"MODEL","type":"GENERIC","status":"DONE","content":{}}}"#, serde_json::to_string(&body_outside).unwrap()),
+            // Step 14..15: grep_search -> NEVER Locator-masked
+            r#"{"step_index":14,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"grep_search","args":{"SearchPath":"\"src\""}}]}"#.to_string(),
+            format!(r#"{{"step_index":15,"source":"MODEL","type":"GENERIC","status":"DONE","content":{}}}"#, serde_json::to_string(&body_grep).unwrap()),
+            // Step 16..17: spilled output.txt -> EXEMPT (verbatim)
+            r#"{"step_index":16,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/brain/c/.system_generated/steps/7/output.txt\""}}]}"#.to_string(),
+            format!(r#"{{"step_index":17,"source":"MODEL","type":"GENERIC","status":"DONE","content":{}}}"#, serde_json::to_string(&body_spilled).unwrap()),
+        ];
+        let body_part1 = format!("{}\n", lines.join("\n"));
+        fs::write(&tr, &body_part1).unwrap();
+
+        let cfg_loc = Config {
+            read_file_render: crate::config::ReadFileRenderMode::Locator,
+            ..Config::default()
+        };
+
+        // 1. Live batch WITH workspace_root = Some(&ws) in Locator mode
+        let b_ws = read_batch_with_ceiling_in_workspace(
+            &ReviewCursor::default(),
+            &[],
+            &tr,
+            &cfg_loc,
+            None,
+            None,
+            Some(&ws),
+        )
+        .unwrap();
+        assert!(
+            b_ws.rendered_text
+                .contains("← read_file [DONE] src/unchanged.rs (observed ")
+                && b_ws.rendered_text.contains("content omitted"),
+            "unchanged confined file should be Locator-masked:\n{}",
+            b_ws.rendered_text
+        );
+        assert!(
+            !b_ws.rendered_text.contains("UNCHANGED_HEAD_"),
+            "unchanged file body should be omitted in Locator mode"
+        );
+        // edited_later.rs was edited AFTER read in the same batch -> downgraded to Compact!
+        assert!(b_ws.rendered_text.contains("EDLATER_HEAD_"));
+        assert!(b_ws.rendered_text.contains("_EDLATER_TAIL"));
+        // deleted.rs, AGENTS.md, /ws-evil/other.rs, grep_search, spilled output.txt NEVER locator-masked!
+        assert!(b_ws.rendered_text.contains("DELETED_HEAD_"));
+        assert!(b_ws.rendered_text.contains("AGENTS_HEAD_"));
+        assert!(b_ws.rendered_text.contains("OUTSIDE_HEAD_"));
+        assert!(b_ws.rendered_text.contains("GREP_HEAD_"));
+        assert!(b_ws.rendered_text.contains("SPILLED_HEAD_"));
+        assert_eq!(b_ws.masked_count, 4); // unchanged (Locator) + edited_later (Compact) + deleted (Compact) + outside (Compact)
+        assert!(
+            b_ws.next_cursor
+                .turn_modified_paths
+                .contains("src/edited_earlier.rs")
+        );
+
+        // 2. Batch 2 in SAME turn reading edited_earlier.rs -> still disabled for Locator via persisted turn_modified_paths!
+        let body_edited_earlier = format!("EDEARLIER_HEAD_{}_EDEARLIER_TAIL", "e".repeat(3200));
+        let edited_earlier_json = serde_json::to_string(&body_edited_earlier).unwrap();
+        let part2 = format!(
+            "{}\n{{\"step_index\":19,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":{edited_earlier_json}}}\n",
+            r#"{"step_index":18,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"src/edited_earlier.rs\""}}]}"#,
+        );
+        let mut f = std::fs::OpenOptions::new().append(true).open(&tr).unwrap();
+        use std::io::Write as _;
+        f.write_all(part2.as_bytes()).unwrap();
+        let b2 = read_batch_with_ceiling_in_workspace(
+            &b_ws.next_cursor,
+            &[],
+            &tr,
+            &cfg_loc,
+            None,
+            None,
+            Some(&ws),
+        )
+        .unwrap();
+        assert!(!b2.rendered_text.contains("content omitted"));
+        assert!(b2.rendered_text.contains("EDEARLIER_HEAD_"));
+
+        // 3. New Turn 2 USER_INPUT clears turn_modified_paths -> edited_earlier.rs eligible for Locator again!
+        let part3 = format!(
+            "{}\n{}\n{{\"step_index\":22,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":{edited_earlier_json}}}\n",
+            r#"{"step_index":20,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nSecond turn\n</USER_REQUEST>"}"#,
+            r#"{"step_index":21,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"src/edited_earlier.rs\""}}]}"#,
+        );
+        f.write_all(part3.as_bytes()).unwrap();
+        let b3 = read_batch_with_ceiling_in_workspace(
+            &b2.next_cursor,
+            &[],
+            &tr,
+            &cfg_loc,
+            None,
+            None,
+            Some(&ws),
+        )
+        .unwrap();
+        assert!(b3.rendered_text.contains("content omitted"));
+        assert!(!b3.rendered_text.contains("EDEARLIER_HEAD_"));
+
+        // 4. Transcript-only replay (`workspace_root = None`) NEVER emits Locator even in Locator mode!
+        let b_replay = read_batch_with_ceiling_in_workspace(
+            &ReviewCursor::default(),
+            &[],
+            &tr,
+            &cfg_loc,
+            Some(body_part1.len() as u64),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !b_replay.rendered_text.contains("content omitted"),
+            "workspace_root=None MUST NEVER emit Locator:\n{}",
+            b_replay.rendered_text
+        );
+        assert!(b_replay.rendered_text.contains("UNCHANGED_HEAD_"));
+
+        // 5. Structured digest (`in_digest == true`) with Compact config & workspace_root set:
+        //    applies Locator ONLY to verified unchanged workspace file, falls back to Compact for
+        //    edited/deleted/outside, and preserves ALL Step 1-4 exemptions!
+        let st_digest = State {
+            workspace_root: ws.to_string_lossy().into_owned(),
+            human_turn_seq: 1,
+            user_turn_steps: vec![0],
+            review_cursor: ReviewCursor {
+                byte_offset: body_part1.len() as u64,
+                line_no: lines.len() as u64,
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+        let d = build_structured_digest(
+            &tr,
+            &st_digest,
+            DigestTarget {
+                target_turn_seq: 1,
+                before_offset: body_part1.len() as u64,
+                batch_first_step: Some(18),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            &[],
+            DIGEST_MAX_BYTES,
+            &Config::default(), // default Compact mode!
+        );
+        assert!(d.text.len() <= DIGEST_MAX_BYTES);
+        // Digest tail fits the newer steps; also test a focused digest containing unchanged.rs + AGENTS.md + output.txt
+        let tr_small = tmp.path().join("transcript_digest_small.jsonl");
+        let small_lines = vec![
+            lines[0].clone(),
+            lines[1].clone(),
+            lines[2].clone(), // unchanged.rs -> Locator
+            lines[3].clone(),
+            lines[4].clone(), // edited_later.rs -> Compact (modified at step 5!)
+            lines[5].clone(),
+            lines[6].clone(),
+            lines[10].clone(),
+            lines[11].clone(), // AGENTS.md -> verbatim
+            lines[14].clone(),
+            lines[15].clone(), // grep_search -> verbatim
+            lines[16].clone(),
+            lines[17].clone(), // spilled output.txt -> verbatim
+        ];
+        let small_body = format!("{}\n", small_lines.join("\n"));
+        fs::write(&tr_small, &small_body).unwrap();
+        let st_small = State {
+            workspace_root: ws.to_string_lossy().into_owned(),
+            human_turn_seq: 1,
+            user_turn_steps: vec![0],
+            review_cursor: ReviewCursor {
+                byte_offset: small_body.len() as u64,
+                line_no: small_lines.len() as u64,
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+        let d_small = build_structured_digest(
+            &tr_small,
+            &st_small,
+            DigestTarget {
+                target_turn_seq: 1,
+                before_offset: small_body.len() as u64,
+                batch_first_step: Some(20),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            &[],
+            DIGEST_MAX_BYTES,
+            &Config::default(),
+        );
+        assert!(
+            d_small
+                .text
+                .contains("← read_file [DONE] src/unchanged.rs (observed ")
+                && d_small.text.contains("content omitted"),
+            "digest must Locator-mask eligible unchanged workspace file:\n{}",
+            d_small.text
+        );
+        assert!(!d_small.text.contains("UNCHANGED_HEAD_"));
+        assert!(d_small.text.contains("EDLATER_HEAD_"));
+        assert!(d_small.text.contains("AGENTS_HEAD_"));
+        assert!(d_small.text.contains("GREP_HEAD_"));
+        assert!(d_small.text.contains("SPILLED_HEAD_"));
     }
 }

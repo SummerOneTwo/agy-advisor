@@ -129,6 +129,10 @@ pub struct AdvisorAudit {
     pub digest_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_recovered: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masked_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_bytes: Option<usize>,
     #[serde(flatten, default)]
     pub metrology: ReviewMetrology,
 }
@@ -591,6 +595,8 @@ mod tests {
         assert_eq!(parsed.metrology, ReviewMetrology::default());
         assert_eq!(parsed.digest_bytes, None);
         assert_eq!(parsed.goal_recovered, None);
+        assert_eq!(parsed.masked_count, None);
+        assert_eq!(parsed.live_bytes, None);
 
         // Serializing an audit with default metrology must NOT emit null telemetry keys
         let reserialized = serde_json::to_string(&parsed).unwrap();
@@ -599,11 +605,15 @@ mod tests {
         assert!(!reserialized.contains("idle_ms"));
         assert!(!reserialized.contains("digest_bytes"));
         assert!(!reserialized.contains("goal_recovered"));
+        assert!(!reserialized.contains("masked_count"));
+        assert!(!reserialized.contains("live_bytes"));
 
         // Populated shadow telemetry serializes as flat top-level JSON fields and round-trips
         let mut with_meta = parsed;
         with_meta.digest_bytes = Some(4321);
         with_meta.goal_recovered = Some(true);
+        with_meta.masked_count = Some(3);
+        with_meta.live_bytes = Some(8192);
         with_meta.metrology = ReviewMetrology {
             api_turns_est: Some(3),
             tool_waves: Some(2),
@@ -637,6 +647,8 @@ mod tests {
         assert_eq!(decoded.metrology, with_meta.metrology);
         assert_eq!(decoded.digest_bytes, Some(4321));
         assert_eq!(decoded.goal_recovered, Some(true));
+        assert_eq!(decoded.masked_count, Some(3));
+        assert_eq!(decoded.live_bytes, Some(8192));
     }
 
     #[test]
