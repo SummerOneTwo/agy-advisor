@@ -14,6 +14,8 @@ pub const PAUSE_DURATION_MS: u64 = 30 * 60 * 1000;
 pub const MAX_STEP_OFFSETS: usize = 2000;
 pub const MAX_PENDING_ASYNC_HANDLES: usize = 32;
 pub const MAX_TURN_MODIFIED_PATHS: usize = 128;
+pub const MAX_SESSION_CLEANUP_ATTEMPTS: u32 = 3;
+pub const MAX_SESSIONS_TO_CLEANUP_QUEUE: usize = 32;
 pub const TOOL_REF_DISPLAY_PATH_MAX_BYTES: usize = 160;
 pub const TOOL_REF_LINE_RANGE_MAX_BYTES: usize = 24;
 /// Unified digest history lookback and dead-range retention window (256 KiB).
@@ -306,6 +308,8 @@ pub struct ToolRef {
     pub is_daemon: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_path: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub display_path_truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_range: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -341,6 +345,11 @@ pub struct ReviewCursor {
     /// used to disable `Locator` masking for files modified in the same turn across batches.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub turn_modified_paths: BTreeSet<String>,
+    /// Set conservatively when `turn_modified_paths` exceeds `MAX_TURN_MODIFIED_PATHS` (128) or
+    /// when a sensitive edit call occurs in this turn whose targets cannot be persisted; disables
+    /// `Locator` masking for the remainder of the current human turn (cleared on new `USER_INPUT`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub turn_modified_paths_overflowed: bool,
 }
 
 impl Default for ReviewCursor {
@@ -356,6 +365,7 @@ impl Default for ReviewCursor {
             pending_async: BTreeMap::new(),
             async_overflow: false,
             turn_modified_paths: BTreeSet::new(),
+            turn_modified_paths_overflowed: false,
         }
     }
 }
@@ -365,11 +375,19 @@ impl ReviewCursor {
         if path.is_empty() {
             return;
         }
-        if self.turn_modified_paths.contains(&path)
-            || self.turn_modified_paths.len() < MAX_TURN_MODIFIED_PATHS
-        {
-            self.turn_modified_paths.insert(path);
+        if self.turn_modified_paths.contains(&path) {
+            return;
         }
+        if self.turn_modified_paths.len() < MAX_TURN_MODIFIED_PATHS {
+            self.turn_modified_paths.insert(path);
+        } else {
+            self.turn_modified_paths_overflowed = true;
+        }
+    }
+
+    pub fn clear_turn_modified_paths(&mut self) {
+        self.turn_modified_paths.clear();
+        self.turn_modified_paths_overflowed = false;
     }
 
     pub fn has_open_async(&self) -> bool {
@@ -505,6 +523,30 @@ impl SessionHandle {
             self.created_at_ms
         }
     }
+}
+
+/// Requested model/effort selection intent bound to the active `backend_session`, enabling the
+/// reviewer to distinguish transient catalog outages from explicit user `ctl model` / `ctl effort`
+/// or config overrides (SF5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionSelectionIntent {
+    pub backend: String,
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub requested_allow_unlisted: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub model_was_fallback: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub effort_was_clamped: bool,
+}
+
+pub fn session_cleanup_key(backend: &str, session_id: &str) -> String {
+    format!("{backend}:{session_id}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -764,6 +806,9 @@ pub struct State {
     pub step_offsets: BTreeMap<i64, u64>,
     #[serde(default)]
     pub step_meta: BTreeMap<i64, StepMeta>,
+    /// Set when `step_meta` has evicted entries at the `MAX_STEP_OFFSETS` (2,000) cap (SF9).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub step_meta_truncated: bool,
     #[serde(default)]
     pub step_offsets_floor_step: i64,
     #[serde(default)]
@@ -847,6 +892,8 @@ pub struct State {
 
     pub review_cursor: ReviewCursor,
     pub backend_session: Option<SessionHandle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_selection_intent: Option<SessionSelectionIntent>,
     #[serde(
         default,
         alias = "session_to_cleanup",
@@ -854,6 +901,9 @@ pub struct State {
         deserialize_with = "deserialize_sessions_to_cleanup"
     )]
     pub sessions_to_cleanup: Vec<SessionHandle>,
+    /// Failed cleanup attempt counters keyed by `session_cleanup_key(backend, session_id)`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_cleanup_attempts: BTreeMap<String, u32>,
     pub reconcile_note: Option<String>,
     pub receipts: Vec<Receipt>,
     pub consecutive_quarantines: u32,
@@ -881,6 +931,7 @@ impl Default for State {
             branch_epoch: 0,
             step_offsets: BTreeMap::new(),
             step_meta: BTreeMap::new(),
+            step_meta_truncated: false,
             step_offsets_floor_step: 0,
             trusted_dead_range_floor_offset: 0,
             trusted_floor_initialized: true,
@@ -936,7 +987,9 @@ impl Default for State {
             reset_target_generation: None,
             review_cursor: ReviewCursor::default(),
             backend_session: None,
+            session_selection_intent: None,
             sessions_to_cleanup: Vec::new(),
+            session_cleanup_attempts: BTreeMap::new(),
             reconcile_note: None,
             receipts: Vec::new(),
             consecutive_quarantines: 0,
@@ -1039,10 +1092,25 @@ impl State {
         for handle in existing {
             self.enqueue_session_cleanup(handle);
         }
+        self.prune_stale_cleanup_attempts();
+    }
+
+    fn prune_stale_cleanup_attempts(&mut self) {
+        if self.session_cleanup_attempts.is_empty() {
+            return;
+        }
+        let valid_keys: BTreeSet<String> = self
+            .sessions_to_cleanup
+            .iter()
+            .map(|h| session_cleanup_key(&h.backend, &h.session_id))
+            .collect();
+        self.session_cleanup_attempts
+            .retain(|k, _| valid_keys.contains(k));
     }
 
     /// Enqueue a superseded backend session handle for deferred best-effort cleanup.
-    /// Deduplicates by `(backend, session_id)` and never enqueues the active `backend_session`.
+    /// Deduplicates by `(backend, session_id)`, never enqueues the active `backend_session`,
+    /// and bounds the queue to `MAX_SESSIONS_TO_CLEANUP_QUEUE`.
     pub fn enqueue_session_cleanup(&mut self, handle: SessionHandle) {
         if handle.session_id.trim().is_empty() {
             return;
@@ -1058,6 +1126,11 @@ impl State {
             .any(|c| c.backend == handle.backend && c.session_id == handle.session_id)
         {
             return;
+        }
+        while self.sessions_to_cleanup.len() >= MAX_SESSIONS_TO_CLEANUP_QUEUE {
+            let dropped = self.sessions_to_cleanup.remove(0);
+            self.session_cleanup_attempts
+                .remove(&session_cleanup_key(&dropped.backend, &dropped.session_id));
         }
         self.sessions_to_cleanup.push(handle);
     }
@@ -1086,25 +1159,81 @@ impl State {
         out
     }
 
-    /// Remove specific `(backend, session_id)` entries from `sessions_to_cleanup` after best-effort
-    /// cleanup completes, preserving any newly enqueued concurrent entries.
+    pub fn session_cleanup_attempt_count(&self, backend: &str, session_id: &str) -> u32 {
+        self.session_cleanup_attempts
+            .get(&session_cleanup_key(backend, session_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Remove specific `(backend, session_id)` entries from `sessions_to_cleanup` after cleanup
+    /// succeeds, preserving any newly enqueued concurrent entries and clearing attempt counters.
     pub fn remove_cleaned_sessions(&mut self, cleaned: &[(String, String)]) -> bool {
-        if cleaned.is_empty() || self.sessions_to_cleanup.is_empty() {
+        if cleaned.is_empty() {
             return false;
         }
         let before = self.sessions_to_cleanup.len();
+        let before_attempts = self.session_cleanup_attempts.len();
         self.sessions_to_cleanup.retain(|h| {
             !cleaned
                 .iter()
                 .any(|(b, id)| h.backend == *b && h.session_id == *id)
         });
+        for (b, id) in cleaned {
+            self.session_cleanup_attempts
+                .remove(&session_cleanup_key(b, id));
+        }
         self.sessions_to_cleanup.len() != before
+            || self.session_cleanup_attempts.len() != before_attempts
+    }
+
+    /// Increment failed cleanup retry counters for `failed` handles. Retains entries below
+    /// `max_attempts` for subsequent retries and drops handles that reach `max_attempts`,
+    /// returning `(changed, dropped_handles)`.
+    pub fn record_failed_session_cleanups(
+        &mut self,
+        failed: &[(String, String)],
+        max_attempts: u32,
+    ) -> (bool, Vec<(String, String)>) {
+        if failed.is_empty() {
+            return (false, Vec::new());
+        }
+        let mut changed = false;
+        let mut dropped = Vec::new();
+        for (b, id) in failed {
+            let exists = self
+                .sessions_to_cleanup
+                .iter()
+                .any(|h| h.backend == *b && h.session_id == *id);
+            if !exists {
+                continue;
+            }
+            let key = session_cleanup_key(b, id);
+            let next_attempts = self
+                .session_cleanup_attempts
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            changed = true;
+            if next_attempts >= max_attempts {
+                self.sessions_to_cleanup
+                    .retain(|h| !(h.backend == *b && h.session_id == *id));
+                self.session_cleanup_attempts.remove(&key);
+                dropped.push((b.clone(), id.clone()));
+            } else {
+                self.session_cleanup_attempts.insert(key, next_attempts);
+            }
+        }
+        self.prune_stale_cleanup_attempts();
+        (changed, dropped)
     }
 
     /// Take all queued sessions for cleanup, deduplicated and excluding the active `backend_session`.
     pub fn take_sessions_to_cleanup(&mut self) -> Vec<SessionHandle> {
         let out = self.pending_sessions_to_cleanup();
         self.sessions_to_cleanup.clear();
+        self.session_cleanup_attempts.clear();
         out
     }
 
@@ -1407,6 +1536,7 @@ impl State {
         while self.step_meta.len() > MAX_STEP_OFFSETS {
             if let Some(&oldest) = self.step_meta.keys().next() {
                 self.step_meta.remove(&oldest);
+                self.step_meta_truncated = true;
             } else {
                 break;
             }
@@ -2593,10 +2723,125 @@ mod tests {
         let legacy_cursor = r#"{"byte_offset":42,"line_no":3,"max_reviewed_step":2}"#;
         let parsed_cur: ReviewCursor = serde_json::from_str(legacy_cursor).unwrap();
         assert!(parsed_cur.turn_modified_paths.is_empty());
+        assert!(!parsed_cur.turn_modified_paths_overflowed);
         assert!(
             !serde_json::to_string(&parsed_cur)
                 .unwrap()
                 .contains("turn_modified_paths")
         );
+    }
+
+    #[test]
+    fn sf9_step_meta_truncation_sf7_overflow_flag_and_sf4_cleanup_retries() {
+        // 1. SF9: step_meta eviction at MAX_STEP_OFFSETS (2,000) sets `step_meta_truncated`
+        let mut st = State::default();
+        assert!(!st.step_meta_truncated);
+        for i in 0..=(MAX_STEP_OFFSETS as i64) {
+            st.record_step_meta(
+                i,
+                StepMeta {
+                    start_offset: (i as u64) * 10,
+                    end_offset: (i as u64) * 10 + 10,
+                    human_turn_seq: 1,
+                    ..StepMeta::default()
+                },
+            );
+        }
+        assert_eq!(st.step_meta.len(), MAX_STEP_OFFSETS);
+        assert!(st.step_meta_truncated);
+        let encoded = serde_json::to_string(&st).unwrap();
+        assert!(encoded.contains("\"step_meta_truncated\":true"));
+        let decoded: State = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.step_meta_truncated);
+        // Legacy state without field defaults to false
+        let legacy_st: State = serde_json::from_str(r#"{"conv_id":"old"}"#).unwrap();
+        assert!(!legacy_st.step_meta_truncated);
+
+        // 2. SF7: recording 129 unique turn_modified_paths sets turn_modified_paths_overflowed
+        let mut cur = ReviewCursor::default();
+        for i in 0..MAX_TURN_MODIFIED_PATHS {
+            cur.record_turn_modified_path(format!("src/file_{i:03}.rs"));
+        }
+        assert_eq!(cur.turn_modified_paths.len(), MAX_TURN_MODIFIED_PATHS);
+        assert!(!cur.turn_modified_paths_overflowed);
+        // Duplicate of existing path does NOT trigger overflow
+        cur.record_turn_modified_path("src/file_000.rs".into());
+        assert!(!cur.turn_modified_paths_overflowed);
+        // 129th unique path triggers overflow!
+        cur.record_turn_modified_path("src/file_128_overflow.rs".into());
+        assert!(cur.turn_modified_paths_overflowed);
+        assert_eq!(cur.turn_modified_paths.len(), MAX_TURN_MODIFIED_PATHS);
+        cur.clear_turn_modified_paths();
+        assert!(cur.turn_modified_paths.is_empty());
+        assert!(!cur.turn_modified_paths_overflowed);
+
+        // 3. SF4: record_failed_session_cleanups retains below max_attempts and drops at cap
+        let mut st_clean = State::default();
+        st_clean.enqueue_session_cleanup(SessionHandle {
+            backend: "codex".into(),
+            session_id: "019b0000-0000-7000-8000-0000000000a1".into(),
+            ..SessionHandle::default()
+        });
+        st_clean.enqueue_session_cleanup(SessionHandle {
+            backend: "codex".into(),
+            session_id: "019b0000-0000-7000-8000-0000000000a2".into(),
+            ..SessionHandle::default()
+        });
+        let pair1 = (
+            "codex".to_string(),
+            "019b0000-0000-7000-8000-0000000000a1".to_string(),
+        );
+        let pair2 = (
+            "codex".to_string(),
+            "019b0000-0000-7000-8000-0000000000a2".to_string(),
+        );
+
+        let (ch1, drop1) = st_clean.record_failed_session_cleanups(
+            std::slice::from_ref(&pair1),
+            MAX_SESSION_CLEANUP_ATTEMPTS,
+        );
+        assert!(ch1 && drop1.is_empty());
+        assert_eq!(
+            st_clean.session_cleanup_attempt_count(&pair1.0, &pair1.1),
+            1
+        );
+        assert_eq!(st_clean.sessions_to_cleanup.len(), 2);
+
+        let (ch2, drop2) = st_clean.record_failed_session_cleanups(
+            std::slice::from_ref(&pair1),
+            MAX_SESSION_CLEANUP_ATTEMPTS,
+        );
+        assert!(ch2 && drop2.is_empty());
+        assert_eq!(
+            st_clean.session_cleanup_attempt_count(&pair1.0, &pair1.1),
+            2
+        );
+        assert_eq!(st_clean.sessions_to_cleanup.len(), 2);
+
+        // Attempt 3 hits cap -> dropped cleanly along with its attempt counter
+        let (ch3, drop3) = st_clean.record_failed_session_cleanups(
+            std::slice::from_ref(&pair1),
+            MAX_SESSION_CLEANUP_ATTEMPTS,
+        );
+        assert!(ch3 && drop3 == vec![pair1.clone()]);
+        assert_eq!(
+            st_clean.session_cleanup_attempt_count(&pair1.0, &pair1.1),
+            0
+        );
+        assert_eq!(st_clean.sessions_to_cleanup.len(), 1);
+        assert_eq!(st_clean.sessions_to_cleanup[0].session_id, pair2.1);
+
+        // Succeeding on pair2 removes it and clears any attempt count
+        let _ = st_clean.record_failed_session_cleanups(
+            std::slice::from_ref(&pair2),
+            MAX_SESSION_CLEANUP_ATTEMPTS,
+        );
+        assert_eq!(
+            st_clean.session_cleanup_attempt_count(&pair2.0, &pair2.1),
+            1
+        );
+        assert!(st_clean.remove_cleaned_sessions(std::slice::from_ref(&pair2)));
+        assert!(st_clean.sessions_to_cleanup.is_empty());
+        assert!(st_clean.session_cleanup_attempts.is_empty());
     }
 }

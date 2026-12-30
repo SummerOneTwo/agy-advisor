@@ -31,7 +31,7 @@ From an external terminal, select a conversation with `--conv <id-prefix>` or `-
 | `backend <id> [--workspace\|--global]` | Switch backend (validated with `detect`). |
 | `dump [raw] [-n N]` | Structured audit entries from `advisor.jsonl`. `raw` adds recent raw backend event streams. |
 | `diag [--out <dir>]` | Export a scrubbed diagnostic bundle: effective config and its sources, doctor report, `global-error.jsonl` tail, `state.json`, the three logs, and recent normal + failed runs. |
-| `ask [focus]` | Boundedly drains any blocking automatic `Pending FinalTarget`, then runs one synchronous review now (with 4-field snapshot validation, never marking automatic `FinalSlot`s verified) and hands off pending work on exit. Results land in cards. |
+| `ask [focus]` | Boundedly drains any blocking automatic `Pending FinalTarget`, then runs one synchronous review now (with full prepare snapshot validation, never marking automatic `FinalSlot`s verified) and hands off pending work on exit. Results land in cards. |
 | `reset` | Preempt active reviews, reconcile attempts strictly older than the reset generation (`reset_target_generation`), end the backend session, clear the emission guard, and reset the health circuit breaker. |
 | `gc [--days N]` | Delete conversations and diag bundles inactive for more than N days (default 14). |
 
@@ -91,16 +91,16 @@ Codex additionally gets `$CODEX_HOME/agy-advisor.config.toml` ([backends.md](./b
 There are three per-conversation JSONL streams, each with a single writer: hooks write `hook.jsonl`; the process holding `reviewer.lock` writes `reviewer.jsonl` and `advisor.jsonl`. This avoids cross-process locking and Windows rotation conflicts ([ADR 0005](./adr/0005-split-jsonl-observability.md)).
 
 - `hook.jsonl`: `{ts_ms, pid, hook, inv, turn, gen, elapsed_ms, action, reason, detail}`. Reason codes are listed in [lifecycle.md](./lifecycle.md#reading-hookjsonl).
-- `reviewer.jsonl`: `reviewer_start`, `batch_scan` (cursor range, dead bytes skipped, meaningful steps, `wip_batch` / `final_batch`), `backend_invoke_start` / `backend_invoke_end` (model, effort and source, prompt bytes, elapsed, tool calls, tokens, shadow metrology, error), `session_rotate` (`token_budget`, `max_reviews`, `idle_cache_ttl`, `model_switch_no_hot_resume`, `effort_switch_no_hot_resume`, …), `session_cleanup` (post-review deferred cleanup status and elapsed time), `reviewer_exit` (`idle_timeout`, `min_batch_steps_not_met`, `max_reviews_per_turn`, …).
-- `advisor.jsonl`: one audit record per backend run, including boundary (`in_progress` / `paused_awaiting_async` / `final`), shadow metrology (`api_turns_est`, `tool_waves`, `usage_mode`, `est_context_tokens`, `idle_ms`, `rotation_reason`, `digest_bytes`, `goal_recovered`, `masked_count`, `live_bytes`), every raw note and its disposition (queued pending / late card / replaced undelivered / duplicate / budget / platitude / quarantined / stale generation / dead branch / discarded async pause) and retracted ids.
+- `reviewer.jsonl`: `reviewer_start`, `batch_scan` (cursor range, dead bytes skipped, meaningful steps, `wip_batch` / `final_batch`), `backend_invoke_start` / `backend_invoke_end` (model, effort and source, prompt bytes, elapsed, tool calls, tokens, flattened `ReviewMetrology` excluding `rotation_reason`, error — does not duplicate `digest_bytes` / `goal_recovered` / `masked_count` / `live_bytes`), `session_rotate` (`token_budget`, `max_reviews`, `idle_cache_ttl`, `model_switch_no_hot_resume`, `effort_switch_no_hot_resume`, …), `session_cleanup` (post-review deferred cleanup status, retry attempts, and elapsed time), `reviewer_exit` (`idle_timeout`, `min_batch_steps_not_met`, `max_reviews_per_turn`, …).
+- `advisor.jsonl`: one audit record per backend run (`AdvisorAudit` in [src/obs.rs](../src/obs.rs)), including boundary (`in_progress` / `paused_awaiting_async` / `final`), full flattened `ReviewMetrology` (including `rotation_reason`), the four top-level digest/masking metrics (`digest_bytes`, `goal_recovered`, `masked_count`, `live_bytes`), every raw note and its disposition (queued pending / late card / replaced undelivered / duplicate / budget / platitude / quarantined / stale generation / dead branch / discarded async pause), and retracted ids.
 
-`ctl logs` merges them into one timeline:
+`ctl logs` merges them into one timeline (synthetic illustrative excerpt):
 
 ```text
-07:29:35.028Z [Stop       inv#29] action=spawn reason=spawned_reviewer (9ms) {"child_pid":27257}
-07:29:35.075Z [Reviewer  ] event=backend_invoke_start reason=resume {"model":"acme/model-x","effort":"high",...}
-07:29:44.228Z [Audit     ] run#000011-27257 succeeded in 9.1s (model=acme/model-x, effort=high, steps=66..69, tools=2, tok=34212in/385out, raw_notes=1)
-07:29:44.293Z [Stop       inv#29] action=allow reason=final_review_clean (9274ms)
+00:00:01.000Z [Stop       inv#10] action=spawn reason=spawned_reviewer (5ms) {"child_pid":1000}
+00:00:01.050Z [Reviewer  ] event=backend_invoke_start reason=resume {"model":"acme/model-x","effort":"high",...}
+00:00:04.250Z [Audit     ] run#000001-1000 succeeded in 3.2s (model=acme/model-x, effort=high, steps=10..14, tools=2, tok=12000in/200out, raw_notes=1)
+00:00:04.300Z [Stop       inv#10] action=allow reason=final_review_clean (3300ms)
 ```
 
 `tools=` is the number of read-only tool calls the reviewer made in that run.

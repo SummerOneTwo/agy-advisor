@@ -13,8 +13,8 @@ use crate::render::{
 use crate::safety;
 pub use crate::state::DIGEST_HISTORY_WINDOW_BYTES;
 use crate::state::{
-    AwaitingHostStop, ByteCursor, ByteRange, FlushKind, ReviewCursor, ReviewSignals, Rewind, State,
-    StepMeta, ToolRef, sha256_hex,
+    AwaitingHostStop, ByteCursor, ByteRange, FlushKind, MAX_TURN_MODIFIED_PATHS, ReviewCursor,
+    ReviewSignals, Rewind, State, StepMeta, ToolRef, sha256_hex,
 };
 
 const TAIL_SEED_WINDOWS: &[u64] = &[320 * 1024, 512 * 1024, 1024 * 1024];
@@ -31,6 +31,8 @@ pub const DIGEST_FULL_READER_MAX_LINE_BYTES: usize = 512 * 1024;
 
 const DIGEST_OUTER_HEADER: &str = "[Context digest — recent session background]\n";
 
+/// Legacy scan-window helper kept for `build_tail_digest_from`; production structured digests
+/// use the unified `DIGEST_HISTORY_WINDOW_BYTES` (256 KiB) constant directly.
 pub fn digest_scan_window(max_bytes: usize) -> u64 {
     (max_bytes as u64).saturating_mul(6).max(64 * 1024)
 }
@@ -765,6 +767,7 @@ pub fn apply_prescanned_tail_seed(state: &mut State, res: PreScannedTail) {
     // Reset branch-tracking state cleanly so repeated tail seeds never leak stale offsets
     state.step_offsets.clear();
     state.step_meta.clear();
+    state.step_meta_truncated = false;
     state.step_offsets_floor_step = 0;
     state.user_turn_steps.clear();
     state.dead_ranges.clear();
@@ -828,6 +831,7 @@ pub fn apply_prescanned_tail_seed(state: &mut State, res: PreScannedTail) {
             pending_async: Default::default(),
             async_overflow: false,
             turn_modified_paths: Default::default(),
+            turn_modified_paths_overflowed: false,
         };
     } else {
         state.awaiting_host_stop =
@@ -851,6 +855,7 @@ pub fn apply_prescanned_tail_seed(state: &mut State, res: PreScannedTail) {
             pending_async: Default::default(),
             async_overflow: false,
             turn_modified_paths: Default::default(),
+            turn_modified_paths_overflowed: false,
         };
     }
     // Re-align step_meta human_turn_seq for the trailing turn if needed, and compute unread signals
@@ -866,10 +871,10 @@ pub fn apply_prescanned_tail_seed(state: &mut State, res: PreScannedTail) {
 
 /// First attach or `/advisor on` tail seeding (docs/lifecycle.md):
 /// Positions `meta` at the last complete `\n` in `transcript.jsonl`, replays trailing lines
-/// (expanding window up to 1 MiB so at least `digest_scan_window(DIGEST_MAX_BYTES)` = 96 KiB
+/// (expanding window up to 1 MiB so at least `DIGEST_HISTORY_WINDOW_BYTES` = 256 KiB
 /// preceding the final `review_cursor.byte_offset` is covered for dead-range reconstruction when
 /// possible), and initializes `trusted_dead_range_floor_offset` to the verified scan floor so
-/// `build_tail_digest` never exposes unverified discarded bytes preceding the tail window.
+/// `build_structured_digest` never exposes unverified discarded bytes preceding the tail window.
 pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result<(), String> {
     if let Some(scanned) = prescan_tail_seed(
         transcript_path,
@@ -881,8 +886,8 @@ pub fn seed_state_from_tail(state: &mut State, transcript_path: &Path) -> Result
     Ok(())
 }
 
-/// Build a bounded `max_bytes` scrubbed background digest of recent live steps preceding `before_offset`,
-/// skipping any bytes in `dead_ranges` so discarded rewind branches never leak into rotated sessions.
+/// Legacy raw-tail digest builder retained for compatibility tests; production reviews use
+/// `build_structured_digest` (unified 256 KiB trusted window, strictly 16 KiB capped).
 pub fn build_tail_digest(
     transcript_path: &Path,
     before_offset: u64,
@@ -900,8 +905,8 @@ pub fn build_tail_digest(
     )
 }
 
-/// Like `build_tail_digest`, strictly clipped above `trusted_floor_offset` so discarded bytes
-/// preceding a tail-seeding window or unindexed rewind boundary are NEVER exposed.
+/// Legacy raw-tail digest builder clipped above `trusted_floor_offset`; production reviews use
+/// `build_structured_digest`.
 pub fn build_tail_digest_from(
     transcript_path: &Path,
     before_offset: u64,
@@ -1027,8 +1032,9 @@ pub struct BoundedDigestWriter {
 
 impl BoundedDigestWriter {
     pub fn new(cap: usize) -> Self {
+        let cap = cap.min(DIGEST_MAX_BYTES);
         Self {
-            buf: String::with_capacity(cap.min(DIGEST_MAX_BYTES)),
+            buf: String::with_capacity(cap),
             cap,
         }
     }
@@ -1238,16 +1244,29 @@ fn is_still_running_system_msg(content: &str) -> bool {
     content.to_ascii_lowercase().contains("still running")
 }
 
-fn has_positive_completion_phrasing(content: &str) -> bool {
+/// True ONLY for explicit structured host task-completion headers (never bare `"completed"` or
+/// `"exited"` in arbitrary progress output) without failure/error indicators (MF6).
+/// Used solely to transition a matched `Running` background task to `Unknown` (finished with
+/// unverified exit code) rather than falsely promoting `Inconclusive` to `Succeeded`.
+fn has_structured_completion_without_errors(content: &str) -> bool {
     if is_still_running_system_msg(content) {
         return false;
     }
     let low = content.to_ascii_lowercase();
-    low.contains("task finished")
-        || low.contains("finished with result")
+    let has_structured_header = low.contains("task finished with result:")
         || low.contains("command finished")
-        || low.contains("completed")
-        || low.contains("exited")
+        || low.contains("task finished:");
+    if !has_structured_header {
+        return false;
+    }
+    let has_error_indicator = low.contains("failed")
+        || low.contains("error")
+        || low.contains("panic")
+        || low.contains("timed out")
+        || low.contains("killed")
+        || low.contains("exception")
+        || low.contains("abort");
+    !has_error_indicator
 }
 
 fn sender_matches_task_id(sender: &str, task_id: &str) -> bool {
@@ -1269,9 +1288,10 @@ fn sender_matches_task_id(sender: &str, task_id: &str) -> bool {
     false
 }
 
-/// Build the structured, artifact-anchored context digest strictly bounded to `max_bytes`
-/// (`DIGEST_MAX_BYTES = 16_384`), consuming ONLY live non-dead rows from one single forward pass
-/// over `[effective_trusted_floor, target.before_offset)`.
+/// Build the structured, artifact-anchored context digest strictly bounded to
+/// `max_bytes.min(DIGEST_MAX_BYTES)` (`DIGEST_MAX_BYTES = 16_384`), consuming ONLY live non-dead
+/// rows from one bounded disk read over `[effective_trusted_floor, target.before_offset)` (up to
+/// 256 KiB) followed by a bounded two-pass in-memory scan over the parsed slice.
 pub fn build_structured_digest(
     transcript_path: &Path,
     state: &State,
@@ -1301,7 +1321,8 @@ pub fn build_structured_digest_with_budget(
     cfg: &Config,
     reader_budget: FullReaderBudget,
 ) -> StructuredDigest {
-    if max_bytes == 0 {
+    let effective_max_bytes = max_bytes.min(DIGEST_MAX_BYTES);
+    if effective_max_bytes == 0 {
         return StructuredDigest::default();
     }
 
@@ -1373,88 +1394,30 @@ pub fn build_structured_digest_with_budget(
                 Some(1)
             } else {
                 known_before_line_no.and_then(|bln| {
-                    (bln >= slice_complete_lines).then_some(bln - slice_complete_lines + 1)
+                    bln.checked_sub(slice_complete_lines)
+                        .and_then(|diff| diff.checked_add(1))
                 })
             };
 
-            let window_clipped = slice_start_offset > 0 || effective_trusted_floor > 0;
-            let mut ctrl_verified = !window_clipped;
-            let mut in_ctrl = false;
-            let mut pairing: BTreeMap<i64, ToolRef> = BTreeMap::new();
-            let mut pairing_evicted = false;
-            let mut full_reader = FullTranscriptReader::for_compact_path_bounded(
-                transcript_path,
-                reader_budget.max_total_read_bytes,
-                reader_budget.max_expansions,
-                reader_budget.max_line_bytes,
-            );
-            let redact_globs = cfg.build_redact_globset();
-
-            // Pre-collect non-sensitive edited paths across live rows in `slice` (plus current-turn
-            // modified paths from cursor) so files edited anywhere in the digest window are NEVER
-            // replaced with stale disk `Locator` pointers!
-            let mut modified_paths: BTreeSet<String> =
-                state.review_cursor.turn_modified_paths.clone();
-            {
-                let mut pre_offset = slice_start_offset;
-                let mut pre_ctrl_verified = !window_clipped;
-                let mut pre_in_ctrl = false;
-                for line_bytes in slice.split_inclusive(|&b| b == b'\n') {
-                    if !line_bytes.ends_with(b"\n") {
-                        break;
-                    }
-                    let line_offset = pre_offset;
-                    pre_offset += line_bytes.len() as u64;
-                    if line_bytes.iter().all(|b| b.is_ascii_whitespace())
-                        || state
-                            .dead_ranges
-                            .iter()
-                            .any(|r| r.contains_offset(line_offset))
-                    {
-                        continue;
-                    }
-                    let Ok(line_str) = std::str::from_utf8(line_bytes) else {
-                        continue;
-                    };
-                    let Ok(step) = serde_json::from_str::<RawStep>(line_str) else {
-                        continue;
-                    };
-                    if step.valid_step_index().is_none() {
-                        continue;
-                    }
-                    if step.step_type == "USER_INPUT" {
-                        let req = extract_user_request(&step.content);
-                        pre_ctrl_verified = true;
-                        pre_in_ctrl = is_control_command(&req);
-                        continue;
-                    }
-                    if pre_in_ctrl || !pre_ctrl_verified {
-                        continue;
-                    }
-                    if step.step_type == "PLANNER_RESPONSE"
-                        && !matches!(step.status.as_str(), "CANCELED" | "INVALID")
-                    {
-                        for tc in &step.tool_calls {
-                            for p in
-                                render::extract_non_sensitive_edit_paths(tc, ws_opt, &redact_globs)
-                            {
-                                modified_paths.insert(p);
-                            }
-                        }
-                    }
-                }
+            struct ParsedDigestRow {
+                line_offset: u64,
+                physical_line_no: u64,
+                step_idx: i64,
+                step: RawStep,
             }
 
-            let mut cur_offset = slice_start_offset;
-
+            // Parse live non-dead JSONL lines ONCE in memory from the single bounded 256 KiB disk
+            // read, advancing physical_line_no across every physical line (empty, invalid, dead,
+            // and control lines) so FullTranscriptReader stays 1:1 aligned (S6, N2).
+            let mut parsed_rows: Vec<ParsedDigestRow> = Vec::new();
+            let mut parse_offset = slice_start_offset;
             for line_bytes in slice.split_inclusive(|&b| b == b'\n') {
                 if !line_bytes.ends_with(b"\n") {
                     break;
                 }
-                let line_offset = cur_offset;
-                cur_offset += line_bytes.len() as u64;
+                let line_offset = parse_offset;
+                parse_offset += line_bytes.len() as u64;
 
-                // Always advance physical line_no across empty, invalid, dead, and control lines (S6).
                 let physical_line_no = next_line_no.unwrap_or(0);
                 if let Some(ref mut ln) = next_line_no {
                     *ln = ln.saturating_add(1);
@@ -1479,6 +1442,112 @@ pub fn build_structured_digest_with_budget(
                 let Some(step_idx) = step.valid_step_index() else {
                     continue;
                 };
+                parsed_rows.push(ParsedDigestRow {
+                    line_offset,
+                    physical_line_no,
+                    step_idx,
+                    step,
+                });
+            }
+
+            let window_clipped = slice_start_offset > 0 || effective_trusted_floor > 0;
+            let slice_has_user_input = parsed_rows
+                .iter()
+                .any(|row| row.step.step_type == "USER_INPUT");
+            // SF6: When a single non-control turn exceeds 256 KiB and the digest window starts
+            // mid-turn without a USER_INPUT inside the slice, prove non-control state via:
+            //  (a) single-turn continuity when slice has no USER_INPUT and state/cursor proves
+            //      `!in_control_turn` at `target.before_offset` with non-empty `user_turn_steps`, or
+            //  (b) exact per-row `(step_idx, start_offset == line_offset)` membership in
+            //      `state.step_meta` (which strictly excludes `/advisor` control turns).
+            // Unpaired boundary `GENERIC` rows remain safely redacted via `window_clipped`.
+            let single_turn_non_ctrl_proven = !slice_has_user_input
+                && !state.user_turn_steps.is_empty()
+                && ((target.before_offset == state.meta.byte_offset && !state.in_control_turn)
+                    || (target.before_offset == state.review_cursor.byte_offset
+                        && !state.review_cursor.in_control_turn
+                        && state.review_cursor.current_turn_seq > 0));
+            let row_proven_non_control = |step_idx: i64, line_offset: u64| -> bool {
+                state
+                    .step_meta
+                    .get(&step_idx)
+                    .is_some_and(|m| m.start_offset == line_offset)
+            };
+
+            let mut ctrl_verified = !window_clipped || single_turn_non_ctrl_proven;
+            let mut in_ctrl = false;
+            let mut pairing: BTreeMap<i64, ToolRef> = BTreeMap::new();
+            let mut pairing_evicted = false;
+            let mut full_reader = FullTranscriptReader::for_compact_path_bounded(
+                transcript_path,
+                reader_budget.max_total_read_bytes,
+                reader_budget.max_expansions,
+                reader_budget.max_line_bytes,
+            );
+            let redact_globs = cfg.build_redact_globset();
+
+            // Pass 1 (in-memory over parsed_rows): pre-collect non-sensitive edited paths across
+            // verified live rows (plus current-turn modified paths from cursor) so files edited
+            // anywhere in the digest window are NEVER replaced with stale disk `Locator` pointers!
+            let mut modified_paths: BTreeSet<String> =
+                state.review_cursor.turn_modified_paths.clone();
+            let mut modified_paths_overflowed = state.review_cursor.turn_modified_paths_overflowed;
+            {
+                let mut pre_ctrl_verified = !window_clipped || single_turn_non_ctrl_proven;
+                let mut pre_in_ctrl = false;
+                for row in &parsed_rows {
+                    let step = &row.step;
+                    if step.step_type == "USER_INPUT" {
+                        let req = extract_user_request(&step.content);
+                        pre_ctrl_verified = true;
+                        pre_in_ctrl = is_control_command(&req);
+                        continue;
+                    }
+                    if !pre_ctrl_verified && row_proven_non_control(row.step_idx, row.line_offset) {
+                        pre_ctrl_verified = true;
+                        pre_in_ctrl = false;
+                    }
+                    if pre_in_ctrl || !pre_ctrl_verified {
+                        continue;
+                    }
+                    if step.step_type == "PLANNER_RESPONSE"
+                        && !matches!(step.status.as_str(), "CANCELED" | "INVALID")
+                    {
+                        for tc in &step.tool_calls {
+                            if is_explicit_edit_tool(&tc.name) {
+                                if render::tool_targets_sensitive_path_in_workspace(
+                                    tc,
+                                    ws_opt,
+                                    &redact_globs,
+                                ) {
+                                    modified_paths_overflowed = true;
+                                } else {
+                                    for p in render::extract_non_sensitive_edit_paths(
+                                        tc,
+                                        ws_opt,
+                                        &redact_globs,
+                                    ) {
+                                        if !modified_paths.contains(&p) {
+                                            if modified_paths.len() < MAX_TURN_MODIFIED_PATHS {
+                                                modified_paths.insert(p);
+                                            } else {
+                                                modified_paths_overflowed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Pass 2 (in-memory over parsed_rows): build [User Goal], Ledger, and [Recent Steps].
+            for row in parsed_rows {
+                let line_offset = row.line_offset;
+                let physical_line_no = row.physical_line_no;
+                let step_idx = row.step_idx;
+                let step = row.step;
 
                 if step.step_type == "USER_INPUT" {
                     let req = extract_user_request(&step.content);
@@ -1505,7 +1574,8 @@ pub fn build_structured_digest_with_budget(
                         &mut full_reader,
                         cfg,
                         &redact_globs,
-                        RenderOptions::digest(ws_opt, cfg.read_file_render, Some(&modified_paths)),
+                        RenderOptions::digest(ws_opt, cfg.read_file_render, Some(&modified_paths))
+                            .with_modified_paths_overflowed(modified_paths_overflowed),
                     );
                     if !r.text.is_empty() {
                         recent_chunks.push(DigestChunk {
@@ -1516,13 +1586,19 @@ pub fn build_structured_digest_with_budget(
                     continue;
                 }
 
+                if !ctrl_verified && row_proven_non_control(step_idx, line_offset) {
+                    ctrl_verified = true;
+                    in_ctrl = false;
+                }
+
                 if in_ctrl {
                     continue;
                 }
 
-                // M4: before `in_ctrl` is established by a verified `USER_INPUT` inside a clipped
-                // window, NEVER emit raw content from unverified pre-boundary steps (prevents
-                // cross-window `.env` outputs and `/advisor` control steps from leaking).
+                // M4: before `in_ctrl` is established by a verified `USER_INPUT` or trusted
+                // boundary metadata inside a clipped window, NEVER emit raw content from unverified
+                // pre-boundary steps (prevents cross-window `.env` outputs and `/advisor` control
+                // steps from leaking).
                 if !ctrl_verified {
                     if step.step_type == "GENERIC" {
                         recent_chunks.push(DigestChunk {
@@ -1552,45 +1628,60 @@ pub fn build_structured_digest_with_budget(
                             .unwrap_or(step.tool_calls.as_slice());
 
                         let mut newly_modified: Vec<String> = Vec::new();
+                        let mut newly_overflowed = false;
                         for (i, tc) in effective_calls.iter().enumerate() {
                             let result_step = step_idx + 1 + i as i64;
                             if is_explicit_edit_tool(&tc.name) {
-                                for p in render::extract_non_sensitive_edit_paths(
-                                    tc,
-                                    ws_opt,
-                                    &redact_globs,
-                                ) {
-                                    if modified_paths.insert(p.clone()) {
-                                        newly_modified.push(p);
-                                    }
-                                }
                                 let is_sensitive = render::tool_targets_sensitive_path_in_workspace(
                                     tc,
                                     ws_opt,
                                     &redact_globs,
                                 );
+                                if is_sensitive {
+                                    if !modified_paths_overflowed {
+                                        modified_paths_overflowed = true;
+                                        newly_overflowed = true;
+                                    }
+                                } else {
+                                    for p in render::extract_non_sensitive_edit_paths(
+                                        tc,
+                                        ws_opt,
+                                        &redact_globs,
+                                    ) {
+                                        if !modified_paths.contains(&p) {
+                                            if modified_paths.len() < MAX_TURN_MODIFIED_PATHS {
+                                                modified_paths.insert(p.clone());
+                                                newly_modified.push(p);
+                                            } else if !modified_paths_overflowed {
+                                                modified_paths_overflowed = true;
+                                                newly_overflowed = true;
+                                            }
+                                        }
+                                    }
+                                }
                                 let initial_outcome = if step.status == "DONE" {
                                     EditOutcome::Attempted
                                 } else {
                                     EditOutcome::Unknown
                                 };
-                                for target_path in render::extract_edit_targets_in_workspace(
+                                for target in render::extract_edit_ledger_targets_in_workspace(
                                     tc,
                                     ws_opt,
                                     &redact_globs,
                                 ) {
                                     let entry_idx = if let Some(&existing) =
-                                        edit_index_by_target.get(&target_path)
+                                        edit_index_by_target.get(&target.dedup_key)
                                     {
+                                        edit_entries[existing].target = target.display_label;
                                         edit_entries[existing].outcome = initial_outcome;
                                         edit_entries[existing].last_call_step = step_idx;
                                         edit_entries[existing].error_snippet = None;
                                         existing
                                     } else {
                                         let idx = edit_entries.len();
-                                        edit_index_by_target.insert(target_path.clone(), idx);
+                                        edit_index_by_target.insert(target.dedup_key, idx);
                                         edit_entries.push(EditLedgerEntry {
-                                            target: target_path,
+                                            target: target.display_label,
                                             outcome: initial_outcome,
                                             last_call_step: step_idx,
                                             error_snippet: None,
@@ -1600,7 +1691,7 @@ pub fn build_structured_digest_with_budget(
                                     pending_edit_results.entry(result_step).or_default().push((
                                         entry_idx,
                                         step_idx,
-                                        is_sensitive,
+                                        is_sensitive || target.is_sensitive,
                                     ));
                                 }
                             } else if tc.name == "run_command" {
@@ -1628,7 +1719,13 @@ pub fn build_structured_digest_with_budget(
                             }
                         }
 
-                        if !newly_modified.is_empty() {
+                        if newly_overflowed {
+                            for chunk in &mut recent_chunks {
+                                if let Some(taken) = chunk.locator_fallback.take() {
+                                    chunk.text = taken.fallback_text;
+                                }
+                            }
+                        } else if !newly_modified.is_empty() {
                             for chunk in &mut recent_chunks {
                                 if let Some(ref fb) = chunk.locator_fallback
                                     && newly_modified.iter().any(|k| {
@@ -1653,7 +1750,8 @@ pub fn build_structured_digest_with_budget(
                                 ws_opt,
                                 cfg.read_file_render,
                                 Some(&modified_paths),
-                            ),
+                            )
+                            .with_modified_paths_overflowed(modified_paths_overflowed),
                         );
                         if r.pairing_evicted {
                             pairing_evicted = true;
@@ -1716,7 +1814,8 @@ pub fn build_structured_digest_with_budget(
                             }
                         }
 
-                        // M13: pair GENERIC result with command ledger entry
+                        // M13 + MF6: pair GENERIC result with command ledger entry without promoting
+                        // `CommandBodyVerdict::Inconclusive` to `Succeeded`.
                         if let Some(&cmd_idx) = pending_cmd_results.get(&step_idx) {
                             let entry = &mut cmd_entries[cmd_idx];
                             let raw_err = step.error_text();
@@ -1758,9 +1857,13 @@ pub fn build_structured_digest_with_budget(
                                                 );
                                         }
                                     }
-                                    CommandBodyVerdict::ExplicitSuccess
-                                    | CommandBodyVerdict::Inconclusive => {
+                                    CommandBodyVerdict::ExplicitSuccess => {
                                         entry.outcome = CmdOutcome::Succeeded;
+                                        entry.exit_code = None;
+                                        entry.error_snippet = None;
+                                    }
+                                    CommandBodyVerdict::Inconclusive => {
+                                        entry.outcome = CmdOutcome::Unknown;
                                         entry.exit_code = None;
                                         entry.error_snippet = None;
                                     }
@@ -1782,7 +1885,8 @@ pub fn build_structured_digest_with_budget(
                                 ws_opt,
                                 cfg.read_file_render,
                                 Some(&modified_paths),
-                            ),
+                            )
+                            .with_modified_paths_overflowed(modified_paths_overflowed),
                         );
                         if !r.text.is_empty() {
                             recent_chunks.push(DigestChunk {
@@ -1796,22 +1900,17 @@ pub fn build_structured_digest_with_budget(
                             continue;
                         }
                         if step.source != "SYSTEM_SDK" {
-                            let matched_idx = if let Some(sender) =
-                                render::extract_message_sender(&step.content)
-                            {
-                                cmd_entries.iter().position(|c| {
-                                    c.outcome == CmdOutcome::Running
-                                        && c.task_id
-                                            .as_deref()
-                                            .is_some_and(|tid| sender_matches_task_id(&sender, tid))
-                                })
-                            } else if step.content.contains("Task finished with result:") {
-                                cmd_entries
-                                    .iter()
-                                    .position(|c| c.outcome == CmdOutcome::Running)
-                            } else {
-                                None
-                            };
+                            // MF6: Strictly require a sender/task-id match; never blindly match a
+                            // senderless `Task finished with result:` to the first Running command.
+                            let matched_idx = render::extract_message_sender(&step.content)
+                                .and_then(|sender| {
+                                    cmd_entries.iter().position(|c| {
+                                        c.outcome == CmdOutcome::Running
+                                            && c.task_id.as_deref().is_some_and(|tid| {
+                                                sender_matches_task_id(&sender, tid)
+                                            })
+                                    })
+                                });
                             if let Some(cidx) = matched_idx {
                                 let entry = &mut cmd_entries[cidx];
                                 if is_still_running_system_msg(&step.content) {
@@ -1836,8 +1935,15 @@ pub fn build_structured_digest_with_budget(
                                             entry.error_snippet = None;
                                         }
                                         CommandBodyVerdict::Inconclusive => {
-                                            if has_positive_completion_phrasing(&step.content) {
-                                                entry.outcome = CmdOutcome::Succeeded;
+                                            // MF6: Never promote Inconclusive to Succeeded; only
+                                            // transition from Running -> Unknown when an explicit
+                                            // structured host completion header is present without
+                                            // error indicators (generic "completed"/"exited" stays
+                                            // Running).
+                                            if has_structured_completion_without_errors(
+                                                &step.content,
+                                            ) {
+                                                entry.outcome = CmdOutcome::Unknown;
                                                 entry.exit_code = None;
                                                 entry.error_snippet = None;
                                             }
@@ -1858,7 +1964,8 @@ pub fn build_structured_digest_with_budget(
                                 ws_opt,
                                 cfg.read_file_render,
                                 Some(&modified_paths),
-                            ),
+                            )
+                            .with_modified_paths_overflowed(modified_paths_overflowed),
                         );
                         if !r.text.is_empty() {
                             recent_chunks.push(DigestChunk {
@@ -1880,7 +1987,8 @@ pub fn build_structured_digest_with_budget(
                                 ws_opt,
                                 cfg.read_file_render,
                                 Some(&modified_paths),
-                            ),
+                            )
+                            .with_modified_paths_overflowed(modified_paths_overflowed),
                         );
                         if !r.text.is_empty() {
                             recent_chunks.push(DigestChunk {
@@ -1894,8 +2002,9 @@ pub fn build_structured_digest_with_budget(
         }
     }
 
-    // Assemble bounded structured digest (M12): hard cap `max_bytes` counting EVERY byte.
-    let mut out = BoundedDigestWriter::new(max_bytes);
+    // Assemble bounded structured digest (M12 + SF8): hard cap `effective_max_bytes <= DIGEST_MAX_BYTES`
+    // counting EVERY byte.
+    let mut out = BoundedDigestWriter::new(effective_max_bytes);
     let mut traj_only = String::new();
     if !out.try_push_str(DIGEST_OUTER_HEADER) {
         return StructuredDigest::default();
@@ -1924,12 +2033,31 @@ pub fn build_structured_digest_with_budget(
             "[Artifact & Verification Ledger]\n"
         };
         if sec.try_push_str(header) {
-            // Prepare up to last DIGEST_MAX_COMMANDS (5) command lines first so failed verification
-            // evidence is never crowded out by a long edit list.
-            let cmd_start = cmd_entries.len().saturating_sub(DIGEST_MAX_COMMANDS);
-            let cmd_lines: Vec<String> = cmd_entries[cmd_start..]
-                .iter()
-                .map(|c| {
+            // SF8: Prioritize newest Failed / Running commands over older routine passing commands
+            // when selecting up to DIGEST_MAX_COMMANDS (5), preserving chronological order.
+            let mut selected_cmd_indices: Vec<usize> = Vec::with_capacity(DIGEST_MAX_COMMANDS);
+            for (idx, c) in cmd_entries.iter().enumerate().rev() {
+                if selected_cmd_indices.len() >= DIGEST_MAX_COMMANDS {
+                    break;
+                }
+                if matches!(c.outcome, CmdOutcome::Failed | CmdOutcome::Running) {
+                    selected_cmd_indices.push(idx);
+                }
+            }
+            for (idx, _) in cmd_entries.iter().enumerate().rev() {
+                if selected_cmd_indices.len() >= DIGEST_MAX_COMMANDS {
+                    break;
+                }
+                if !selected_cmd_indices.contains(&idx) {
+                    selected_cmd_indices.push(idx);
+                }
+            }
+            selected_cmd_indices.sort_unstable();
+
+            let cmd_lines: Vec<String> = selected_cmd_indices
+                .into_iter()
+                .map(|idx| {
+                    let c = &cmd_entries[idx];
                     let status_str = match (c.outcome, c.exit_code) {
                         (CmdOutcome::Failed, Some(code)) => format!("failed (exit {code})"),
                         (other, _) => other.as_str().to_string(),
@@ -2136,7 +2264,7 @@ pub fn build_structured_digest_with_budget(
     }
 
     let text = out.into_string();
-    debug_assert!(text.len() <= max_bytes);
+    debug_assert!(text.len() <= effective_max_bytes && text.len() <= DIGEST_MAX_BYTES);
     let goal_recovered = if target.batch_contains_user_input {
         None
     } else {
@@ -2805,7 +2933,7 @@ pub fn read_batch_with_ceiling_in_workspace(
                 next_cursor.in_control_turn = false;
                 next_cursor.current_turn_seq = next_cursor.current_turn_seq.saturating_add(1);
                 next_cursor.clear_async();
-                next_cursor.turn_modified_paths.clear();
+                next_cursor.clear_turn_modified_paths();
                 batch.last_user_step = Some(
                     batch
                         .last_user_step
@@ -2826,7 +2954,9 @@ pub fn read_batch_with_ceiling_in_workspace(
         };
 
         // Track non-sensitive edit paths in `turn_modified_paths` and immediately downgrade any
-        // earlier buffered `Locator` chunk in this batch targeting the now-modified file!
+        // earlier buffered `Locator` chunk in this batch targeting a modified file (or all
+        // buffered `Locator` chunks if `turn_modified_paths` overflowed or a sensitive edit call
+        // occurred in this turn — MF8 + SF7)!
         if step.step_type == "PLANNER_RESPONSE"
             && !matches!(step.status.as_str(), "CANCELED" | "INVALID")
         {
@@ -2835,15 +2965,45 @@ pub fn read_batch_with_ceiling_in_workspace(
                 .filter(|fs| !fs.tool_calls.is_empty())
                 .map(|fs| fs.tool_calls.as_slice())
                 .unwrap_or(step.tool_calls.as_slice());
+            let prev_overflowed = next_cursor.turn_modified_paths_overflowed;
             let mut edited_keys: Vec<String> = Vec::new();
             for tc in effective_calls {
-                for p in render::extract_non_sensitive_edit_paths(tc, workspace_root, &redact_globs)
-                {
-                    next_cursor.record_turn_modified_path(p.clone());
-                    edited_keys.push(p);
+                if is_explicit_edit_tool(&tc.name) {
+                    if render::tool_targets_sensitive_path_in_workspace(
+                        tc,
+                        workspace_root,
+                        &redact_globs,
+                    ) {
+                        next_cursor.turn_modified_paths_overflowed = true;
+                    } else {
+                        for p in render::extract_non_sensitive_edit_paths(
+                            tc,
+                            workspace_root,
+                            &redact_globs,
+                        ) {
+                            next_cursor.record_turn_modified_path(p.clone());
+                            edited_keys.push(p);
+                        }
+                    }
                 }
             }
-            if !edited_keys.is_empty() {
+            let newly_overflowed = !prev_overflowed && next_cursor.turn_modified_paths_overflowed;
+            if newly_overflowed {
+                for chunk in &mut chunks {
+                    if let Some(taken) = chunk.locator_fallback.take() {
+                        rendered_bytes = rendered_bytes
+                            .saturating_sub(chunk.text.len())
+                            .saturating_add(taken.fallback_text.len());
+                        if chunk.masked && !taken.fallback_masked {
+                            batch.masked_count = batch.masked_count.saturating_sub(1);
+                        } else if !chunk.masked && taken.fallback_masked {
+                            batch.masked_count = batch.masked_count.saturating_add(1);
+                        }
+                        chunk.text = taken.fallback_text;
+                        chunk.masked = taken.fallback_masked;
+                    }
+                }
+            } else if !edited_keys.is_empty() {
                 for chunk in &mut chunks {
                     if let Some(ref fb) = chunk.locator_fallback
                         && edited_keys.iter().any(|k| {
@@ -2867,7 +3027,8 @@ pub fn read_batch_with_ceiling_in_workspace(
         }
 
         let render_opts = RenderOptions::live(workspace_root, cfg.read_file_render)
-            .with_modified_paths(Some(&next_cursor.turn_modified_paths));
+            .with_modified_paths(Some(&next_cursor.turn_modified_paths))
+            .with_modified_paths_overflowed(next_cursor.turn_modified_paths_overflowed);
         let rendered = render_step_with_options(
             &step,
             cur_line_no,
@@ -3556,7 +3717,7 @@ mod tests {
         // Case A: Split .env (PLANNER_RESPONSE before floor, GENERIC after floor)
         let l0 = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nInspect env\n</USER_REQUEST>"}"#;
         let l1 = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"/repo/.env\""}}]}"#;
-        let l2 = r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"PLAIN_ENV_HOST=internal.secret.corp\nSHORT_VAL=xyz"}"#;
+        let l2 = r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"PLAIN_ENV_HOST=db.example.invalid\nSHORT_VAL=xyz"}"#;
         let l3 = r#"{"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nNow fix parser\n</USER_REQUEST>"}"#;
         let l4 = r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/parser.rs\""}}]}"#;
         let l5 = r#"{"step_index":5,"source":"MODEL","type":"GENERIC","status":"DONE","content":"edited ok"}"#;
@@ -3828,8 +3989,12 @@ mod tests {
         let tr = tmp.path().join("transcript_ledger.jsonl");
         let cfg = Config::default();
 
-        let patch_arg = serde_json::to_string(
-            "*** Begin Patch\n*** Update File: src/multi_a.rs\n*** Add File: .env.local\n*** End Patch",
+        let clean_patch_arg = serde_json::to_string(
+            "*** Begin Patch\n*** Update File: src/multi_a.rs\n*** Add File: src/multi_b.rs\n*** End Patch",
+        )
+        .unwrap();
+        let mixed_sensitive_patch_arg = serde_json::to_string(
+            "*** Begin Patch\n*** Update File: src/secret_sibling.rs\n*** Add File: .env.local\n*** End Patch",
         )
         .unwrap();
         let lines = vec![
@@ -3840,9 +4005,12 @@ mod tests {
             // Edit 2: failed with secret in error (step 3 -> result step 4)
             r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"write_file","args":{"Path":"\"src/fail.rs\""}}]}"#.to_string(),
             r#"{"step_index":4,"source":"MODEL","type":"GENERIC","status":"ERROR","error":"permission denied OPENAI_API_KEY=sk-proj-editsecret1234567890abcdef"}"#.to_string(),
-            // Edit 3: apply_patch touching multi_a.rs + .env.local -> succeeded (step 5 -> result step 6)
-            format!(r#"{{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"apply_patch","args":{{"patch":{patch_arg}}}}}]}}"#),
+            // Edit 3a: clean multi-file apply_patch (step 5 -> result step 6)
+            format!(r#"{{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"apply_patch","args":{{"patch":{clean_patch_arg}}}}}]}}"#),
             r#"{"step_index":6,"source":"MODEL","type":"GENERIC","status":"DONE","content":"patched"}"#.to_string(),
+            // Edit 3b: mixed sensitive apply_patch (step 50 -> result step 51): whole-call redaction (MF8)!
+            format!(r#"{{"step_index":50,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"apply_patch","args":{{"patch":{mixed_sensitive_patch_arg}}}}}]}}"#),
+            r#"{"step_index":51,"source":"MODEL","type":"GENERIC","status":"DONE","content":"patched"}"#.to_string(),
             // Edit 4: unknown status (step 7 -> result step 8)
             r#"{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/weird.rs\""}}]}"#.to_string(),
             r#"{"step_index":8,"source":"MODEL","type":"GENERIC","status":"PENDING_MYSTERY","content":""}"#.to_string(),
@@ -3925,9 +4093,14 @@ mod tests {
         assert!(ledger.contains("- src/fail.rs [failed:"), "{ledger}");
         assert!(!t.contains("sk-proj-editsecret"), "{t}");
         assert!(ledger.contains("- src/multi_a.rs [succeeded]"), "{ledger}");
+        assert!(ledger.contains("- src/multi_b.rs [succeeded]"), "{ledger}");
         assert!(
             ledger.contains("- [redacted: sensitive path] [succeeded]"),
             "{ledger}"
+        );
+        assert!(
+            !t.contains("secret_sibling.rs"),
+            "MF8 whole-call sensitivity redaction must not leak sibling path from mixed apply_patch:\n{t}"
         );
         assert!(!t.contains(".env.local"), "{t}");
         assert!(ledger.contains("- src/weird.rs [unknown]"), "{ledger}");
@@ -4338,5 +4511,504 @@ mod tests {
         assert!(d_small.text.contains("AGENTS_HEAD_"));
         assert!(d_small.text.contains("GREP_HEAD_"));
         assert!(d_small.text.contains("SPILLED_HEAD_"));
+    }
+
+    #[test]
+    fn sf9_digest_line_no_underflow_never_panics_and_disables_full_expansion() {
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript_underflow.jsonl");
+        let full_tr = tmp.path().join("transcript_full.jsonl");
+        let cfg = Config::default();
+
+        let l0 = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nEarlier clipped line\n</USER_REQUEST>"}"#;
+        let l1 = r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nUnderflow target goal\n</USER_REQUEST>"}"#;
+        let l2_compact = r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/u.rs\"","Edits":"\"<truncated>\""}}],"truncated_fields":["tool_calls"]}"#;
+        let l2_full = r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/u.rs\"","Edits":"[{\"Target\":\"OLD\",\"Replacement\":\"SHOULD_NOT_EXPAND_ON_DRIFTED_LINE_NO\"}]"}}]}"#;
+        let l3 =
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#;
+        let l4 = r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Step 4"}"#;
+
+        let compact_body = format!("{l0}\n{l1}\n{l2_compact}\n{l3}\n{l4}\n");
+        let full_body = format!("{l0}\n{l1}\n{l2_full}\n{l3}\n{l4}\n");
+        fs::write(&tr, &compact_body).unwrap();
+        fs::write(&full_tr, &full_body).unwrap();
+
+        // Trusted floor after l0 -> slice has 4 complete lines, while stale review_cursor.line_no
+        // is only 2 (`bln = 2 < slice_complete_lines = 4`)! Must NOT panic and must disable full expansion.
+        let st = State {
+            human_turn_seq: 2,
+            user_turn_steps: vec![0, 1],
+            trusted_dead_range_floor_offset: (l0.len() + 1) as u64,
+            review_cursor: ReviewCursor {
+                byte_offset: compact_body.len() as u64,
+                line_no: 2,
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+        let digest = build_structured_digest(
+            &tr,
+            &st,
+            DigestTarget {
+                target_turn_seq: 2,
+                before_offset: compact_body.len() as u64,
+                batch_first_step: Some(5),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            &[],
+            DIGEST_MAX_BYTES,
+            &cfg,
+        );
+        assert!(
+            digest.text.contains("Underflow target goal"),
+            "{}",
+            digest.text
+        );
+        assert!(
+            digest.text.contains("src/u.rs [succeeded]"),
+            "{}",
+            digest.text
+        );
+        assert!(
+            !digest.text.contains("SHOULD_NOT_EXPAND_ON_DRIFTED_LINE_NO"),
+            "drifted line_no (< slice_complete_lines) must disable full-transcript expansion:\n{}",
+            digest.text
+        );
+    }
+
+    #[test]
+    fn sf8_bounded_digest_writer_hard_caps_at_16384_and_prioritizes_failed_running_commands() {
+        // 1. BoundedDigestWriter::new clamps self.cap to DIGEST_MAX_BYTES regardless of caller cap
+        let mut writer = BoundedDigestWriter::new(64 * 1024);
+        assert_eq!(writer.remaining(), DIGEST_MAX_BYTES);
+        assert!(!writer.try_push_str(&"x".repeat(DIGEST_MAX_BYTES + 1)));
+        assert!(writer.try_push_str(&"x".repeat(DIGEST_MAX_BYTES)));
+        assert_eq!(writer.len(), DIGEST_MAX_BYTES);
+        assert_eq!(writer.remaining(), 0);
+
+        // 2. Public build_structured_digest_with_budget also hard-caps at DIGEST_MAX_BYTES even
+        //    when caller requests 65,536 B, AND Ledger prioritizes early failed & running commands
+        //    over newer routine passing commands!
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript_sf8.jsonl");
+        let cfg = Config::default();
+
+        let mut lines = vec![
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nVerify SF8 hard cap and command prioritization\n</USER_REQUEST>"}"#.to_string(),
+            // Early failed command (cmd 0)
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"cargo test --lib\""}}]}"#.to_string(),
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Command exited with code 101\nerror: assertion failed"}"#.to_string(),
+            // Early still-running command (cmd 1)
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"cargo bench --all\""}}]}"#.to_string(),
+            r#"{"step_index":4,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: conv/task-4"}"#.to_string(),
+        ];
+        // Followed by 5 routine passing commands (cmds 2..6) + lots of step text (>25 KiB total)
+        let mut s = 5i64;
+        for i in 1..=5 {
+            lines.push(format!(
+                r#"{{"step_index":{s},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"run_command","args":{{"CommandLine":"\"echo routine_ok_{i}\""}}}}]}}"#
+            ));
+            lines.push(format!(
+                r#"{{"step_index":{},"source":"MODEL","type":"GENERIC","status":"DONE","content":"Command exited with code 0\n{}"}}"#,
+                s + 1,
+                "padding ".repeat(600)
+            ));
+            s += 2;
+        }
+        let body = format!("{}\n", lines.join("\n"));
+        fs::write(&tr, &body).unwrap();
+
+        let st = State {
+            human_turn_seq: 1,
+            user_turn_steps: vec![0],
+            review_cursor: ReviewCursor {
+                byte_offset: body.len() as u64,
+                line_no: lines.len() as u64,
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+        let digest = build_structured_digest_with_budget(
+            &tr,
+            &st,
+            DigestTarget {
+                target_turn_seq: 1,
+                before_offset: body.len() as u64,
+                batch_first_step: Some(s + 1),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            &[],
+            65_536, // Caller requests > 16,384 B!
+            &cfg,
+            FullReaderBudget::default(),
+        );
+        assert!(
+            digest.text.len() <= DIGEST_MAX_BYTES,
+            "public builder MUST hard-cap at DIGEST_MAX_BYTES (16384), got {}",
+            digest.text.len()
+        );
+        let ledger_start = digest
+            .text
+            .find("[Artifact & Verification Ledger]")
+            .unwrap();
+        let ledger_end = digest.text[ledger_start..]
+            .find("\n[Recent Steps]")
+            .map(|rel| ledger_start + rel)
+            .unwrap_or(digest.text.len());
+        let ledger = &digest.text[ledger_start..ledger_end];
+        assert!(
+            ledger.contains("`cargo test --lib` [failed (exit 101):"),
+            "earlier failed command must be prioritized over routine passing commands:\n{ledger}"
+        );
+        assert!(
+            ledger.contains("`cargo bench --all` [running]"),
+            "earlier running command must be prioritized over routine passing commands:\n{ledger}"
+        );
+        // Oldest routine passing commands dropped to make room for failed + running (5 total)
+        assert!(!ledger.contains("echo routine_ok_1"), "{ledger}");
+        assert!(!ledger.contains("echo routine_ok_2"), "{ledger}");
+        assert!(ledger.contains("echo routine_ok_5"), "{ledger}");
+    }
+
+    #[test]
+    fn mf6_inconclusive_verdicts_senderless_bg_tasks_and_long_or_redacted_edit_dedup() {
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript_mf6.jsonl");
+        let cfg = Config::default();
+
+        let long_prefix = format!(
+            "packages/{}",
+            (0..12)
+                .map(|i| format!("nested_component_{i:02}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let long_a = format!("{long_prefix}/module_alpha.rs");
+        let long_b = format!("{long_prefix}/module_beta.rs");
+        assert!(long_a.len() > crate::state::TOOL_REF_DISPLAY_PATH_MAX_BYTES);
+        assert!(long_b.len() > crate::state::TOOL_REF_DISPLAY_PATH_MAX_BYTES);
+
+        let lines = vec![
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nVerify MF6 ledger honesty\n</USER_REQUEST>"}"#.to_string(),
+            // 1. Sync DONE command with NO exit code -> MUST stay [unknown], NOT [succeeded]!
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"custom_tool --check\""}}]}"#.to_string(),
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Finished processing files."}"#.to_string(),
+            // 2. Two parallel background commands: task-4 and task-6
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"bg_job_one\""}}]}"#.to_string(),
+            r#"{"step_index":4,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: conv/task-4"}"#.to_string(),
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"bg_job_two\""}}]}"#.to_string(),
+            r#"{"step_index":6,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: conv/task-6"}"#.to_string(),
+            // 2a. Progress message with generic "completed" & "exited" for task-4 -> stays [running]!
+            r#"{"step_index":7,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=conv/task-4 content=worker shard completed and child process exited loop"}"#.to_string(),
+            // 2b. Senderless `Task finished with result: Exit code: 0` -> MUST NOT match task-4 or task-6!
+            r#"{"step_index":8,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"Task finished with result: Exit code: 0"}"#.to_string(),
+            // 2c. Sender-matched task-6 with structured completion but NO exit code -> [unknown], NOT [succeeded]!
+            r#"{"step_index":9,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=conv/task-6 content=Task finished with result: output collected"}"#.to_string(),
+            // 3. Two distinct >160 B edit targets sharing identical 157 B display prefix (A fails, B succeeds)
+            format!(r#"{{"step_index":10,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"edit_file","args":{{"Path":{}}}}}]}}"#, serde_json::to_string(&serde_json::to_string(&long_a).unwrap()).unwrap()),
+            r#"{"step_index":11,"source":"MODEL","type":"GENERIC","status":"ERROR","error":"failed editing alpha"}"#.to_string(),
+            format!(r#"{{"step_index":12,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"edit_file","args":{{"Path":{}}}}}]}}"#, serde_json::to_string(&serde_json::to_string(&long_b).unwrap()).unwrap()),
+            r#"{"step_index":13,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#.to_string(),
+            // 4. Two distinct sensitive edits (.env fails, secrets.pem succeeds) -> neither overwrites the other!
+            r#"{"step_index":14,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\".env\""}}]}"#.to_string(),
+            r#"{"step_index":15,"source":"MODEL","type":"GENERIC","status":"ERROR","error":"denied SECRET_ENV_VALUE"}"#.to_string(),
+            r#"{"step_index":16,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"secrets.pem\""}}]}"#.to_string(),
+            r#"{"step_index":17,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#.to_string(),
+        ];
+        let body = format!("{}\n", lines.join("\n"));
+        fs::write(&tr, &body).unwrap();
+
+        let st = State {
+            human_turn_seq: 1,
+            user_turn_steps: vec![0],
+            review_cursor: ReviewCursor {
+                byte_offset: body.len() as u64,
+                line_no: lines.len() as u64,
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+        let digest = build_structured_digest(
+            &tr,
+            &st,
+            DigestTarget {
+                target_turn_seq: 1,
+                before_offset: body.len() as u64,
+                batch_first_step: Some(18),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            &[],
+            DIGEST_MAX_BYTES,
+            &cfg,
+        );
+        let ledger_start = digest
+            .text
+            .find("[Artifact & Verification Ledger]")
+            .unwrap();
+        let ledger_end = digest.text[ledger_start..]
+            .find("\n[Recent Steps]")
+            .map(|rel| ledger_start + rel)
+            .unwrap_or(digest.text.len());
+        let ledger = &digest.text[ledger_start..ledger_end];
+
+        assert!(
+            ledger.contains("`custom_tool --check` [unknown]"),
+            "Inconclusive DONE command must stay [unknown], never [succeeded]:\n{ledger}"
+        );
+        assert!(
+            ledger.contains("`bg_job_one` [running]"),
+            "generic completed/exited + senderless Task finished must leave bg_job_one [running]:\n{ledger}"
+        );
+        assert!(
+            ledger.contains("`bg_job_two` [unknown]"),
+            "structured completion without exit 0 must become [unknown], never [succeeded]:\n{ledger}"
+        );
+        // Both long paths appear separately (failed alpha NOT overwritten by succeeded beta!)
+        assert!(
+            ledger.contains("[failed: failed editing alpha]"),
+            "long path A failure must not be overwritten by colliding truncated long path B:\n{ledger}"
+        );
+        assert!(
+            ledger.contains("... [succeeded]"),
+            "long path B success must also appear:\n{ledger}"
+        );
+        // Both sensitive edits appear separately (failed .env NOT overwritten by succeeded secrets.pem!)
+        assert!(
+            ledger.contains("- [redacted: sensitive path] [failed]"),
+            "distinct sensitive edit failure must not be overwritten by second sensitive edit:\n{ledger}"
+        );
+        assert!(
+            ledger.contains("- [redacted: sensitive path] [succeeded]"),
+            "second sensitive edit success must also appear:\n{ledger}"
+        );
+        assert!(!digest.text.contains("SECRET_ENV_VALUE"));
+    }
+
+    #[test]
+    fn sf6_single_turn_over_256k_recovers_mid_turn_steps_and_ledger_while_redacting_unpaired_boundary()
+     {
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript_sf6.jsonl");
+        let ob = Outbox::new(tmp.path());
+        ob.ensure_dirs().unwrap();
+        let cfg = Config::default();
+
+        // Build one single non-control turn exceeding DIGEST_HISTORY_WINDOW_BYTES (256 KiB):
+        // - Step 0: USER_INPUT at byte 0
+        // - Padding steps pushing offset past ~40 KiB, then a split .env read right across the
+        //   256 KiB lookback boundary, then >256 KiB of mid-turn work ending with paired edit + command!
+        let mut lines = vec![
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nLong single turn over 256 KiB\n</USER_REQUEST>"}"#.to_string(),
+        ];
+        let pad_4k = "p".repeat(4000);
+        let mut step = 1i64;
+        // ~40 KiB before the split .env call
+        for _ in 0..10 {
+            lines.push(format!(
+                r#"{{"step_index":{step},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"{pad_4k}"}}"#
+            ));
+            step += 1;
+        }
+        // Split .env read: PLANNER_RESPONSE sits before the 256 KiB cutoff, GENERIC lands inside window
+        let env_planner_step = step;
+        lines.push(format!(
+            r#"{{"step_index":{env_planner_step},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"read_file","args":{{"Path":"\"/repo/.env\""}}}}]}}"#
+        ));
+        step += 1;
+        let env_generic_step = step;
+        lines.push(format!(
+            r#"{{"step_index":{env_generic_step},"source":"MODEL","type":"GENERIC","status":"DONE","content":"BOUNDARY_ENV_LEAK_TOKEN=should_be_omitted"}}"#
+        ));
+        step += 1;
+
+        // Now add ~252 KiB of normal steps inside the same turn so `before_offset - 256 KiB` lands
+        // cleanly between `env_planner_step` and `env_generic_step` (wait: let's measure exact bytes!)
+        let prefix_including_env_planner: usize =
+            lines[..lines.len() - 1].iter().map(|l| l.len() + 1).sum();
+        let mut tail_bytes = lines.last().unwrap().len() + 1;
+        while tail_bytes < (DIGEST_HISTORY_WINDOW_BYTES as usize - 6 * 1024) {
+            let row = format!(
+                r#"{{"step_index":{step},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"{pad_4k}"}}"#
+            );
+            tail_bytes += row.len() + 1;
+            lines.push(row);
+            step += 1;
+        }
+        // Paired edit + paired failed command near the tail of the >256 KiB single turn
+        lines.push(format!(
+            r#"{{"step_index":{step},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"edit_file","args":{{"Path":"\"src/late_mid_turn_fix.rs\""}}}}]}}"#
+        ));
+        lines.push(format!(
+            r#"{{"step_index":{},"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}}"#,
+            step + 1
+        ));
+        step += 2;
+        lines.push(format!(
+            r#"{{"step_index":{step},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"run_command","args":{{"CommandLine":"\"cargo test --test sf6\""}}}}]}}"#
+        ));
+        lines.push(format!(
+            r#"{{"step_index":{},"source":"MODEL","type":"GENERIC","status":"DONE","content":"Command exited with code 101\nerror: sf6 failure"}}"#,
+            step + 1
+        ));
+        step += 2;
+
+        let full_body = format!("{}\n", lines.join("\n"));
+        let total_len = full_body.len() as u64;
+        assert!(
+            total_len > DIGEST_HISTORY_WINDOW_BYTES,
+            "turn must exceed 256 KiB ({total_len})"
+        );
+        // Ensure scan_start falls strictly before env_generic_step and after env_planner_step
+        // by setting trusted floor right after env_planner_step if needed, AND verifying scan_start > 0!
+        let scan_start_natural = total_len.saturating_sub(DIGEST_HISTORY_WINDOW_BYTES);
+        assert!(scan_start_natural > 0);
+        fs::write(&tr, &full_body).unwrap();
+
+        let mut st = State::default();
+        sync_transcript(&mut st, &ob, &tr).unwrap();
+        assert_eq!(st.human_turn_seq, 1);
+        assert!(!st.in_control_turn);
+        st.trusted_dead_range_floor_offset =
+            (prefix_including_env_planner as u64).max(scan_start_natural);
+        st.review_cursor = ReviewCursor {
+            byte_offset: total_len,
+            line_no: lines.len() as u64,
+            max_reviewed_step: step - 1,
+            in_control_turn: false,
+            current_turn_seq: 1,
+            ..ReviewCursor::default()
+        };
+
+        let digest = build_structured_digest(
+            &tr,
+            &st,
+            DigestTarget {
+                target_turn_seq: 1,
+                before_offset: total_len,
+                batch_first_step: Some(step),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            &[],
+            DIGEST_MAX_BYTES,
+            &cfg,
+        );
+        // Valid mid-turn paired steps MUST NOT be degraded to empty placeholders!
+        assert!(
+            digest.text.contains("src/late_mid_turn_fix.rs [succeeded]"),
+            "SF6 must recover paired edits inside >256 KiB single turn:\n{}",
+            digest.text
+        );
+        assert!(
+            digest
+                .text
+                .contains("`cargo test --test sf6` [failed (exit 101):"),
+            "SF6 must recover paired commands inside >256 KiB single turn:\n{}",
+            digest.text
+        );
+        // Unpaired boundary .env GENERIC MUST STILL NEVER LEAK!
+        assert!(
+            !digest.text.contains("BOUNDARY_ENV_LEAK_TOKEN"),
+            "unpaired boundary .env GENERIC must stay safely redacted:\n{}",
+            digest.text
+        );
+    }
+
+    #[test]
+    fn sf7_and_mf8_live_batch_129_edits_overflow_and_sensitive_apply_patch_disable_locator() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/target_file.rs"), "disk content\n").unwrap();
+        fs::write(ws.join("src/sibling_safe.rs"), "sibling disk content\n").unwrap();
+
+        let body_target = format!("TARGET_HEAD_{}_TARGET_TAIL", "t".repeat(3200));
+        let body_sibling = format!("SIBLING_HEAD_{}_SIBLING_TAIL", "s".repeat(3200));
+        let cfg_loc = Config {
+            read_file_render: crate::config::ReadFileRenderMode::Locator,
+            ..Config::default()
+        };
+
+        // Case A: 129 unique edits in one turn sets turn_modified_paths_overflowed = true and
+        // disables Locator for both earlier reads in the batch and later batches of the same turn!
+        let tr_ov = tmp.path().join("transcript_ov.jsonl");
+        let mut ov_lines = vec![
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nMany edits\n</USER_REQUEST>"}"#.to_string(),
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"src/target_file.rs\""}}]}"#.to_string(),
+            format!(r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":{}}}"#, serde_json::to_string(&body_target).unwrap()),
+        ];
+        let mut tool_calls = Vec::new();
+        for i in 0..129 {
+            tool_calls.push(format!(
+                r#"{{"name":"edit_file","args":{{"Path":"\"src/gen_{i:03}.rs\""}}}}"#
+            ));
+        }
+        ov_lines.push(format!(
+            r#"{{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{}]}}"#,
+            tool_calls.join(",")
+        ));
+        fs::write(&tr_ov, format!("{}\n", ov_lines.join("\n"))).unwrap();
+
+        let b1 = read_batch_with_ceiling_in_workspace(
+            &ReviewCursor::default(),
+            &[],
+            &tr_ov,
+            &cfg_loc,
+            None,
+            None,
+            Some(&ws),
+        )
+        .unwrap();
+        assert!(b1.next_cursor.turn_modified_paths_overflowed);
+        assert_eq!(
+            b1.next_cursor.turn_modified_paths.len(),
+            MAX_TURN_MODIFIED_PATHS
+        );
+        assert!(
+            !b1.rendered_text.contains("content omitted"),
+            "129th edit overflow must downgrade earlier Locator chunk:\n{}",
+            b1.rendered_text
+        );
+        assert!(b1.rendered_text.contains("TARGET_HEAD_"));
+
+        // Case B: Mixed sensitive apply_patch (src/sibling_safe.rs + .env) neither persists
+        // src/sibling_safe.rs in turn_modified_paths NOR leaves earlier Locator read stale!
+        let tr_sens = tmp.path().join("transcript_sens_patch.jsonl");
+        let patch_arg = serde_json::to_string(
+            "*** Begin Patch\n*** Update File: src/sibling_safe.rs\n*** Update File: .env\n*** End Patch",
+        )
+        .unwrap();
+        let sens_lines = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nMixed patch\n</USER_REQUEST>"}"#.to_string(),
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"src/sibling_safe.rs\""}}]}"#.to_string(),
+            format!(r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":{}}}"#, serde_json::to_string(&body_sibling).unwrap()),
+            format!(r#"{{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"apply_patch","args":{{"patch":{patch_arg}}}}}]}}"#),
+        ];
+        fs::write(&tr_sens, format!("{}\n", sens_lines.join("\n"))).unwrap();
+
+        let b_sens = read_batch_with_ceiling_in_workspace(
+            &ReviewCursor::default(),
+            &[],
+            &tr_sens,
+            &cfg_loc,
+            None,
+            None,
+            Some(&ws),
+        )
+        .unwrap();
+        assert!(
+            b_sens.next_cursor.turn_modified_paths.is_empty(),
+            "whole-call redaction must not persist sibling path from sensitive apply_patch"
+        );
+        assert!(b_sens.next_cursor.turn_modified_paths_overflowed);
+        assert!(
+            !b_sens.rendered_text.contains("content omitted")
+                && b_sens.rendered_text.contains("SIBLING_HEAD_"),
+            "sensitive apply_patch must conservatively downgrade earlier Locator chunk:\n{}",
+            b_sens.rendered_text
+        );
     }
 }

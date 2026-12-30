@@ -7,9 +7,17 @@ pub struct ResolvedModelSelection {
     pub model: Option<String>,
     pub model_source: String,
     pub model_fallback_note: Option<String>,
+    /// Pre-fallback user/config model intent (e.g. `Some("acme/old")` or `Some("inherit:acme/default")`),
+    /// allowing the reviewer to distinguish catalog-availability flapping from explicit model changes (SF5).
+    pub requested_model: Option<String>,
+    /// True when the winning model tier explicitly opted into `allow_unlisted`.
+    pub requested_allow_unlisted: bool,
     pub effort: Option<String>,
     pub effort_source: String,
     pub effort_clamped_from: Option<String>,
+    /// Pre-clamping user/config effort intent (e.g. `Some("low")` or `Some("inherit:medium")`),
+    /// allowing the reviewer to distinguish transient catalog un-clamping from explicit `ctl effort` changes (SF5).
+    pub requested_effort: Option<String>,
     pub context_window: Option<u64>,
     pub catalog_available: bool,
 }
@@ -151,36 +159,52 @@ fn resolve_for_backend_with_catalog(
     let defaults = backend.current_defaults(env).unwrap_or_default();
 
     // Determine desired model + source + allow_unlisted (respecting explicit "inherit" override!)
-    let (desired_model, model_source, allow_unlisted) =
+    let inherit_model_intent = || {
+        Some(format!(
+            "inherit:{}",
+            defaults.model.as_deref().unwrap_or("")
+        ))
+    };
+    let (desired_model, model_source, allow_unlisted, requested_model) =
         match parse_tier_setting(sess_pref.and_then(|p| p.model.as_ref())) {
             TierSetting::Value(m) => (
-                Some(m),
+                Some(m.clone()),
                 "session".to_string(),
                 sess_pref.is_some_and(|p| p.allow_unlisted),
+                Some(m),
             ),
             TierSetting::ExplicitInherit => (
                 defaults.model.clone(),
                 "inherit (session)".to_string(),
                 true,
+                inherit_model_intent(),
             ),
             TierSetting::Unset => match parse_tier_setting(ws_model.as_ref()) {
                 TierSetting::Value(m) => (
-                    Some(m),
+                    Some(m.clone()),
                     "workspace".to_string(),
                     ws_unlisted.unwrap_or(false),
+                    Some(m),
                 ),
                 TierSetting::ExplicitInherit => (
                     defaults.model.clone(),
                     "inherit (workspace)".to_string(),
                     true,
+                    inherit_model_intent(),
                 ),
                 TierSetting::Unset => match parse_tier_setting(gl_model.as_ref()) {
-                    TierSetting::Value(m) => {
-                        (Some(m), "global".to_string(), gl_unlisted.unwrap_or(false))
-                    }
-                    TierSetting::ExplicitInherit | TierSetting::Unset => {
-                        (defaults.model.clone(), "inherit".to_string(), true)
-                    }
+                    TierSetting::Value(m) => (
+                        Some(m.clone()),
+                        "global".to_string(),
+                        gl_unlisted.unwrap_or(false),
+                        Some(m),
+                    ),
+                    TierSetting::ExplicitInherit | TierSetting::Unset => (
+                        defaults.model.clone(),
+                        "inherit".to_string(),
+                        true,
+                        inherit_model_intent(),
+                    ),
                 },
             },
         };
@@ -211,28 +235,44 @@ fn resolve_for_backend_with_catalog(
     }
 
     // Determine desired effort + source (respecting explicit "inherit" override!)
-    let (desired_effort, effort_source) =
+    let inherit_effort_intent = || {
+        Some(format!(
+            "inherit:{}",
+            defaults.effort.as_deref().unwrap_or("")
+        ))
+    };
+    let (desired_effort, effort_source, requested_effort) =
         match parse_tier_setting(sess_pref.and_then(|p| p.effort.as_ref())) {
-            TierSetting::Value(e) => (Some(e), "session".to_string()),
-            TierSetting::ExplicitInherit => {
-                (defaults.effort.clone(), "inherit (session)".to_string())
-            }
+            TierSetting::Value(e) => (Some(e.clone()), "session".to_string(), Some(e)),
+            TierSetting::ExplicitInherit => (
+                defaults.effort.clone(),
+                "inherit (session)".to_string(),
+                inherit_effort_intent(),
+            ),
             TierSetting::Unset => match parse_tier_setting(ws_effort.as_ref()) {
-                TierSetting::Value(e) => (Some(e), "workspace".to_string()),
-                TierSetting::ExplicitInherit => {
-                    (defaults.effort.clone(), "inherit (workspace)".to_string())
-                }
+                TierSetting::Value(e) => (Some(e.clone()), "workspace".to_string(), Some(e)),
+                TierSetting::ExplicitInherit => (
+                    defaults.effort.clone(),
+                    "inherit (workspace)".to_string(),
+                    inherit_effort_intent(),
+                ),
                 TierSetting::Unset => match parse_tier_setting(gl_effort.as_ref()) {
-                    TierSetting::Value(e) => (Some(e), "global".to_string()),
-                    TierSetting::ExplicitInherit => {
-                        (defaults.effort.clone(), "inherit (global)".to_string())
-                    }
+                    TierSetting::Value(e) => (Some(e.clone()), "global".to_string(), Some(e)),
+                    TierSetting::ExplicitInherit => (
+                        defaults.effort.clone(),
+                        "inherit (global)".to_string(),
+                        inherit_effort_intent(),
+                    ),
                     TierSetting::Unset => {
                         let builtin = Config::backend_default_effort(bid);
                         if builtin.is_empty() || builtin.eq_ignore_ascii_case("inherit") {
-                            (defaults.effort.clone(), "inherit".to_string())
+                            (
+                                defaults.effort.clone(),
+                                "inherit".to_string(),
+                                inherit_effort_intent(),
+                            )
                         } else {
-                            (Some(builtin), "default".to_string())
+                            (Some(builtin.clone()), "default".to_string(), Some(builtin))
                         }
                     }
                 },
@@ -251,9 +291,12 @@ fn resolve_for_backend_with_catalog(
         model: final_model,
         model_source: final_model_source,
         model_fallback_note,
+        requested_model,
+        requested_allow_unlisted: allow_unlisted,
         effort: final_effort,
         effort_source,
         effort_clamped_from,
+        requested_effort,
         context_window: matched_info.and_then(|i| i.context_window),
         catalog_available,
     }

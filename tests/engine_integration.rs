@@ -5355,3 +5355,251 @@ fn p1b_s9_protocol_v4_rotates_v3_session_once_and_emits_v4_guidance_and_telemetr
         "v4 session MUST NOT rotate a second time:\n{rev_log2}"
     );
 }
+
+#[test]
+fn mf4_multi_turn_paginated_pending_final_aligns_prefix_turn_step_header_audit_and_note_provenance()
+{
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let tr = tmp.path().join("transcript.jsonl");
+    let conv_id = "conv-mf4-paginated-final";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    ob.ensure_dirs().unwrap();
+
+    // Turn 1 has >64 KiB of steps (steps 0..25) so reading up to Turn 2's Pending FinalTarget
+    // paginates mid-stream inside Turn 1 on Page 1, then reaches Turn 2 Final on Page 2!
+    let mut lines = vec![
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nTURN_1_BACKLOG_GOAL\n</USER_REQUEST>"}"#.to_string(),
+    ];
+    let pad = "a".repeat(2800);
+    for s in 1..=25i64 {
+        lines.push(format!(
+            r#"{{"step_index":{s},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Turn 1 step {s}: {pad}"}}"#
+        ));
+    }
+    let turn1_last_step = 25i64;
+    // Turn 2 (steps 26..27) has the Pending FinalTarget!
+    lines.push(
+        r#"{"step_index":26,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nTURN_2_FINAL_GOAL\n</USER_REQUEST>"}"#.to_string(),
+    );
+    lines.push(
+        r#"{"step_index":27,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Turn 2 final answer."}"#.to_string(),
+    );
+    let full = format!("{}\n", lines.join("\n"));
+    assert!(full.len() > 70 * 1024);
+    fs::write(&tr, &full).unwrap();
+
+    // Response 1 (Page 1, capped inside Turn 1): emits a Concern note
+    // Response 2 (Page 2, Turn 2 Final): clean
+    // Response 3 (manual `ctl ask` after draining FinalTarget): clean
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        serde_json::to_vec(&json!({
+            "responses": [
+                {
+                    "retract_ids": [],
+                    "notes": [
+                        { "severity": "concern", "note": "Turn 1 prefix issue detected at step 20." }
+                    ]
+                },
+                { "retract_ids": [], "notes": [] },
+                { "retract_ids": [], "notes": [] }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nmin_batch_steps = 1\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let mut st = agy_advisor::state::State {
+        conv_id: conv_id.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        transcript_path: tr.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    agy_advisor::transcript::sync_transcript(&mut st, &ob, &tr).unwrap();
+    assert_eq!(st.human_turn_seq, 2);
+    // Start cursor at byte 0 (unreviewed Turn 1 + Turn 2), with Pending FinalTarget at Turn 2!
+    st.review_cursor = agy_advisor::state::ReviewCursor::default();
+    st.upsert_final_target(agy_advisor::state::FinalTarget {
+        generation: st.generation,
+        branch_epoch: st.branch_epoch,
+        human_turn_seq: 2,
+        loop_seq: 0,
+        through_byte_offset: full.len() as u64,
+        through_step: 27,
+    });
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    let ask = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        ask.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ask.stderr)
+    );
+
+    let read_prompt = |prefix: &str| {
+        fs::read_dir(conv_dir.join("run"))
+            .unwrap()
+            .flatten()
+            .find_map(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                (n.starts_with(prefix) && n.ends_with(".prompt.md"))
+                    .then(|| fs::read_to_string(e.path()).unwrap())
+            })
+            .unwrap_or_else(|| panic!("missing prompt {prefix}"))
+    };
+
+    // Page 1 (run 000001): MUST align header with `turn 1` (NOT `turn 2`!)
+    let p1 = read_prompt("000001-");
+    assert!(
+        p1.contains("### Session update\nturn 1 · steps "),
+        "Page 1 capped inside Turn 1 must display turn 1 header:\n{p1}"
+    );
+    assert!(!p1.contains("### Session update\nturn 2 · steps "));
+    assert!(p1.contains("[in progress — more steps follow]"));
+
+    // Page 2 (run 000002): reaches Turn 2 Final -> header says `turn 2` and final boundary
+    let p2 = read_prompt("000002-");
+    assert!(
+        p2.contains("### Session update\nturn 2 · steps "),
+        "Page 2 reaching Turn 2 Final must display turn 2 header:\n{p2}"
+    );
+    assert!(p2.contains("[final boundary — agent yielded to user]"));
+
+    // Advisor audit log: run 1 must record turn=1, is_final=false, step_last <= turn1_last_step;
+    // run 2 must record turn=2, is_final=true!
+    let audits: Vec<agy_advisor::obs::AdvisorAudit> =
+        fs::read_to_string(conv_dir.join("advisor.jsonl"))
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+    assert!(audits.len() >= 2, "expected at least 2 drain runs");
+    assert_eq!(audits[0].turn, 1, "Page 1 audit.turn must be 1");
+    assert!(!audits[0].is_final);
+    assert!(audits[0].step_last <= turn1_last_step);
+    assert_eq!(audits[1].turn, 2, "Page 2 audit.turn must be 2");
+    assert!(audits[1].is_final);
+
+    // Note emitted on Page 1 must have created_turn == Some(1) (NOT Some(2)!)
+    let cards = ob.list_cards();
+    assert_eq!(cards.len(), 1, "expected 1 historical card from Page 1");
+    assert_eq!(
+        cards[0].note.created_turn,
+        Some(1),
+        "Page 1 emitted note must carry created_turn = Some(1)"
+    );
+}
+
+#[test]
+fn mf5_guard_save_failure_retains_needs_guard_reset_and_blocks_stale_prior_advice() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let tr = tmp.path().join("transcript.jsonl");
+    let conv_id = "conv-mf5-guard-save-err";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    ob.ensure_dirs().unwrap();
+
+    let lines = [
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nInitial task\n</USER_REQUEST>"}"#,
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Step 1"}"#,
+        r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Step 2"}"#,
+    ];
+    let prefix = format!("{}\n{}\n", lines[0], lines[1]);
+    fs::write(&tr, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        serde_json::to_vec(&json!({
+            "responses": [{ "retract_ids": [], "notes": [] }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nmin_batch_steps = 1\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    // Create a non-empty directory at `guard.json` so `AdvisorEmissionGuard::save` fails on rename!
+    fs::create_dir_all(conv_dir.join("guard.json").join("obstacle")).unwrap();
+
+    let mut st = agy_advisor::state::State {
+        conv_id: conv_id.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        transcript_path: tr.to_string_lossy().into_owned(),
+        needs_guard_reset: true,
+        needs_context_digest: true,
+        ..Default::default()
+    };
+    agy_advisor::transcript::sync_transcript(&mut st, &ob, &tr).unwrap();
+    st.review_cursor.byte_offset = prefix.len() as u64;
+    st.review_cursor.line_no = 2;
+    st.review_cursor.max_reviewed_step = 1;
+    st.review_cursor.current_turn_seq = 1;
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    let ask = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        ask.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ask.stderr)
+    );
+
+    let st_after = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert!(
+        st_after.needs_guard_reset,
+        "failed guard.save MUST retain needs_guard_reset = true instead of silently clearing it"
+    );
+    let rev_log = fs::read_to_string(conv_dir.join("reviewer.jsonl")).unwrap();
+    assert!(
+        rev_log.contains("guard_save_error"),
+        "failed guard.save MUST log guard_save_error to reviewer.jsonl:\n{rev_log}"
+    );
+}

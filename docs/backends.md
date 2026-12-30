@@ -39,21 +39,21 @@ Keeping the profile version-invariant ensures concurrent processes running diffe
 
 ### Per-binary capability probing
 
-Version-dependent CLI isolation and cache-stability flags are probed once per `(binary, CODEX_HOME)` by `load_or_probe_codex_caps` ([src/backend/codex.rs](../src/backend/codex.rs)) and persisted atomically to `<data_dir>/backends/codex-caps.cache.json` (keyed by canonical binary path, mtime, file size, and `CODEX_HOME` hash; capped at 16 entries; never invoked by read-only `ctl status`; falls back to baseline flags without poisoning the cache if probing fails):
+Version-dependent CLI isolation and cache-stability capabilities are probed once per `(binary, CODEX_HOME)` by `load_or_probe_codex_caps` ([src/backend/codex.rs](../src/backend/codex.rs)) and persisted atomically under a file lock to `<data_dir>/backends/codex-caps.cache.json` (keyed by canonical binary identity, high-precision mtime, file size, Unix device/inode, and `CODEX_HOME` hash; never invoked by read-only `ctl status`; failed or inconclusive probes fall back in-memory without poisoning the disk cache):
 
-- `codex features list` probes non-removed support for `--disable memories` and `--disable multi_agent_v2`.
-- Offline `--strict-config` resume probes verify support for `-c memories.use_memories=false`, `-c memories.generate_memories=false`, and `-c include_environment_context_time=false` (combined fast-path probe with independent fallback).
+- `codex features list` probes non-removed support for optional memory and multi-agent feature disables.
+- Offline `--strict-config` resume probes verify support for memory-isolation and environment-timestamp config overrides (exact flag names live in [src/backend/codex.rs](../src/backend/codex.rs)).
 
 ### Invocation
 
 `build_codex_exec_args_with_caps` ([src/backend/codex.rs](../src/backend/codex.rs)) builds the command line:
 
-- `codex exec --strict-config -p agy-advisor …` for a new session, or `codex exec --strict-config -p agy-advisor resume <thread-id> …` for a persistent one. `--strict-config` and `-p` come before `resume`, matching `doctor`.
-- Read-only sandbox, `approval_policy="never"`, JSONL stdout, git-repo/rules bypass flags, plus `-C <workspace>` and `--ephemeral` (when configured) for new sessions.
-- When a custom model provider is active, its request / stream retries are capped through `-c model_providers.<provider>.…` overrides, so an offline gateway fails within seconds instead of minutes.
-- One inline `mcp_servers={…}` override that disables every discovered MCP key from global and trusted ancestor `.codex/config.toml` files, including dotted and scoped names.
-- Static baseline `--disable` flags for hooks, plugins, apps, browser / computer use, image generation, multi-agent, connection-retry and daemon features, followed by the probed per-CLI flags (`memories`, `multi_agent_v2`, `memories.*`, `include_environment_context_time`) after the positional prefix.
-- Model, reasoning effort (unless `inherit`), optional `--output-schema` (only when `output_schema = true`), and `-o <run>.last.json` with the prompt on stdin.
+- `codex exec` in strict-config isolated-profile mode for a new session, or `resume <thread-id>` for a persistent one (strict-config and profile flags precede `resume`, matching `doctor`).
+- Read-only sandbox, non-interactive approval policy, JSONL stdout, git-repo/rules bypass flags, plus working-directory and optional ephemeral flags for new sessions.
+- When a custom model provider is active, its request and stream retries are capped via provider overrides so an offline gateway fails within seconds instead of minutes.
+- One inline `mcp_servers` override that disables every discovered MCP key from global and trusted ancestor `.codex/config.toml` files, including dotted and scoped names.
+- Static baseline feature disables (hooks, plugins, apps, browser/computer use, image generation, multi-agent, retries, daemon) plus the per-binary probed isolation and cache-stability flags ([src/backend/codex.rs](../src/backend/codex.rs)).
+- Model, reasoning effort (unless `inherit`), optional structured-output schema (only when `output_schema = true`), and final-message output path with the prompt on stdin.
 
 The child runs with `current_dir = workspace`, `AGY_ADVISOR_CHILD=1`, and `CODEX_THREAD_ID` removed. On Unix it runs in its own process group; on Windows Codex child processes spawn with `CREATE_NO_WINDOW` and are assigned to a Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, falling back to `Child::kill` if assignment fails) so timeouts and preemptions terminate the full process tree without flashing console windows. Its stdio is redirected to `run/<seq>-<pid>.{prompt.md,stdout.jsonl,stderr.log}`, which avoids pipe deadlocks.
 
@@ -63,7 +63,7 @@ Codex `exec resume --json` reports thread-cumulative `total_token_usage` in `tur
 
 - **Tool waves & API turns**: tracks active named and anonymous tool items (using an explicit tool `item.type` allowlist) across parallel waves (`tool_waves`), `reasoning` items, and `unmatched_events` (closing orphaned tools on `turn.started` and EOF), estimating `api_turns_est = max(tool_waves + 1, reasoning_items, 1)`. Each `turn.completed` replaces the usage snapshot atomically and clamps anomalous `cached_input_tokens > input_tokens`.
 - **Usage modes & gap accounting**: classifies every turn as `NewThread`, `CumulativeDelta`, `CounterReset`, `ThreadChanged`, or `MissingUsage` (`UsageMode`). When usage is omitted on a resumed thread (or on a failed/timed-out run with partial stream activity, propagated via `SessionWatermarkUpdate::AdvanceRawCumulative` / `AccumulateUsageGap`), gap counters (`usage_gap_turns`, `usage_gap_reviews`, `usage_gap_tools`) accumulate on `SessionHandle` so the next cumulative delta divides across the bounded gap-aware effective divisor to compute `est_context_tokens`.
-- **Shadow telemetry**: `ReviewMetrology` is flattened onto `advisor.jsonl` and `reviewer.jsonl` (`backend_invoke_end`) for empirical verification of cache hits and rotation triggers.
+- **Shadow telemetry split (`advisor.jsonl` vs `reviewer.jsonl`)**: `advisor.jsonl` (`AdvisorAudit` in [src/obs.rs](../src/obs.rs)) records the full flattened `ReviewMetrology` (including `rotation_reason`) **plus** the four top-level digest/masking metrics (`digest_bytes`, `goal_recovered`, `masked_count`, `live_bytes`). `reviewer.jsonl` (`backend_invoke_end` in [src/reviewer.rs](../src/reviewer.rs)) records flattened `ReviewMetrology` **excluding `rotation_reason`** (emitted on dedicated `session_rotate` events instead) and does not duplicate the four digest/masking audit fields; see [operations.md](./operations.md#logs).
 
 ### Structured output (`output_schema`)
 
@@ -103,7 +103,7 @@ Model and effort are resolved **per backend id**, because model names from diffe
 2. Otherwise the requested effort is clamped to the nearest supported rung on the ladder `off < minimal < low < medium < high < xhigh < ultra < persistent/max`; ties go to the higher rung. `ctl status` then shows `effort: high (clamped from medium)`.
 3. If the model publishes no efforts, an explicit effort is passed through as-is and `inherit` passes nothing.
 
-Switching backend always rotates the session. Switching model or effort rotates it when the backend reports `model_switch_on_resume = false` or `effort_switch_on_resume = false`. `CodexBackend` sets both to `false` so model and effort switches start a clean cold thread instead of invalidating or mis-applying mid-thread prompt caches ([ADR 0012](./adr/0012-cache-aware-rotation-and-observation-masking.md)). To prevent rotation flapping when the model catalog is temporarily unavailable, `ResolvedModelSelection::catalog_available` ([src/model.rs](../src/model.rs)) guards effort switches: if the catalog is unavailable and the resolved model still matches the active session, the session's existing effective effort is preserved.
+Switching backend always rotates the session. Switching model or effort rotates it when the backend reports `model_switch_on_resume = false` or `effort_switch_on_resume = false`. `CodexBackend` sets both to `false` so model and effort switches start a clean cold thread instead of invalidating or mis-applying mid-thread prompt caches ([ADR 0012](./adr/0012-cache-aware-rotation-and-observation-masking.md)). To prevent rotation flapping when the model catalog is temporarily unavailable, `ResolvedModelSelection::catalog_available` ([src/model.rs](../src/model.rs)) and persisted `session_selection_intent` ([src/state.rs](../src/state.rs)) protect both an active catalog-fallback model and an unchanged clamped effort from flapping while still allowing explicit `ctl model`, `ctl effort`, or config changes to take effect immediately.
 
 ## Adding a backend
 

@@ -13,7 +13,7 @@ use crate::config::{Config, ReadFileRenderMode, strip_windows_verbatim_prefix};
 use crate::safety;
 use crate::state::{
     AsyncHandle, AsyncToolKind, TOOL_REF_DISPLAY_PATH_MAX_BYTES, TOOL_REF_LINE_RANGE_MAX_BYTES,
-    ToolRef,
+    ToolRef, sha256_hex,
 };
 
 pub const PRIORITY_ARG_KEYS: &[&str] = &[
@@ -664,11 +664,11 @@ fn relativize_if_confined_dir_or_lexical(trimmed: &str, workspace_root: &Path) -
     None
 }
 
-fn format_non_sensitive_display_path(
+fn format_non_sensitive_display_path_checked(
     raw: &str,
     workspace_root: Option<&Path>,
     redact_globs: &GlobSet,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || is_sensitive_candidate_path(trimmed, workspace_root, redact_globs) {
         return None;
@@ -688,11 +688,17 @@ fn format_non_sensitive_display_path(
     if scrubbed.is_empty() || safety::is_sensitive_path(&scrubbed, redact_globs) {
         return None;
     }
-    Some(safety::truncate_utf8_strict(
-        &scrubbed,
-        TOOL_REF_DISPLAY_PATH_MAX_BYTES,
-        "...",
-    ))
+    let truncated = scrubbed.len() > TOOL_REF_DISPLAY_PATH_MAX_BYTES;
+    let display = safety::truncate_utf8_strict(&scrubbed, TOOL_REF_DISPLAY_PATH_MAX_BYTES, "...");
+    Some((display, truncated))
+}
+
+fn format_non_sensitive_display_path(
+    raw: &str,
+    workspace_root: Option<&Path>,
+    redact_globs: &GlobSet,
+) -> Option<String> {
+    format_non_sensitive_display_path_checked(raw, workspace_root, redact_globs).map(|(d, _)| d)
 }
 
 fn decode_arg_positive_u64(args: &BTreeMap<String, Value>, key: &str) -> Option<u64> {
@@ -839,6 +845,10 @@ pub fn normalize_modified_path_key(raw: &str, workspace_root: Option<&Path>) -> 
     (!stripped.is_empty()).then(|| stripped.to_string())
 }
 
+fn modified_path_hash_token(path_key: &str) -> String {
+    format!("sha256:{}", sha256_hex(path_key.as_bytes()))
+}
+
 fn is_confined_file_modified(
     display_path: &str,
     confined: &ConfinedWorkspaceFile,
@@ -852,15 +862,36 @@ fn is_confined_file_modified(
     let rel_str = confined.rel_path.as_str();
     let norm_display = lexically_normalize_slashes(display_path);
     let norm_display_stripped = norm_display.strip_prefix("./").unwrap_or(&norm_display);
+    let rel_hash = modified_path_hash_token(rel_str);
+    let canon_hash = modified_path_hash_token(&canon_str);
+    let display_hash = modified_path_hash_token(norm_display_stripped);
 
     if modified_paths.contains(rel_str)
         || modified_paths.contains(&canon_str)
         || modified_paths.contains(display_path)
         || modified_paths.contains(norm_display_stripped)
+        || modified_paths.contains(&rel_hash)
+        || modified_paths.contains(&canon_hash)
+        || modified_paths.contains(&display_hash)
     {
         return true;
     }
     for entry in modified_paths {
+        if entry.starts_with("sha256:") {
+            continue;
+        }
+        // Legacy pre-upgrade state may contain 160 B `"..."`-truncated entries in
+        // `turn_modified_paths`; treat any prefix match conservatively as modified (SF7).
+        if let Some(prefix) = entry.strip_suffix("...") {
+            if !prefix.is_empty()
+                && (rel_str.starts_with(prefix)
+                    || canon_str.starts_with(prefix)
+                    || norm_display_stripped.starts_with(prefix))
+            {
+                return true;
+            }
+            continue;
+        }
         if let Some(entry_key) = normalize_modified_path_key(entry, Some(workspace_root))
             && (entry_key == rel_str
                 || entry_key == canon_str
@@ -873,7 +904,10 @@ fn is_confined_file_modified(
 }
 
 /// Extract non-sensitive normalized paths targeted by any `EXPLICIT_EDIT_TOOLS` call
-/// (including `apply_patch`), for tracking `modified_paths` without ever persisting sensitive paths.
+/// (including `apply_patch`), enforcing whole-call sensitivity redaction (MF8): if ANY
+/// candidate path in the call is sensitive, returns empty so sibling paths are never leaked.
+/// Keys exceeding `TOOL_REF_DISPLAY_PATH_MAX_BYTES` are encoded as fixed-length `sha256:<hex>`
+/// tokens instead of lossy `"..."` truncation (SF7).
 pub fn extract_non_sensitive_edit_paths(
     tc: &RawToolCall,
     workspace_root: Option<&Path>,
@@ -882,18 +916,25 @@ pub fn extract_non_sensitive_edit_paths(
     if !is_explicit_edit_tool(&tc.name) {
         return Vec::new();
     }
+    let candidates = extract_candidate_paths(tc);
+    if candidates
+        .iter()
+        .any(|raw| is_sensitive_candidate_path(raw, workspace_root, redact_globs))
+    {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    for raw in extract_candidate_paths(tc) {
-        if is_sensitive_candidate_path(&raw, workspace_root, redact_globs) {
-            continue;
-        }
+    for raw in candidates {
         if let Some(key) = normalize_modified_path_key(&raw, workspace_root) {
             let scrubbed = safety::scrub(&key);
             if !scrubbed.is_empty() && !safety::is_sensitive_path(&scrubbed, redact_globs) {
-                let capped =
-                    safety::truncate_utf8_strict(&scrubbed, TOOL_REF_DISPLAY_PATH_MAX_BYTES, "...");
-                if !out.contains(&capped) {
-                    out.push(capped);
+                let stored = if scrubbed.len() > TOOL_REF_DISPLAY_PATH_MAX_BYTES {
+                    modified_path_hash_token(&scrubbed)
+                } else {
+                    scrubbed
+                };
+                if !out.contains(&stored) {
+                    out.push(stored);
                 }
             }
         }
@@ -909,6 +950,14 @@ pub fn locator_fallback_matches_modified(
     let canon_str = fb.canonical_path.to_string_lossy().replace('\\', "/");
     if modified_key == fb.rel_path || modified_key == canon_str {
         return true;
+    }
+    if modified_key.starts_with("sha256:") {
+        return modified_key == modified_path_hash_token(&fb.rel_path)
+            || modified_key == modified_path_hash_token(&canon_str);
+    }
+    if let Some(prefix) = modified_key.strip_suffix("...") {
+        return !prefix.is_empty()
+            && (fb.rel_path.starts_with(prefix) || canon_str.starts_with(prefix));
     }
     if let Some(norm) = normalize_modified_path_key(modified_key, workspace_root) {
         return norm == fb.rel_path || norm == canon_str;
@@ -1004,53 +1053,108 @@ pub fn extract_apply_patch_paths(tc: &RawToolCall) -> Vec<String> {
     out
 }
 
-/// Extract scrubbed, redaction-aware edit target paths for any `EXPLICIT_EDIT_TOOLS` call
-/// (including `apply_patch`), never exposing paths matching `redact_globs` (logical or canonical).
-pub fn extract_edit_targets_in_workspace(
+/// Structured edit ledger target carrying a pre-truncation collision-free deduplication key
+/// alongside the bounded, redaction-aware display label (MF6 + MF8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditLedgerTarget {
+    pub dedup_key: String,
+    pub display_label: String,
+    pub is_sensitive: bool,
+}
+
+/// Extract edit ledger targets with whole-call sensitivity redaction (MF8) and pre-truncation
+/// SHA-256 deduplication keys (MF6) so distinct long (>160 B) paths and distinct sensitive calls
+/// never collide in the Artifact & Verification Ledger.
+pub fn extract_edit_ledger_targets_in_workspace(
     tc: &RawToolCall,
     workspace_root: Option<&Path>,
     redact_globs: &GlobSet,
-) -> Vec<String> {
+) -> Vec<EditLedgerTarget> {
     if !is_explicit_edit_tool(&tc.name) {
         return Vec::new();
     }
-    let format_target = |raw: &str| -> String {
+    let candidates = extract_candidate_paths(tc);
+    if candidates
+        .iter()
+        .any(|p| is_sensitive_candidate_path(p, workspace_root, redact_globs))
+    {
+        let mut norm_keys: Vec<String> = candidates
+            .iter()
+            .map(|p| {
+                normalize_modified_path_key(p, workspace_root)
+                    .unwrap_or_else(|| p.trim().to_string())
+            })
+            .collect();
+        norm_keys.sort();
+        norm_keys.dedup();
+        let joined = norm_keys.join("\0");
+        return vec![EditLedgerTarget {
+            dedup_key: format!("sensitive-sha256:{}", sha256_hex(joined.as_bytes())),
+            display_label: "[redacted: sensitive path]".to_string(),
+            is_sensitive: true,
+        }];
+    }
+
+    let make_non_sensitive = |raw: &str| -> EditLedgerTarget {
         let trimmed = raw.trim();
-        if is_sensitive_candidate_path(trimmed, workspace_root, redact_globs) {
-            "[redacted: sensitive path]".to_string()
+        let full_key = normalize_modified_path_key(trimmed, workspace_root)
+            .unwrap_or_else(|| trimmed.to_string());
+        let display = format_non_sensitive_display_path(trimmed, workspace_root, redact_globs)
+            .unwrap_or_else(|| "[redacted: sensitive path]".to_string());
+        let is_sensitive = display == "[redacted: sensitive path]";
+        let prefix = if is_sensitive {
+            "sensitive-sha256"
         } else {
-            format_non_sensitive_display_path(trimmed, workspace_root, redact_globs)
-                .unwrap_or_else(|| "[redacted: sensitive path]".to_string())
+            "path-sha256"
+        };
+        EditLedgerTarget {
+            dedup_key: format!("{prefix}:{}", sha256_hex(full_key.as_bytes())),
+            display_label: display,
+            is_sensitive,
         }
     };
 
     if tc.name == "apply_patch" {
         let paths = extract_apply_patch_paths(tc);
         if paths.is_empty() {
-            if tool_targets_sensitive_path_in_workspace(tc, workspace_root, redact_globs) {
-                return vec!["[redacted: sensitive path]".to_string()];
-            }
-            return vec!["<apply_patch target unknown>".to_string()];
+            return vec![EditLedgerTarget {
+                dedup_key: "unknown:apply_patch".to_string(),
+                display_label: "<apply_patch target unknown>".to_string(),
+                is_sensitive: false,
+            }];
         }
-        let mut out = Vec::new();
+        let mut out: Vec<EditLedgerTarget> = Vec::new();
         for p in paths {
-            let formatted = format_target(&p);
-            if !out.contains(&formatted) {
-                out.push(formatted);
+            let entry = make_non_sensitive(&p);
+            if !out.iter().any(|x| x.dedup_key == entry.dedup_key) {
+                out.push(entry);
             }
         }
         return out;
     }
 
-    let candidates = extract_candidate_paths(tc);
-    if tool_targets_sensitive_path_in_workspace(tc, workspace_root, redact_globs) {
-        return vec!["[redacted: sensitive path]".to_string()];
-    }
     if let Some(first) = candidates.into_iter().next() {
-        vec![format_target(&first)]
+        vec![make_non_sensitive(&first)]
     } else {
-        vec!["<unknown>".to_string()]
+        vec![EditLedgerTarget {
+            dedup_key: "unknown:edit".to_string(),
+            display_label: "<unknown>".to_string(),
+            is_sensitive: false,
+        }]
     }
+}
+
+/// Extract scrubbed, redaction-aware edit target paths for any `EXPLICIT_EDIT_TOOLS` call
+/// (including `apply_patch`), enforcing whole-call sensitivity redaction (MF8).
+pub fn extract_edit_targets_in_workspace(
+    tc: &RawToolCall,
+    workspace_root: Option<&Path>,
+    redact_globs: &GlobSet,
+) -> Vec<String> {
+    extract_edit_ledger_targets_in_workspace(tc, workspace_root, redact_globs)
+        .into_iter()
+        .map(|t| t.display_label)
+        .collect()
 }
 
 /// Extract scrubbed, redaction-aware edit target paths for any `EXPLICIT_EDIT_TOOLS` call
@@ -1640,6 +1744,7 @@ pub struct RenderOptions<'a> {
     pub in_digest: bool,
     pub thinking_max_bytes: usize,
     pub modified_paths: Option<&'a BTreeSet<String>>,
+    pub modified_paths_overflowed: bool,
 }
 
 impl<'a> RenderOptions<'a> {
@@ -1650,6 +1755,7 @@ impl<'a> RenderOptions<'a> {
             in_digest: false,
             thinking_max_bytes: 2048,
             modified_paths: None,
+            modified_paths_overflowed: false,
         }
     }
 
@@ -1664,11 +1770,17 @@ impl<'a> RenderOptions<'a> {
             in_digest: true,
             thinking_max_bytes: 512,
             modified_paths,
+            modified_paths_overflowed: false,
         }
     }
 
     pub fn with_modified_paths(mut self, modified_paths: Option<&'a BTreeSet<String>>) -> Self {
         self.modified_paths = modified_paths;
+        self
+    }
+
+    pub fn with_modified_paths_overflowed(mut self, overflowed: bool) -> Self {
+        self.modified_paths_overflowed = overflowed;
         self
     }
 }
@@ -2037,18 +2149,27 @@ pub fn render_step_with_options(
                 let is_sensitive = candidates
                     .iter()
                     .any(|p| is_sensitive_candidate_path(p, opts.workspace_root, redact_globs));
-                let (display_path, line_range, is_masking_exempt) = if is_sensitive {
-                    (None, None, false)
-                } else {
-                    let is_exempt = candidates
-                        .iter()
-                        .any(|p| is_exempt_read_file_path(p, opts.workspace_root));
-                    let dp = candidates.first().and_then(|p| {
-                        format_non_sensitive_display_path(p, opts.workspace_root, redact_globs)
-                    });
-                    let lr = extract_tool_line_range(tc);
-                    (dp, lr, is_exempt)
-                };
+                let (display_path, display_path_truncated, line_range, is_masking_exempt) =
+                    if is_sensitive {
+                        (None, false, None, false)
+                    } else {
+                        let is_exempt = candidates
+                            .iter()
+                            .any(|p| is_exempt_read_file_path(p, opts.workspace_root));
+                        let (dp, dp_trunc) = candidates
+                            .first()
+                            .and_then(|p| {
+                                format_non_sensitive_display_path_checked(
+                                    p,
+                                    opts.workspace_root,
+                                    redact_globs,
+                                )
+                            })
+                            .map(|(d, t)| (Some(d), t))
+                            .unwrap_or((None, false));
+                        let lr = extract_tool_line_range(tc);
+                        (dp, dp_trunc, lr, is_exempt)
+                    };
                 let async_kind = classify_async_tool(&tc.name);
                 let is_daemon = matches!(
                     async_kind,
@@ -2079,6 +2200,7 @@ pub fn render_step_with_options(
                         is_sensitive,
                         is_daemon,
                         display_path,
+                        display_path_truncated,
                         line_range,
                         is_masking_exempt,
                         async_kind,
@@ -2271,13 +2393,21 @@ pub fn render_step_with_options(
             let Some(display_path) = tref.display_path.as_deref().filter(|p| !p.is_empty()) else {
                 return verbatim(full_rendered, async_events);
             };
+            // SF7: A legacy pre-upgrade `ToolRef` with a `"..."`-truncated `display_path` and
+            // `display_path_truncated == false` never had `is_masking_exempt` evaluated before
+            // truncation (so it could have been a deep `AGENTS.md` or spilled output); fall back
+            // conservatively to verbatim rendering instead of falsely claiming `exempt = false`.
+            let legacy_truncated_unproven =
+                !tref.display_path_truncated && display_path.ends_with("...");
             if is_binary_or_media
                 || is_upstream_truncated
                 || tref.is_masking_exempt
+                || legacy_truncated_unproven
                 || is_exempt_read_file_path(display_path, opts.workspace_root)
             {
                 return verbatim(full_rendered, async_events);
             }
+            let path_truncated = tref.display_path_truncated || display_path.ends_with("...");
 
             // Funnel Step 5: Strict allowlist (`read_file` and `view_file` ONLY).
             if !is_maskable_read_file_tool(&tref.name) || scrubbed.is_empty() {
@@ -2318,7 +2448,11 @@ pub fn render_step_with_options(
                 (full_rendered.clone(), false)
             };
 
+            // SF7: Never feed a truncated 160 B `display_path` into `resolve_confined_workspace_file`
+            // or `turn_modified_paths` matching, and disable `Locator` once `modified_paths` overflowed.
             if want_locator
+                && !path_truncated
+                && !opts.modified_paths_overflowed
                 && scrubbed.len() > LOCATOR_MIN_OBSERVED_BYTES
                 && let Some(ws_root) = opts.workspace_root
                 && let Some(confined) =
@@ -2754,8 +2888,26 @@ mod tests {
         let cfg = Config::default();
         let globs = cfg.build_redact_globset();
 
-        // apply_patch extracts multiple targets and redacts sensitive paths
-        let patch_tc = RawToolCall {
+        // Pure non-sensitive multi-file apply_patch extracts all targets cleanly
+        let clean_patch_tc = RawToolCall {
+            name: "apply_patch".into(),
+            args: BTreeMap::from([(
+                "patch".into(),
+                Value::String(
+                    "*** Begin Patch\n*** Update File: src/parser.rs\n@@\n*** Add File: src/new_mod.rs\n*** End Patch"
+                        .into(),
+                ),
+            )]),
+        };
+        assert!(!tool_targets_sensitive_path(&clean_patch_tc, &globs));
+        assert_eq!(
+            extract_edit_targets(&clean_patch_tc, &globs),
+            vec!["src/parser.rs", "src/new_mod.rs"]
+        );
+
+        // Mixed sensitive + non-sensitive apply_patch enforces whole-call sensitivity redaction (MF8):
+        // sibling paths are NOT leaked in edit targets or extract_non_sensitive_edit_paths!
+        let mixed_patch_tc = RawToolCall {
             name: "apply_patch".into(),
             args: BTreeMap::from([(
                 "patch".into(),
@@ -2765,15 +2917,14 @@ mod tests {
                 ),
             )]),
         };
-        assert!(tool_targets_sensitive_path(&patch_tc, &globs));
-        let targets = extract_edit_targets(&patch_tc, &globs);
+        assert!(tool_targets_sensitive_path(&mixed_patch_tc, &globs));
         assert_eq!(
-            targets,
-            vec![
-                "src/parser.rs",
-                "src/new_mod.rs",
-                "[redacted: sensitive path]"
-            ]
+            extract_edit_targets(&mixed_patch_tc, &globs),
+            vec!["[redacted: sensitive path]"]
+        );
+        assert!(
+            extract_non_sensitive_edit_paths(&mixed_patch_tc, None, &globs).is_empty(),
+            "whole-call sensitivity redaction must not leak sibling paths"
         );
 
         // Unified diff fallback for apply_patch
@@ -3287,9 +3438,8 @@ mod tests {
         // 3. Step 4 exemptions (checked under BOTH live Locator AND in_digest == true!):
         //    spilled output.txt, AGENTS.md, GEMINI.md, .agents/rules/*, WATCHDOG.md, upstream-truncated, binary/media
         let exempt_paths = vec![
-            "/Users/dev/.gemini/antigravity/brain/conv-1/.system_generated/steps/42/output.txt"
-                .to_string(),
-            r"C:\Users\dev\.gemini\brain\c\.system_generated\steps\9\output.txt".to_string(),
+            "/tmp/host-data/brain/conv-1/.system_generated/steps/42/output.txt".to_string(),
+            r"C:\host-data\brain\c\.system_generated\steps\9\output.txt".to_string(),
             "AGENTS.md".to_string(),
             "GEMINI.md".to_string(),
             ".agents/rules/security.md".to_string(),
@@ -3769,5 +3919,226 @@ mod tests {
             "legacy ToolRef with short AGENTS.md display_path must remain exempt: {}",
             gl.text
         );
+    }
+
+    #[test]
+    fn sf7_and_mf8_truncated_display_paths_legacy_truncated_overflow_and_distinct_sensitive_keys() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let deep_dir = format!(
+            "packages/{}",
+            (0..12)
+                .map(|i| format!("nested_component_{i:02}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        fs::create_dir_all(ws.join(&deep_dir)).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+
+        let deep_a = ws.join(&deep_dir).join("service_alpha.rs");
+        let deep_b = ws.join(&deep_dir).join("service_beta.rs");
+        let short_file = ws.join("src/normal.rs");
+        fs::write(&deep_a, "alpha on disk").unwrap();
+        fs::write(&deep_b, "beta on disk").unwrap();
+        fs::write(&short_file, "normal on disk").unwrap();
+        let deep_a_rel = format!("{deep_dir}/service_alpha.rs");
+        let deep_b_rel = format!("{deep_dir}/service_beta.rs");
+        assert!(deep_a_rel.len() > TOOL_REF_DISPLAY_PATH_MAX_BYTES);
+        assert!(deep_b_rel.len() > TOOL_REF_DISPLAY_PATH_MAX_BYTES);
+
+        let compact = tmp.path().join("transcript.jsonl");
+        let cfg = Config::default();
+        let globs = cfg.build_redact_globset();
+        let body = format!(
+            "{}\nMID_CONTENT_MARKER_FOR_SF7\n{}",
+            "H".repeat(1300),
+            "T".repeat(2200)
+        );
+
+        // 1. New >160 B non-exempt file: sets display_path_truncated=true, NEVER emits Locator
+        //    (falls back to Compact without feeding truncated "..." path to resolve_confined_workspace_file!)
+        let mut pairing = BTreeMap::new();
+        let mut full_reader = FullTranscriptReader::for_compact_path(&compact);
+        let planner = RawStep {
+            step_index: Some(60),
+            step_type: "PLANNER_RESPONSE".into(),
+            status: "DONE".into(),
+            tool_calls: vec![RawToolCall {
+                name: "read_file".into(),
+                args: BTreeMap::from([(
+                    "Path".into(),
+                    Value::String(serde_json::to_string(&deep_a_rel).unwrap()),
+                )]),
+            }],
+            ..Default::default()
+        };
+        let loc_opts = RenderOptions::live(Some(&ws), ReadFileRenderMode::Locator);
+        let _ = render_step_with_options(
+            &planner,
+            1,
+            None,
+            &mut pairing,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            loc_opts,
+        );
+        let (tref_truncated, tref_exempt, tref_dp) = {
+            let tref = pairing.get(&61).unwrap();
+            (
+                tref.display_path_truncated,
+                tref.is_masking_exempt,
+                tref.display_path.clone().unwrap(),
+            )
+        };
+        assert!(tref_truncated);
+        assert!(!tref_exempt);
+        let r_deep = render_step_with_options(
+            &RawStep {
+                step_index: Some(61),
+                step_type: "GENERIC".into(),
+                status: "DONE".into(),
+                content: body.clone(),
+                ..Default::default()
+            },
+            2,
+            None,
+            &mut pairing,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            loc_opts,
+        );
+        assert!(
+            !r_deep.text.contains("content omitted"),
+            "truncated >160 B display_path must NEVER emit Locator: {}",
+            r_deep.text
+        );
+        assert!(
+            r_deep.masked,
+            "new non-exempt truncated path falls back to Compact"
+        );
+
+        // 2. Legacy pre-upgrade ToolRef with truncated display_path ("...") and display_path_truncated=false:
+        //    NEVER falsely assumes exempt=false; falls back conservatively to verbatim!
+        let legacy_trunc_json = format!(
+            r#"{{"name":"read_file","summary":"packages/...","is_sensitive":false,"is_daemon":false,"display_path":{}}}"#,
+            serde_json::to_string(&tref_dp).unwrap()
+        );
+        let legacy_trunc_ref: ToolRef = serde_json::from_str(&legacy_trunc_json).unwrap();
+        assert!(!legacy_trunc_ref.display_path_truncated);
+        assert!(!legacy_trunc_ref.is_masking_exempt);
+        let mut legacy_pairing = BTreeMap::from([(71i64, legacy_trunc_ref)]);
+        let r_legacy = render_step_with_options(
+            &RawStep {
+                step_index: Some(71),
+                step_type: "GENERIC".into(),
+                status: "DONE".into(),
+                content: body.clone(),
+                ..Default::default()
+            },
+            2,
+            None,
+            &mut legacy_pairing,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            loc_opts,
+        );
+        assert!(
+            !r_legacy.masked && r_legacy.text.contains("MID_CONTENT_MARKER_FOR_SF7"),
+            "legacy pre-upgrade truncated ToolRef must stay verbatim: {}",
+            r_legacy.text
+        );
+
+        // 3. `modified_paths_overflowed = true` disables Locator even for short unmodified confined file
+        let mut p_short = BTreeMap::new();
+        let planner_short = RawStep {
+            step_index: Some(80),
+            step_type: "PLANNER_RESPONSE".into(),
+            status: "DONE".into(),
+            tool_calls: vec![RawToolCall {
+                name: "read_file".into(),
+                args: BTreeMap::from([("Path".into(), Value::String("\"src/normal.rs\"".into()))]),
+            }],
+            ..Default::default()
+        };
+        let ov_opts = loc_opts.with_modified_paths_overflowed(true);
+        let _ = render_step_with_options(
+            &planner_short,
+            1,
+            None,
+            &mut p_short,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            ov_opts,
+        );
+        let r_ov = render_step_with_options(
+            &RawStep {
+                step_index: Some(81),
+                step_type: "GENERIC".into(),
+                status: "DONE".into(),
+                content: body,
+                ..Default::default()
+            },
+            2,
+            None,
+            &mut p_short,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            ov_opts,
+        );
+        assert!(
+            !r_ov.text.contains("content omitted"),
+            "overflowed modified_paths must disable Locator: {}",
+            r_ov.text
+        );
+        assert!(r_ov.masked, "should fall back to Compact when overflowed");
+
+        // 4. Distinct >160 B edit targets sharing identical 157 B prefix produce distinct
+        //    non-truncated sha256 modified keys AND distinct EditLedgerTarget dedup_keys!
+        let tc_a = RawToolCall {
+            name: "edit_file".into(),
+            args: BTreeMap::from([(
+                "Path".into(),
+                Value::String(serde_json::to_string(&deep_a_rel).unwrap()),
+            )]),
+        };
+        let tc_b = RawToolCall {
+            name: "edit_file".into(),
+            args: BTreeMap::from([(
+                "Path".into(),
+                Value::String(serde_json::to_string(&deep_b_rel).unwrap()),
+            )]),
+        };
+        let mod_a = extract_non_sensitive_edit_paths(&tc_a, Some(&ws), &globs);
+        let mod_b = extract_non_sensitive_edit_paths(&tc_b, Some(&ws), &globs);
+        assert_eq!(mod_a.len(), 1);
+        assert_eq!(mod_b.len(), 1);
+        assert!(mod_a[0].starts_with("sha256:"));
+        assert!(mod_b[0].starts_with("sha256:"));
+        assert_ne!(mod_a[0], mod_b[0]);
+
+        let led_a = extract_edit_ledger_targets_in_workspace(&tc_a, Some(&ws), &globs);
+        let led_b = extract_edit_ledger_targets_in_workspace(&tc_b, Some(&ws), &globs);
+        assert_ne!(led_a[0].dedup_key, led_b[0].dedup_key);
+        assert_eq!(led_a[0].display_label, led_b[0].display_label); // same 160 B prefix, distinct keys!
+
+        // 5. Distinct sensitive edit targets (.env vs secrets.pem) produce distinct sensitive dedup_keys
+        let sens_a = RawToolCall {
+            name: "edit_file".into(),
+            args: BTreeMap::from([("Path".into(), Value::String("\".env\"".into()))]),
+        };
+        let sens_b = RawToolCall {
+            name: "edit_file".into(),
+            args: BTreeMap::from([("Path".into(), Value::String("\"secrets.pem\"".into()))]),
+        };
+        let s_led_a = extract_edit_ledger_targets_in_workspace(&sens_a, Some(&ws), &globs);
+        let s_led_b = extract_edit_ledger_targets_in_workspace(&sens_b, Some(&ws), &globs);
+        assert_eq!(s_led_a[0].display_label, "[redacted: sensitive path]");
+        assert_eq!(s_led_b[0].display_label, "[redacted: sensitive path]");
+        assert_ne!(s_led_a[0].dedup_key, s_led_b[0].dedup_key);
     }
 }
