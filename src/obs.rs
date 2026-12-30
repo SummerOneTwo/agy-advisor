@@ -125,6 +125,10 @@ pub struct AdvisorAudit {
     pub raw_notes: Vec<AuditedNote>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_recovered: Option<bool>,
     #[serde(flatten, default)]
     pub metrology: ReviewMetrology,
 }
@@ -585,15 +589,21 @@ mod tests {
         let legacy = r#"{"ts_ms":1000,"pid":42,"run_id":"000001-42","backend":"codex","model":"acme/model-x","effort":"high","turn":1,"gen":0,"step_first":0,"step_last":5,"is_final":true,"outcome":"succeeded","elapsed_ms":500,"readonly_tools":2,"input_tokens":12000,"cached_tokens":8000,"output_tokens":200}"#;
         let parsed: AdvisorAudit = serde_json::from_str(legacy).unwrap();
         assert_eq!(parsed.metrology, ReviewMetrology::default());
+        assert_eq!(parsed.digest_bytes, None);
+        assert_eq!(parsed.goal_recovered, None);
 
         // Serializing an audit with default metrology must NOT emit null telemetry keys
         let reserialized = serde_json::to_string(&parsed).unwrap();
         assert!(!reserialized.contains("api_turns_est"));
         assert!(!reserialized.contains("usage_mode"));
         assert!(!reserialized.contains("idle_ms"));
+        assert!(!reserialized.contains("digest_bytes"));
+        assert!(!reserialized.contains("goal_recovered"));
 
         // Populated shadow telemetry serializes as flat top-level JSON fields and round-trips
         let mut with_meta = parsed;
+        with_meta.digest_bytes = Some(4321);
+        with_meta.goal_recovered = Some(true);
         with_meta.metrology = ReviewMetrology {
             api_turns_est: Some(3),
             tool_waves: Some(2),
@@ -625,6 +635,8 @@ mod tests {
 
         let decoded: AdvisorAudit = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.metrology, with_meta.metrology);
+        assert_eq!(decoded.digest_bytes, Some(4321));
+        assert_eq!(decoded.goal_recovered, Some(true));
     }
 
     #[test]

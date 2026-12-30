@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use globset::GlobSet;
+use regex::Regex;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
@@ -346,7 +348,325 @@ pub fn tool_targets_sensitive_path(tc: &RawToolCall, redact_globs: &GlobSet) -> 
             return true;
         }
     }
+    if tc.name == "apply_patch" {
+        for p in extract_apply_patch_paths(tc) {
+            if safety::is_sensitive_path(&p, redact_globs) {
+                return true;
+            }
+        }
+    }
     false
+}
+
+/// Extract target file paths from an `apply_patch` tool call (covering both Codex `*** ... File:`
+/// patch headers and unified diff `---`/`+++` headers).
+pub fn extract_apply_patch_paths(tc: &RawToolCall) -> Vec<String> {
+    let mut patch_texts: Vec<String> = Vec::new();
+    for key in [
+        "patch", "Patch", "input", "Input", "content", "Content", "diff", "Diff",
+    ] {
+        if let Some(s) = decode_arg_string(&tc.args, key)
+            && !s.trim().is_empty()
+        {
+            patch_texts.push(s);
+        }
+    }
+    if patch_texts.is_empty() {
+        for raw in tc.args.values() {
+            if let Value::String(s) = decode_arg_value(raw)
+                && (s.contains("*** Update File:")
+                    || s.contains("*** Add File:")
+                    || s.contains("*** Delete File:")
+                    || s.contains("*** Move to:")
+                    || s.contains("+++ "))
+            {
+                patch_texts.push(s);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut push_unique = |raw_path: &str| {
+        let cleaned = raw_path
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim_end_matches('\r');
+        if !cleaned.is_empty() && cleaned != "/dev/null" && !out.iter().any(|x| x == cleaned) {
+            out.push(cleaned.to_string());
+        }
+    };
+
+    for text in &patch_texts {
+        let mut found_star_header = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            for prefix in [
+                "*** Update File:",
+                "*** Add File:",
+                "*** Delete File:",
+                "*** Move to:",
+            ] {
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    push_unique(rest);
+                    found_star_header = true;
+                }
+            }
+        }
+        if found_star_header {
+            continue;
+        }
+        // Fallback: unified diff headers (`--- a/foo` + `+++ b/foo` or `+++ /dev/null`)
+        let mut pending_minus: Option<String> = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("--- ") {
+                let p = rest.split('\t').next().unwrap_or(rest).trim();
+                let stripped = p.strip_prefix("a/").unwrap_or(p);
+                pending_minus = (stripped != "/dev/null").then(|| stripped.to_string());
+            } else if let Some(rest) = line.strip_prefix("+++ ") {
+                let p = rest.split('\t').next().unwrap_or(rest).trim();
+                if p == "/dev/null" {
+                    if let Some(m) = pending_minus.take() {
+                        push_unique(&m);
+                    }
+                } else {
+                    let stripped = p.strip_prefix("b/").unwrap_or(p);
+                    push_unique(stripped);
+                    pending_minus = None;
+                }
+            }
+        }
+    }
+
+    for key in [
+        "Path",
+        "TargetFile",
+        "AbsolutePath",
+        "file_path",
+        "FilePath",
+        "path",
+    ] {
+        if let Some(p) = decode_arg_string(&tc.args, key) {
+            push_unique(&p);
+        }
+    }
+    out
+}
+
+/// Extract scrubbed, redaction-aware edit target paths for any `EXPLICIT_EDIT_TOOLS` call
+/// (including `apply_patch`), never exposing paths matching `redact_globs`.
+pub fn extract_edit_targets(tc: &RawToolCall, redact_globs: &GlobSet) -> Vec<String> {
+    if !is_explicit_edit_tool(&tc.name) {
+        return Vec::new();
+    }
+    let format_target = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        if safety::is_sensitive_path(trimmed, redact_globs) {
+            "[redacted: sensitive path]".to_string()
+        } else {
+            let scrubbed = safety::scrub(trimmed);
+            safety::truncate_utf8_strict(&scrubbed, 160, "...")
+        }
+    };
+
+    if tc.name == "apply_patch" {
+        let paths = extract_apply_patch_paths(tc);
+        if paths.is_empty() {
+            if tool_targets_sensitive_path(tc, redact_globs) {
+                return vec!["[redacted: sensitive path]".to_string()];
+            }
+            return vec!["<apply_patch target unknown>".to_string()];
+        }
+        let mut out = Vec::new();
+        for p in paths {
+            let formatted = format_target(&p);
+            if !out.contains(&formatted) {
+                out.push(formatted);
+            }
+        }
+        return out;
+    }
+
+    let mut candidates = Vec::new();
+    for key in [
+        "Path",
+        "TargetFile",
+        "AbsolutePath",
+        "file_path",
+        "FilePath",
+        "path",
+    ] {
+        if let Some(p) = decode_arg_string(&tc.args, key)
+            && !p.trim().is_empty()
+        {
+            candidates.push(p);
+        }
+    }
+    if tool_targets_sensitive_path(tc, redact_globs)
+        || candidates
+            .iter()
+            .any(|p| safety::is_sensitive_path(p.trim(), redact_globs))
+    {
+        return vec!["[redacted: sensitive path]".to_string()];
+    }
+    if let Some(first) = candidates.into_iter().next() {
+        vec![format_target(&first)]
+    } else {
+        vec!["<unknown>".to_string()]
+    }
+}
+
+/// Extract a single-line scrubbed command summary for `run_command` tool calls.
+pub fn extract_command_line(tc: &RawToolCall, redact_globs: &GlobSet) -> Option<String> {
+    if tc.name != "run_command" {
+        return None;
+    }
+    if tool_targets_sensitive_path(tc, redact_globs) {
+        return Some("[redacted: sensitive path]".to_string());
+    }
+    let raw = decode_arg_string(&tc.args, "CommandLine")
+        .or_else(|| decode_arg_string(&tc.args, "command"))
+        .or_else(|| decode_arg_string(&tc.args, "cmd"))?;
+    let scrubbed = safety::scrub(raw.trim());
+    let collapsed: String = scrubbed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(safety::truncate_utf8_strict(&collapsed, 100, "..."))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandBodyVerdict {
+    ExplicitSuccess,
+    Failed { exit_code: Option<i32> },
+    Inconclusive,
+}
+
+fn line_exit_code_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?im)^\s*(?:command\s+failed\s+with\s+exit\s+(?:code|status)|(?:command\s+|process\s+)?exited\s+with\s+(?:exit\s+)?(?:code|status)|exit\s+(?:code|status)|return\s+code)\s*[:=]?\s*(-?\d+)\b",
+        )
+        .expect("valid line exit code regex")
+    })
+}
+
+fn inline_task_exit_code_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:content=|task\s+finished\s+with\s+result:)[^\n]*?\b(?:command\s+failed\s+with\s+exit\s+(?:code|status)|(?:command\s+|process\s+)?exited\s+with\s+(?:exit\s+)?(?:code|status)|exit\s+(?:code|status)|return\s+code)\s*[:=]?\s*(-?\d+)\b",
+        )
+        .expect("valid inline task exit code regex")
+    })
+}
+
+fn signal_or_timeout_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?im)(?:^\s*(?:command\s+|process\s+)?(?:killed|terminated)\s+by\s+signal\b|\bcommand\s+timed\s+out\b)",
+        )
+        .expect("valid signal/timeout regex")
+    })
+}
+
+fn unambiguous_failure_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?im)(?:^test\s+result:\s*FAILED\b|^error:\s+could\s+not\s+compile\b|^error\[E\d{4}\]:|\btask\s+finished\s+with\s+result:[^\n]*\b(?:failed|error|panic|panicked|timed\s+out)\b)",
+        )
+        .expect("valid failure summary regex")
+    })
+}
+
+/// Inspect a `DONE` command output or background task completion `SYSTEM_MESSAGE` body for
+/// explicit exit codes, signal/timeout termination, or unambiguous test/build failure indicators.
+pub fn detect_command_body_verdict(body: &str) -> CommandBodyVerdict {
+    let mut last_explicit_code: Option<i32> = None;
+    for caps in line_exit_code_regex().captures_iter(body) {
+        if let Some(m) = caps.get(1)
+            && let Ok(code) = m.as_str().parse::<i32>()
+        {
+            last_explicit_code = Some(code);
+        }
+    }
+    if last_explicit_code.is_none() {
+        for caps in inline_task_exit_code_regex().captures_iter(body) {
+            if let Some(m) = caps.get(1)
+                && let Ok(code) = m.as_str().parse::<i32>()
+            {
+                last_explicit_code = Some(code);
+            }
+        }
+    }
+    if let Some(code) = last_explicit_code {
+        return if code == 0 {
+            CommandBodyVerdict::ExplicitSuccess
+        } else {
+            CommandBodyVerdict::Failed {
+                exit_code: Some(code),
+            }
+        };
+    }
+    if signal_or_timeout_regex().is_match(body) || unambiguous_failure_regex().is_match(body) {
+        return CommandBodyVerdict::Failed { exit_code: None };
+    }
+    CommandBodyVerdict::Inconclusive
+}
+
+/// Scrub `raw` FIRST (`safety::scrub`), then extract a concise single-line failure snippet
+/// strictly bounded to `<= max_bytes` so secrets spanning the truncation boundary can never leak.
+pub fn extract_scrubbed_error_snippet(raw: &str, max_bytes: usize) -> Option<String> {
+    if max_bytes == 0 || raw.trim().is_empty() {
+        return None;
+    }
+    let scrubbed = safety::scrub(raw);
+    let cleaned_lines: Vec<&str> = scrubbed
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.starts_with("Created At:")
+                && !l.starts_with("Completed At:")
+                && *l != "Command output:"
+        })
+        .collect();
+    if cleaned_lines.is_empty() {
+        return None;
+    }
+    let preferred: Vec<&str> = cleaned_lines
+        .iter()
+        .copied()
+        .filter(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("error")
+                || low.contains("failed")
+                || low.starts_with("fail ")
+                || low.starts_with("fail:")
+                || low.contains("panic")
+                || low.contains("exited with")
+                || low.contains("exit code")
+                || low.contains("exit status")
+                || low.contains("timed out")
+                || low.contains("signal")
+                || low.contains("assertion")
+        })
+        .take(3)
+        .collect();
+    let chosen = if !preferred.is_empty() {
+        preferred.join(" | ")
+    } else {
+        let start = cleaned_lines.len().saturating_sub(2);
+        cleaned_lines[start..].join(" | ")
+    };
+    let collapsed: String = chosen.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(safety::truncate_utf8_strict(&collapsed, max_bytes, "..."))
 }
 
 pub fn summarize_tool_call(tc: &RawToolCall, is_sensitive: bool) -> String {
@@ -374,13 +694,29 @@ pub fn summarize_tool_call(tc: &RawToolCall, is_sensitive: bool) -> String {
 }
 
 /// Streaming 1:1 line reader for sibling `transcript_full.jsonl` to avoid O(N^2) rescans.
-/// Uses raw byte `read_until(b'\n')` and resets its reader on partial lines or read errors so it
-/// never remains stranded mid-line.
+/// Uses bounded `fill_buf`/`consume` reads so skipped lines never allocate and optional digest
+/// caps (`max_total_read_bytes`, `max_expansions`, `max_line_bytes`) fall back gracefully to
+/// compact steps when hit. Resets its reader on partial lines or read errors so it never remains
+/// stranded mid-line.
 pub struct FullTranscriptReader {
     path: PathBuf,
     reader: Option<BufReader<File>>,
     current_line: u64,
     missing_file: bool,
+    max_total_read_bytes: Option<u64>,
+    total_read_bytes: u64,
+    max_expansions: Option<usize>,
+    expansions_used: usize,
+    max_line_bytes: Option<usize>,
+    budget_exhausted: bool,
+}
+
+enum BoundedLineRead {
+    Complete(Vec<u8>),
+    TooLong,
+    EofOrPartial,
+    BudgetExhausted,
+    IoError,
 }
 
 impl FullTranscriptReader {
@@ -394,7 +730,38 @@ impl FullTranscriptReader {
             reader: None,
             current_line: 0,
             missing_file: false,
+            max_total_read_bytes: None,
+            total_read_bytes: 0,
+            max_expansions: None,
+            expansions_used: 0,
+            max_line_bytes: None,
+            budget_exhausted: false,
         }
+    }
+
+    pub fn for_compact_path_bounded(
+        compact_path: &Path,
+        max_total_read_bytes: u64,
+        max_expansions: usize,
+        max_line_bytes: usize,
+    ) -> Self {
+        let mut r = Self::for_compact_path(compact_path);
+        r.max_total_read_bytes = Some(max_total_read_bytes);
+        r.max_expansions = Some(max_expansions);
+        r.max_line_bytes = Some(max_line_bytes);
+        r
+    }
+
+    pub fn budget_exhausted(&self) -> bool {
+        self.budget_exhausted
+    }
+
+    pub fn expansions_used(&self) -> usize {
+        self.expansions_used
+    }
+
+    pub fn total_read_bytes(&self) -> u64 {
+        self.total_read_bytes
     }
 
     fn reset(&mut self) {
@@ -402,10 +769,73 @@ impl FullTranscriptReader {
         self.current_line = 0;
     }
 
+    fn read_one_line(&mut self, capture: bool) -> BoundedLineRead {
+        let mut buf = Vec::new();
+        let mut too_long = false;
+        loop {
+            let chunk = match self.reader.as_mut() {
+                Some(r) => match r.fill_buf() {
+                    Ok(c) => c,
+                    Err(_) => return BoundedLineRead::IoError,
+                },
+                None => return BoundedLineRead::IoError,
+            };
+            if chunk.is_empty() {
+                return BoundedLineRead::EofOrPartial;
+            }
+            let nl_pos = chunk.iter().position(|&b| b == b'\n');
+            let take = nl_pos.map(|p| p + 1).unwrap_or(chunk.len());
+
+            if let Some(max_total) = self.max_total_read_bytes
+                && self.total_read_bytes.saturating_add(take as u64) > max_total
+            {
+                let consume_cap = max_total.saturating_sub(self.total_read_bytes) as usize;
+                let step_consume = consume_cap.min(take);
+                if let Some(r) = self.reader.as_mut() {
+                    r.consume(step_consume);
+                }
+                self.total_read_bytes = self.total_read_bytes.saturating_add(step_consume as u64);
+                self.budget_exhausted = true;
+                return BoundedLineRead::BudgetExhausted;
+            }
+
+            if capture && !too_long {
+                if let Some(max_line) = self.max_line_bytes
+                    && buf.len().saturating_add(take) > max_line
+                {
+                    too_long = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+
+            if let Some(r) = self.reader.as_mut() {
+                r.consume(take);
+            }
+            self.total_read_bytes = self.total_read_bytes.saturating_add(take as u64);
+
+            if nl_pos.is_some() {
+                self.current_line += 1;
+                return if too_long {
+                    BoundedLineRead::TooLong
+                } else {
+                    BoundedLineRead::Complete(buf)
+                };
+            }
+        }
+    }
+
     /// Fetch 1-based line `target_line` from `transcript_full.jsonl` and verify `step_index`.
-    /// Returns `None` immediately on lag, missing file, or step_index mismatch (never blocks).
+    /// Returns `None` immediately on lag, missing file, budget cap, or step_index mismatch (never blocks).
     pub fn fetch_step(&mut self, target_line: u64, expected_step_index: i64) -> Option<RawStep> {
-        if self.missing_file || target_line == 0 {
+        if self.missing_file || self.budget_exhausted || target_line == 0 {
+            return None;
+        }
+        if let Some(max_exp) = self.max_expansions
+            && self.expansions_used >= max_exp
+        {
+            self.budget_exhausted = true;
             return None;
         }
         if self.reader.is_none() || target_line <= self.current_line {
@@ -420,29 +850,29 @@ impl FullTranscriptReader {
             self.current_line = 0;
         }
 
-        let mut buf = Vec::new();
-        while self.current_line < target_line {
-            buf.clear();
-            let read_res = self.reader.as_mut()?.read_until(b'\n', &mut buf);
-            match read_res {
-                Ok(0) => {
-                    self.reset();
-                    return None;
-                }
-                Ok(_) if !buf.ends_with(b"\n") => {
-                    // Partial live line: reset reader so next call won't start mid-line
-                    self.reset();
-                    return None;
-                }
-                Ok(_) => {
-                    self.current_line += 1;
-                }
-                Err(_) => {
+        while self.current_line + 1 < target_line {
+            match self.read_one_line(false) {
+                BoundedLineRead::Complete(_) | BoundedLineRead::TooLong => {}
+                BoundedLineRead::EofOrPartial
+                | BoundedLineRead::BudgetExhausted
+                | BoundedLineRead::IoError => {
                     self.reset();
                     return None;
                 }
             }
         }
+
+        let buf = match self.read_one_line(true) {
+            BoundedLineRead::Complete(b) => b,
+            BoundedLineRead::TooLong => return None,
+            BoundedLineRead::EofOrPartial
+            | BoundedLineRead::BudgetExhausted
+            | BoundedLineRead::IoError => {
+                self.reset();
+                return None;
+            }
+        };
+        self.expansions_used = self.expansions_used.saturating_add(1);
         let line_str = std::str::from_utf8(&buf).ok()?;
         let parsed: RawStep = serde_json::from_str(line_str).ok()?;
         if parsed.valid_step_index() == Some(expected_step_index) {
@@ -453,7 +883,7 @@ impl FullTranscriptReader {
     }
 }
 
-fn strip_generic_timestamp_header(content: &str) -> &str {
+pub(crate) fn strip_generic_timestamp_header(content: &str) -> &str {
     let mut cur = content;
     loop {
         let next = cur
@@ -632,6 +1062,26 @@ pub struct RenderedStep {
     pub meaningful: bool,
     pub is_yield_response: bool,
     pub async_events: Vec<AsyncStepEvent>,
+    pub pairing_evicted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderStepOptions {
+    pub thinking_max_bytes: usize,
+}
+
+impl RenderStepOptions {
+    pub const fn live() -> Self {
+        Self {
+            thinking_max_bytes: 2048,
+        }
+    }
+
+    pub const fn digest() -> Self {
+        Self {
+            thinking_max_bytes: 512,
+        }
+    }
 }
 
 fn decode_arg_bool(args: &BTreeMap<String, Value>, key: &str) -> bool {
@@ -671,7 +1121,7 @@ fn classify_async_tool(name: &str) -> Option<AsyncToolKind> {
     }
 }
 
-fn extract_bg_task_id(content: &str) -> Option<String> {
+pub(crate) fn extract_bg_task_id(content: &str) -> Option<String> {
     let lower = content.to_ascii_lowercase();
     for needle in [
         "running as a background task with task id:",
@@ -724,7 +1174,7 @@ fn extract_sent_message_recipient(content: &str) -> Option<String> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
-fn extract_message_sender(content: &str) -> Option<String> {
+pub(crate) fn extract_message_sender(content: &str) -> Option<String> {
     let msg_pos = content.find("[Message]")?;
     let rest = &content[msg_pos..];
     let sender_pos = rest.find("sender=")?;
@@ -868,6 +1318,31 @@ fn truncate_tool_output_head_tail(s: &str, head_bytes: usize, tail_bytes: usize)
     })
 }
 
+/// Fetch the sibling full-transcript row once when a truncated `PLANNER_RESPONSE` contains an
+/// explicit edit tool call (including `apply_patch`).
+pub fn fetch_full_step_if_needed(
+    step: &RawStep,
+    line_no: u64,
+    full_reader: &mut FullTranscriptReader,
+) -> Option<RawStep> {
+    let step_idx = step.valid_step_index()?;
+    if step.step_type != "PLANNER_RESPONSE"
+        || matches!(step.status.as_str(), "CANCELED" | "INVALID")
+        || step.truncated_fields.is_empty()
+    {
+        return None;
+    }
+    if step
+        .tool_calls
+        .iter()
+        .any(|tc| is_explicit_edit_tool(&tc.name))
+    {
+        full_reader.fetch_step(line_no, step_idx)
+    } else {
+        None
+    }
+}
+
 /// Render a single transcript step according to docs/reviewer.md, updating `pairing` on `PLANNER_RESPONSE`.
 pub fn render_step(
     step: &RawStep,
@@ -877,12 +1352,36 @@ pub fn render_step(
     cfg: &Config,
     redact_globs: &GlobSet,
 ) -> RenderedStep {
+    render_step_with_options(
+        step,
+        line_no,
+        None,
+        pairing,
+        full_reader,
+        cfg,
+        redact_globs,
+        RenderStepOptions::live(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_step_with_options(
+    step: &RawStep,
+    line_no: u64,
+    pre_fetched_full: Option<&RawStep>,
+    pairing: &mut BTreeMap<i64, ToolRef>,
+    full_reader: &mut FullTranscriptReader,
+    cfg: &Config,
+    redact_globs: &GlobSet,
+    opts: RenderStepOptions,
+) -> RenderedStep {
     let Some(step_idx) = step.valid_step_index() else {
         return RenderedStep {
             text: String::new(),
             meaningful: false,
             is_yield_response: false,
             async_events: Vec::new(),
+            pairing_evicted: false,
         };
     };
 
@@ -903,6 +1402,7 @@ pub fn render_step(
                 meaningful: true,
                 is_yield_response: false,
                 async_events: Vec::new(),
+                pairing_evicted: false,
             }
         }
         "PLANNER_RESPONSE" => {
@@ -912,27 +1412,17 @@ pub fn render_step(
                     meaningful: false,
                     is_yield_response: false,
                     async_events: Vec::new(),
+                    pairing_evicted: false,
                 };
             }
 
-            let needs_full = !step.truncated_fields.is_empty()
-                && step.tool_calls.iter().any(|tc| {
-                    matches!(
-                        tc.name.as_str(),
-                        "edit_file"
-                            | "write_file"
-                            | "replace_file_content"
-                            | "multi_replace_file_content"
-                            | "write_to_file"
-                    )
-                });
-            let full_step = if needs_full {
-                full_reader.fetch_step(line_no, step_idx)
+            let owned_full = if pre_fetched_full.is_none() {
+                fetch_full_step_if_needed(step, line_no, full_reader)
             } else {
                 None
             };
-            let effective_calls = full_step
-                .as_ref()
+            let full_step_ref = pre_fetched_full.or(owned_full.as_ref());
+            let effective_calls = full_step_ref
                 .filter(|fs| !fs.tool_calls.is_empty())
                 .map(|fs| fs.tool_calls.as_slice())
                 .unwrap_or(step.tool_calls.as_slice());
@@ -976,9 +1466,11 @@ pub fn render_step(
                     },
                 );
             }
+            let mut pairing_evicted = false;
             while pairing.len() > 256 {
                 if let Some(&oldest) = pairing.keys().next() {
                     pairing.remove(&oldest);
+                    pairing_evicted = true;
                 } else {
                     break;
                 }
@@ -996,6 +1488,7 @@ pub fn render_step(
                     meaningful: false,
                     is_yield_response: false,
                     async_events: Vec::new(),
+                    pairing_evicted,
                 };
             }
 
@@ -1004,7 +1497,7 @@ pub fn render_step(
                 let thinking = safety::scrub(step.thinking.trim());
                 out.push_str(&format!(
                     "  <thinking>{}</thinking>\n",
-                    safety::truncate_utf8(&thinking, 2048)
+                    safety::truncate_utf8(&thinking, opts.thinking_max_bytes)
                 ));
             }
             if !step.content.trim().is_empty() {
@@ -1028,6 +1521,7 @@ pub fn render_step(
                 meaningful: true,
                 is_yield_response: is_yield,
                 async_events: Vec::new(),
+                pairing_evicted,
             }
         }
         "GENERIC" => {
@@ -1039,6 +1533,7 @@ pub fn render_step(
                     meaningful: false,
                     is_yield_response: false,
                     async_events: Vec::new(),
+                    pairing_evicted: false,
                 };
             }
             // Extract async lifecycle events BEFORE any early returns (RUNNING / sensitive path).
@@ -1052,6 +1547,7 @@ pub fn render_step(
                     meaningful: true,
                     is_yield_response: false,
                     async_events,
+                    pairing_evicted: false,
                 };
             }
             if step.status == "RUNNING" {
@@ -1065,6 +1561,7 @@ pub fn render_step(
                     meaningful: true,
                     is_yield_response: false,
                     async_events,
+                    pairing_evicted: false,
                 };
             }
             let raw_err = step.error_text();
@@ -1104,6 +1601,7 @@ pub fn render_step(
                 meaningful: true,
                 is_yield_response: false,
                 async_events,
+                pairing_evicted: false,
             }
         }
         "SYSTEM_MESSAGE" => {
@@ -1113,6 +1611,7 @@ pub fn render_step(
                     meaningful: false,
                     is_yield_response: false,
                     async_events: Vec::new(),
+                    pairing_evicted: false,
                 };
             }
             let mut async_events = Vec::new();
@@ -1135,6 +1634,7 @@ pub fn render_step(
                     meaningful: false,
                     is_yield_response: false,
                     async_events,
+                    pairing_evicted: false,
                 };
             }
             let scrubbed = safety::scrub(step.content.trim());
@@ -1144,6 +1644,7 @@ pub fn render_step(
                 meaningful: true,
                 is_yield_response: false,
                 async_events,
+                pairing_evicted: false,
             }
         }
         "CHECKPOINT" => {
@@ -1156,6 +1657,7 @@ pub fn render_step(
                 meaningful: true,
                 is_yield_response: false,
                 async_events: Vec::new(),
+                pairing_evicted: false,
             }
         }
         "ERROR_MESSAGE" => {
@@ -1166,6 +1668,7 @@ pub fn render_step(
                 meaningful: true,
                 is_yield_response: false,
                 async_events: Vec::new(),
+                pairing_evicted: false,
             }
         }
         _ => RenderedStep {
@@ -1173,6 +1676,7 @@ pub fn render_step(
             meaningful: false,
             is_yield_response: false,
             async_events: Vec::new(),
+            pairing_evicted: false,
         },
     }
 }
@@ -1430,5 +1934,156 @@ mod tests {
         let r8 = render_step(&g8, 9, &mut pairing, &mut full_reader, &cfg, &globs);
         assert!(r8.text.contains("[elided "));
         assert!(r8.text.contains("omitted text is UNKNOWN"));
+    }
+
+    #[test]
+    fn bounded_full_transcript_reader_enforces_byte_expansion_and_line_caps() {
+        let tmp = TempDir::new().unwrap();
+        let compact = tmp.path().join("transcript.jsonl");
+        let full = tmp.path().join("transcript_full.jsonl");
+
+        let l1 = r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"step1"}"#;
+        let l2 = format!(
+            r#"{{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"{}"}}"#,
+            "x".repeat(400)
+        );
+        let l3 = r#"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"step3"}"#;
+        let l4 = r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"step4"}"#;
+        fs::write(&full, format!("{l1}\n{l2}\n{l3}\n{l4}\n")).unwrap();
+
+        // 1. max_line_bytes skips oversized target line 2 cleanly while keeping line 3 aligned!
+        let mut r_line = FullTranscriptReader::for_compact_path_bounded(&compact, 10_000, 10, 150);
+        assert!(r_line.fetch_step(2, 2).is_none());
+        assert!(!r_line.budget_exhausted());
+        let s3 = r_line
+            .fetch_step(3, 3)
+            .expect("reader must remain aligned on line 3 after skipping oversized line 2");
+        assert_eq!(s3.content, "step3");
+        assert_eq!(r_line.expansions_used(), 1);
+
+        // 2. max_expansions = 1 stops cleanly on second expansion request
+        let mut r_exp = FullTranscriptReader::for_compact_path_bounded(&compact, 10_000, 1, 1024);
+        assert!(r_exp.fetch_step(1, 1).is_some());
+        assert_eq!(r_exp.expansions_used(), 1);
+        assert!(r_exp.fetch_step(3, 3).is_none());
+        assert!(r_exp.budget_exhausted());
+
+        // 3. max_total_read_bytes stops cleanly when cumulative read cap is hit
+        let mut r_bytes = FullTranscriptReader::for_compact_path_bounded(&compact, 200, 10, 1024);
+        assert!(r_bytes.fetch_step(1, 1).is_some());
+        assert!(r_bytes.fetch_step(3, 3).is_none());
+        assert!(r_bytes.budget_exhausted());
+        assert!(r_bytes.total_read_bytes() <= 200);
+    }
+
+    #[test]
+    fn apply_patch_extraction_command_verdicts_scrub_before_truncation_and_digest_thinking_cap() {
+        let tmp = TempDir::new().unwrap();
+        let compact = tmp.path().join("transcript.jsonl");
+        let cfg = Config::default();
+        let globs = cfg.build_redact_globset();
+
+        // apply_patch extracts multiple targets and redacts sensitive paths
+        let patch_tc = RawToolCall {
+            name: "apply_patch".into(),
+            args: BTreeMap::from([(
+                "patch".into(),
+                Value::String(
+                    "*** Begin Patch\n*** Update File: src/parser.rs\n@@\n*** Add File: src/new_mod.rs\n*** Update File: .env.production\n*** End Patch"
+                        .into(),
+                ),
+            )]),
+        };
+        assert!(tool_targets_sensitive_path(&patch_tc, &globs));
+        let targets = extract_edit_targets(&patch_tc, &globs);
+        assert_eq!(
+            targets,
+            vec![
+                "src/parser.rs",
+                "src/new_mod.rs",
+                "[redacted: sensitive path]"
+            ]
+        );
+
+        // Unified diff fallback for apply_patch
+        let udiff_tc = RawToolCall {
+            name: "apply_patch".into(),
+            args: BTreeMap::from([(
+                "diff".into(),
+                Value::String(
+                    "--- a/src/old.rs\n+++ /dev/null\n--- a/src/keep.rs\n+++ b/src/keep.rs\n"
+                        .into(),
+                ),
+            )]),
+        };
+        assert_eq!(
+            extract_edit_targets(&udiff_tc, &globs),
+            vec!["src/old.rs", "src/keep.rs"]
+        );
+
+        // Command body verdicts: exit 0, non-zero exit, signal/timeout, unambiguous test failure
+        assert_eq!(
+            detect_command_body_verdict("Command exited with code 0\nAll ok"),
+            CommandBodyVerdict::ExplicitSuccess
+        );
+        assert_eq!(
+            detect_command_body_verdict("Command exited with code 101\ntest failed"),
+            CommandBodyVerdict::Failed {
+                exit_code: Some(101)
+            }
+        );
+        assert_eq!(
+            detect_command_body_verdict(
+                "[Message] sender=conv/task-2 content=Task finished with result: 3 tests failed"
+            ),
+            CommandBodyVerdict::Failed { exit_code: None }
+        );
+        assert_eq!(
+            detect_command_body_verdict("error[E0308]: mismatched types"),
+            CommandBodyVerdict::Failed { exit_code: None }
+        );
+        // Explicit exit 0 overrides noisy stdout containing words like "error"
+        assert_eq!(
+            detect_command_body_verdict(
+                "error[E0308]: matched in rg output\nCommand exited with code 0"
+            ),
+            CommandBodyVerdict::ExplicitSuccess
+        );
+
+        // Scrub BEFORE truncation: secret spanning truncation boundary MUST be redacted completely!
+        let prefix = "error: connection failed for ".to_string() + &"a".repeat(85);
+        let secret_body =
+            format!("{prefix} OPENAI_API_KEY=sk-proj-supersecretvalue1234567890abcdef trailing");
+        let snip = extract_scrubbed_error_snippet(&secret_body, 120).unwrap();
+        assert!(snip.len() <= 120);
+        assert!(!snip.contains("sk-proj-"));
+        assert!(!snip.contains("supersecretvalue"));
+
+        // Digest mode caps <thinking> at 512 B while live mode allows 2048 B
+        let long_thinking = "T".repeat(1500);
+        let planner = RawStep {
+            step_index: Some(1),
+            step_type: "PLANNER_RESPONSE".into(),
+            status: "DONE".into(),
+            thinking: long_thinking,
+            content: "ok".into(),
+            ..Default::default()
+        };
+        let mut pairing = BTreeMap::new();
+        let mut full_reader = FullTranscriptReader::for_compact_path(&compact);
+        let live_r = render_step(&planner, 1, &mut pairing, &mut full_reader, &cfg, &globs);
+        let digest_r = render_step_with_options(
+            &planner,
+            1,
+            None,
+            &mut pairing,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            RenderStepOptions::digest(),
+        );
+        assert!(live_r.text.contains(&"T".repeat(1500)));
+        assert!(digest_r.text.contains(&"T".repeat(512)));
+        assert!(!digest_r.text.contains(&"T".repeat(513)));
     }
 }

@@ -13,6 +13,10 @@ use crate::config::{Config, Severity, create_private_file, ensure_private_dir, o
 pub const PAUSE_DURATION_MS: u64 = 30 * 60 * 1000;
 pub const MAX_STEP_OFFSETS: usize = 2000;
 pub const MAX_PENDING_ASYNC_HANDLES: usize = 32;
+/// Unified digest history lookback and dead-range retention window (256 KiB).
+pub const DIGEST_HISTORY_WINDOW_BYTES: u64 = 256 * 1024;
+/// Pre-P1-A legacy dead-range retention window (`6 * 16_384` = 96 KiB).
+pub const LEGACY_DIGEST_HISTORY_WINDOW_BYTES: u64 = 98_304;
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -737,6 +741,8 @@ pub struct State {
     pub trusted_dead_range_floor_offset: u64,
     #[serde(default)]
     pub trusted_floor_initialized: bool,
+    #[serde(default)]
+    pub digest_window_bytes: u64,
     pub dead_ranges: Vec<ByteRange>,
     pub user_turn_steps: Vec<i64>,
     pub pre_counted_user_hash: Option<String>,
@@ -849,6 +855,7 @@ impl Default for State {
             step_offsets_floor_step: 0,
             trusted_dead_range_floor_offset: 0,
             trusted_floor_initialized: true,
+            digest_window_bytes: DIGEST_HISTORY_WINDOW_BYTES,
             dead_ranges: Vec::new(),
             user_turn_steps: Vec::new(),
             pre_counted_user_hash: None,
@@ -989,6 +996,14 @@ impl State {
             }
             self.trusted_floor_initialized = true;
         }
+
+        // Legacy state safety (M1): if this state.json predates the unified 256 KiB retention
+        // window, conservatively advance `trusted_dead_range_floor_offset` to at least
+        // `review_cursor.byte_offset - legacy_window` so pre-upgrade pruned dead branches
+        // can never resurrect on subsequent rotations or cursor advances.
+        let conservative_floor = self.effective_trusted_digest_floor();
+        self.trusted_dead_range_floor_offset =
+            self.trusted_dead_range_floor_offset.max(conservative_floor);
 
         // Normalize cleanup queue (dedup by (backend, session_id) and never include active session)
         let existing = std::mem::take(&mut self.sessions_to_cleanup);
@@ -1383,6 +1398,50 @@ impl State {
         matches
     }
 
+    /// Effective lower byte bound from which `dead_ranges` is guaranteed complete.
+    /// When reading legacy states where `digest_window_bytes < DIGEST_HISTORY_WINDOW_BYTES`,
+    /// conservatively clamps to the pre-upgrade retention window (96 KiB = 98,304 B) behind
+    /// `review_cursor.byte_offset` so previously pruned dead branches can never resurrect.
+    pub fn effective_trusted_digest_floor(&self) -> u64 {
+        if self.digest_window_bytes < DIGEST_HISTORY_WINDOW_BYTES {
+            let legacy_win = if self.digest_window_bytes > 0 {
+                self.digest_window_bytes
+            } else {
+                LEGACY_DIGEST_HISTORY_WINDOW_BYTES
+            };
+            if self.review_cursor.byte_offset > legacy_win {
+                return self
+                    .trusted_dead_range_floor_offset
+                    .max(self.review_cursor.byte_offset.saturating_sub(legacy_win));
+            }
+        }
+        self.trusted_dead_range_floor_offset
+    }
+
+    /// Resolve the exact `human_turn_seq` for a live non-control `USER_INPUT` step index using
+    /// `user_turn_steps`. Returns `None` if `user_step_idx` is not tracked (when `user_turn_steps`
+    /// is populated) or if turn counting would underflow (pre-attach tail-seeded turns before
+    /// turn numbering started), preventing mismatched turns from colliding at `0`.
+    pub fn exact_turn_seq_for_user_step(&self, user_step_idx: i64) -> Option<u64> {
+        if user_step_idx < 0 {
+            return None;
+        }
+        let latest_scanned_turn = if self.pre_counted_user_hash.is_some() {
+            self.human_turn_seq.saturating_sub(1)
+        } else {
+            self.human_turn_seq
+        };
+        if !self.user_turn_steps.is_empty() && !self.user_turn_steps.contains(&user_step_idx) {
+            return None;
+        }
+        let newer_turns = self
+            .user_turn_steps
+            .iter()
+            .filter(|&&u| u > user_step_idx)
+            .count() as u64;
+        latest_scanned_turn.checked_sub(newer_turns)
+    }
+
     /// Resolve the authoritative `human_turn_seq` for a step on the live branch using
     /// `user_turn_steps`, eliminating drift when pre-v0.2.0 states lacked `current_turn_seq`.
     pub fn turn_seq_for_step(&self, step_idx: i64) -> u64 {
@@ -1494,6 +1553,7 @@ impl State {
 
     pub fn prune_dead_ranges_before(&mut self, offset: u64) {
         self.dead_ranges.retain(|r| r.end > offset);
+        self.trusted_dead_range_floor_offset = self.trusted_dead_range_floor_offset.max(offset);
     }
 
     pub fn first_intersecting_dead_range(&self, start: u64, end: u64) -> Option<ByteRange> {
@@ -2390,5 +2450,68 @@ mod tests {
             st.sessions_to_cleanup[0].session_id,
             "019b0000-0000-7000-8000-000000000002"
         );
+    }
+
+    #[test]
+    fn m1_legacy_state_clamps_effective_trusted_floor_to_96k_and_prune_advances_floor() {
+        // Legacy state from P0-B (trusted_floor_initialized=true, digest_window_bytes absent -> 0,
+        // review_cursor.byte_offset = 200_000 > 98_304): must clamp conservatively to cursor - 98_304!
+        let legacy_json = r#"{
+            "conv_id": "legacy-m1",
+            "trusted_floor_initialized": true,
+            "trusted_dead_range_floor_offset": 0,
+            "review_cursor": {"byte_offset": 200000, "line_no": 400, "max_reviewed_step": 399},
+            "meta": {"byte_offset": 210000, "line_no": 420}
+        }"#;
+        let mut st: State = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(st.digest_window_bytes, 0);
+        assert_eq!(
+            st.effective_trusted_digest_floor(),
+            200_000 - LEGACY_DIGEST_HISTORY_WINDOW_BYTES
+        );
+        st.migrate_legacy();
+        assert_eq!(
+            st.trusted_dead_range_floor_offset,
+            200_000 - LEGACY_DIGEST_HISTORY_WINDOW_BYTES
+        );
+
+        // Legacy state with cursor <= 98_304 never pruned anything -> floor stays 0
+        let small_legacy = r#"{
+            "conv_id": "legacy-small",
+            "trusted_floor_initialized": true,
+            "trusted_dead_range_floor_offset": 0,
+            "review_cursor": {"byte_offset": 50000, "line_no": 80}
+        }"#;
+        let mut st_small: State = serde_json::from_str(small_legacy).unwrap();
+        assert_eq!(st_small.effective_trusted_digest_floor(), 0);
+        st_small.migrate_legacy();
+        assert_eq!(st_small.trusted_dead_range_floor_offset, 0);
+
+        // prune_dead_ranges_before monotonically advances trusted_dead_range_floor_offset
+        st_small.add_dead_range(1000, 2000);
+        st_small.add_dead_range(100_000, 110_000);
+        st_small.prune_dead_ranges_before(50_000);
+        assert_eq!(st_small.trusted_dead_range_floor_offset, 50_000);
+        assert_eq!(
+            st_small.dead_ranges,
+            vec![ByteRange {
+                start: 100_000,
+                end: 110_000
+            }]
+        );
+
+        // exact_turn_seq_for_user_step never saturates mismatched earlier turns into 0
+        let mut turn_st = State {
+            human_turn_seq: 1,
+            user_turn_steps: vec![10, 20, 30],
+            ..State::default()
+        };
+        assert_eq!(turn_st.exact_turn_seq_for_user_step(30), Some(1));
+        assert_eq!(turn_st.exact_turn_seq_for_user_step(20), Some(0));
+        assert_eq!(turn_st.exact_turn_seq_for_user_step(10), None);
+        assert_eq!(turn_st.exact_turn_seq_for_user_step(25), None);
+        turn_st.pre_counted_user_hash = Some("abc".into());
+        assert_eq!(turn_st.exact_turn_seq_for_user_step(30), Some(0));
+        assert_eq!(turn_st.exact_turn_seq_for_user_step(20), None);
     }
 }

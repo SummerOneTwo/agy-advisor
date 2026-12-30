@@ -13,6 +13,65 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Strictly truncate a UTF-8 string to `<= max_bytes`, appending `suffix` when truncated and
+/// counting `suffix.len()` inside `max_bytes` (zero grace overflow).
+pub fn truncate_utf8_strict(s: &str, max_bytes: usize, suffix: &str) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    if max_bytes == 0 {
+        return String::new();
+    }
+    if suffix.len() >= max_bytes {
+        return truncate_utf8(s, max_bytes).to_string();
+    }
+    let avail = max_bytes - suffix.len();
+    let out = format!("{}{}", truncate_utf8(s, avail), suffix);
+    debug_assert!(out.len() <= max_bytes);
+    out
+}
+
+/// Strictly truncate a UTF-8 string keeping head & tail portions with an elision marker while
+/// guaranteeing `result.len() <= max_bytes` (counting newlines, marker text, and every byte;
+/// never relies on `truncate_utf8_head_tail`'s `+32 B` grace).
+pub fn truncate_utf8_head_tail_strict(
+    s: &str,
+    max_bytes: usize,
+    head_ratio_num: usize,
+    head_ratio_den: usize,
+) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let worst_marker = format!("\n... [elided {} bytes] ...\n", s.len());
+    if max_bytes <= worst_marker.len().saturating_add(16) {
+        return truncate_utf8_strict(s, max_bytes, "...");
+    }
+    let content_budget = max_bytes - worst_marker.len();
+    let den = head_ratio_den.max(1);
+    let num = head_ratio_num.min(den);
+    let head_budget = content_budget.saturating_mul(num) / den;
+    let tail_budget = content_budget.saturating_sub(head_budget);
+
+    let head_end = s.floor_char_boundary(head_budget);
+    let raw_tail_start = s.len().saturating_sub(tail_budget);
+    let tail_start = s.ceil_char_boundary(raw_tail_start);
+    if head_end >= tail_start {
+        return truncate_utf8_strict(s, max_bytes, "...");
+    }
+    let elided = tail_start - head_end;
+    let out = format!(
+        "{}\n... [elided {elided} bytes] ...\n{}",
+        &s[..head_end],
+        &s[tail_start..]
+    );
+    debug_assert!(out.len() <= max_bytes);
+    out
+}
+
 /// Truncate UTF-8 string keeping `head_bytes` at start and `tail_bytes` at end,
 /// always aligned on valid UTF-8 character boundaries, formatting the omitted span via `marker`.
 pub fn truncate_utf8_head_tail_with_marker<F>(
@@ -265,6 +324,28 @@ mod tests {
         }
         let ht = truncate_utf8_head_tail(s, 10, 10);
         assert!(ht.contains("[elided"));
+
+        // M12 strict truncation: NEVER exceeds max_bytes (no +32 B grace, marker accounted for)
+        let long_utf8 = format!("前缀🚀{}后缀🔥", "中文测试段落与代码检查".repeat(60));
+        for cap in 0..=400 {
+            let strict = truncate_utf8_strict(&long_utf8, cap, "...");
+            assert!(
+                strict.len() <= cap,
+                "truncate_utf8_strict exceeded cap {cap}: got {}",
+                strict.len()
+            );
+            let strict_ht = truncate_utf8_head_tail_strict(&long_utf8, cap, 2, 3);
+            assert!(
+                strict_ht.len() <= cap,
+                "truncate_utf8_head_tail_strict exceeded cap {cap}: got {}",
+                strict_ht.len()
+            );
+        }
+        let mid = truncate_utf8_head_tail_strict(&long_utf8, 250, 2, 3);
+        assert!(mid.len() <= 250);
+        assert!(mid.contains("[elided "));
+        assert!(mid.starts_with("前缀🚀"));
+        assert!(mid.ends_with("后缀🔥"));
     }
 
     #[test]

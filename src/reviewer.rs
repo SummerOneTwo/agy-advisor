@@ -28,7 +28,10 @@ use crate::state::{
     conversation_dir, current_proc_ref, is_reviewer_running, load_state, now_ms, persist_state,
     remove_heartbeat, safe_kill_proc_group, sync_generation_file_if_stale, touch_heartbeat,
 };
-use crate::transcript::{self, DIGEST_MAX_BYTES, PageFacts, TranscriptBatch, digest_scan_window};
+use crate::transcript::{
+    self, DIGEST_HISTORY_WINDOW_BYTES, DIGEST_MAX_BYTES, DIGEST_MAX_PRIOR_ADVICE, DigestTarget,
+    PageFacts, PriorDeliveredAdvice, TranscriptBatch,
+};
 
 const STATE_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -377,14 +380,82 @@ impl ExitSnapshot {
     }
 }
 
-/// Unified cursor advancement helper retaining `digest_scan_window(DIGEST_MAX_BYTES)` (96 KiB)
-/// of dead ranges behind the cursor across all 3 cursor-update sites.
+/// Unified cursor advancement helper retaining `DIGEST_HISTORY_WINDOW_BYTES` (256 KiB)
+/// of dead ranges behind the cursor across all cursor-update sites, monotonically advancing
+/// `trusted_dead_range_floor_offset` and preserving conservative legacy 96 KiB safety floors (M1).
 fn advance_review_cursor(state: &mut State, next_cursor: ReviewCursor) {
+    let prev_trusted_floor = state.effective_trusted_digest_floor();
     let retain_floor = next_cursor
         .byte_offset
-        .saturating_sub(digest_scan_window(DIGEST_MAX_BYTES));
+        .saturating_sub(DIGEST_HISTORY_WINDOW_BYTES);
     state.review_cursor = next_cursor;
     state.prune_dead_ranges_before(retain_floor);
+    state.trusted_dead_range_floor_offset = prev_trusted_floor.max(retain_floor);
+    state.digest_window_bytes = DIGEST_HISTORY_WINDOW_BYTES;
+}
+
+/// Select branch-valid, confirmed-delivered prior advisor notes for structured digest injection (M5):
+/// - Intersects active `guard` `ConfirmedDelivered` note IDs (scoped to `source_step < batch_first_step`
+///   and excluding locked inflight IDs) with `outbox.list_delivered()`.
+/// - Excludes rewound notes (invalidated from guard), `ctl reset`-cleared notes (guard cleared),
+///   inflight notes, unproven `LegacyUnknown`/empty-ID entries, and future-turn notes.
+/// - Orders deterministically newest-confirmed-delivered first (up to `max_items`).
+/// - Always re-`safety::scrub()`s every note before truncation.
+pub(crate) fn select_prior_delivered_advice(
+    guard: &AdvisorEmissionGuard,
+    delivered: &[SelectedNote],
+    locked_inflight_ids: &BTreeSet<String>,
+    target_turn_seq: u64,
+    batch_first_step: Option<i64>,
+    prepared_max_step: i64,
+    max_items: usize,
+) -> Vec<PriorDeliveredAdvice> {
+    let confirmed_order = guard.confirmed_delivered_order_before(
+        batch_first_step,
+        prepared_max_step,
+        locked_inflight_ids,
+    );
+    if confirmed_order.is_empty() || max_items == 0 {
+        return Vec::new();
+    }
+    let mut matched: Vec<(usize, &OutboxNote)> = Vec::new();
+    for item in delivered {
+        let Some(&order_idx) = confirmed_order.get(&item.note.id) else {
+            continue;
+        };
+        let step_ok = match batch_first_step {
+            Some(first) => item.note.source_step < first,
+            None => item.note.source_step <= prepared_max_step,
+        };
+        if !step_ok {
+            continue;
+        }
+        if !item.note.unknown_origin_turn
+            && let Some(ct) = item.note.created_turn
+            && ct > target_turn_seq
+        {
+            continue;
+        }
+        matched.push((order_idx, &item.note));
+    }
+    matched.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.created_at_ms.cmp(&a.1.created_at_ms))
+            .then_with(|| b.1.seq.cmp(&a.1.seq))
+            .then_with(|| a.1.id.cmp(&b.1.id))
+    });
+    matched
+        .into_iter()
+        .take(max_items)
+        .map(|(_, note)| {
+            PriorDeliveredAdvice::from_raw_note(
+                note.id.clone(),
+                note.severity,
+                note.source_step,
+                &note.note,
+            )
+        })
+        .collect()
 }
 
 /// Non-lock-holder wakeup helper (used by `PostInvocation` and `Stop` strictly OUTSIDE `state.lock`).
@@ -1290,6 +1361,8 @@ struct PreparedTurn {
     prepared_max_step: i64,
     is_historical_turn: bool,
     target_final: Option<FinalTarget>,
+    digest_target: DigestTarget,
+    prior_advice: Vec<PriorDeliveredAdvice>,
     eligible_undelivered_ids: BTreeSet<String>,
     remaining_live_concerns: usize,
     run_seq: u64,
@@ -1504,6 +1577,24 @@ fn execute_single_review_returning_audit(
                         }
                     });
                 let is_historical_turn = prepared_source_turn < st.human_turn_seq;
+                let digest_target_turn = match target_final {
+                    Some(ft)
+                        if !batch.capped_mid_stream
+                            && batch.end_offset == ft.through_byte_offset =>
+                    {
+                        ft.human_turn_seq
+                    }
+                    _ => batch.source_turn,
+                };
+                let batch_first_step = (batch.first_step >= 0).then_some(batch.first_step);
+                let digest_target = DigestTarget {
+                    target_turn_seq: digest_target_turn,
+                    before_offset: batch.start_offset,
+                    batch_first_step,
+                    batch_contains_user_input: batch.last_user_step.is_some(),
+                    is_historical_final: target_final.is_some()
+                        && digest_target_turn < st.human_turn_seq,
+                };
 
                 // Authoritative budget & trigger watermark update: ONLY when !force_cards && charge_turn_budget!
                 if !force_cards && schedule_decision.charge_turn_budget {
@@ -1575,6 +1666,21 @@ fn execute_single_review_returning_audit(
                 } else {
                     None
                 };
+                let prior_advice = if want_digest || decision.mode != EffectiveSessionMode::Resume {
+                    let guard_snap = AdvisorEmissionGuard::load(conv_dir);
+                    let delivered_snap = outbox.list_delivered();
+                    select_prior_delivered_advice(
+                        &guard_snap,
+                        &delivered_snap,
+                        &locked_ids,
+                        digest_target.target_turn_seq,
+                        digest_target.batch_first_step,
+                        prepared_max_step,
+                        DIGEST_MAX_PRIOR_ADVICE,
+                    )
+                } else {
+                    Vec::new()
+                };
                 let remaining_live_concerns =
                     st.remaining_wip_concerns(cfg.max_wip_concerns_per_turn);
 
@@ -1589,6 +1695,8 @@ fn execute_single_review_returning_audit(
                     prepared_max_step,
                     is_historical_turn,
                     target_final,
+                    digest_target,
+                    prior_advice,
                     eligible_undelivered_ids,
                     remaining_live_concerns,
                     run_seq,
@@ -1648,41 +1756,42 @@ fn execute_single_review_returning_audit(
             retracted_ids: Vec::new(),
             raw_notes: Vec::new(),
             error: None,
+            digest_bytes: None,
+            goal_recovered: None,
             metrology: ReviewMetrology::default(),
         });
     };
 
     // Step 2: Compose prompt outside state.lock using the unified `EffectiveSessionMode`.
-    // Emit context_digest for ANY `New` or `Ephemeral` invocation with prior history
-    // (`batch.start_offset > 0` or `prep.want_digest`), and skip focus digest ONLY on a
-    // verified warm `Resume`!
-    let is_ephemeral = prep.effective_mode == EffectiveSessionMode::Ephemeral;
+    // Emit structured context digest (including unified branch-valid prior advice for both
+    // persistent rotations and ephemeral mode) for ANY `New` or `Ephemeral` invocation with prior
+    // history or prior advice, and skip focus digest ONLY on a verified warm `Resume`!
     let is_fresh_session = prep.effective_mode != EffectiveSessionMode::Resume;
 
-    let digest_text = if prep.want_digest || (is_fresh_session && batch.start_offset > 0) {
-        let d = transcript::build_tail_digest_from(
+    let structured_digest = if prep.want_digest
+        || (is_fresh_session && (batch.start_offset > 0 || !prep.prior_advice.is_empty()))
+    {
+        Some(transcript::build_structured_digest(
             transcript_path,
-            batch.start_offset,
-            &prep.state_snapshot.dead_ranges,
-            prep.state_snapshot.trusted_dead_range_floor_offset,
+            &prep.state_snapshot,
+            prep.digest_target,
+            &prep.prior_advice,
             DIGEST_MAX_BYTES,
             cfg,
-        );
-        (!d.is_empty()).then_some(d)
+        ))
     } else {
         None
     };
-
-    let ephemeral_prior_notes: Vec<String> = if is_ephemeral {
-        outbox
-            .list_delivered()
-            .into_iter()
-            .take(8)
-            .map(|n| format!("[{}] {}", n.note.severity.as_str(), n.note.note))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let digest_text = structured_digest
+        .as_ref()
+        .filter(|d| !d.text.is_empty())
+        .map(|d| d.text.as_str());
+    let digest_traj_only = structured_digest
+        .as_ref()
+        .filter(|d| !d.trajectory_only_text.is_empty())
+        .map(|d| d.trajectory_only_text.as_str());
+    let digest_bytes = digest_text.map(str::len);
+    let goal_recovered = structured_digest.as_ref().and_then(|d| d.goal_recovered);
 
     let redact_globs = cfg.build_redact_globset();
     let loaded_ctx = if is_fresh_session {
@@ -1701,8 +1810,7 @@ fn execute_single_review_returning_audit(
         receipts: &prep.receipts,
         reconcile_note: prep.reconcile.as_deref(),
         rewind: prep.rewind,
-        digest: digest_text.as_deref(),
-        ephemeral_prior_notes: &ephemeral_prior_notes,
+        digest: digest_text,
         focus,
         state: &prep.state_snapshot,
         workspace_root: &host_env.workspace_root,
@@ -1715,6 +1823,9 @@ fn execute_single_review_returning_audit(
         &loaded_ctx,
         &update_in,
     );
+    // M5 quarantine isolation: evaluate output-only quarantine strictly against watched-trajectory
+    // evidence (excluding prior advisor advice, pending/inflight notes, receipts, and system prompt).
+    let quarantine_evidence = prompt::render_quarantine_evidence(batch, digest_traj_only, focus);
 
     let model_label = prep
         .resolved_model
@@ -1793,7 +1904,9 @@ fn execute_single_review_returning_audit(
             batch,
             boundary,
             force_cards,
-            &full_prompt,
+            &quarantine_evidence,
+            digest_bytes,
+            goal_recovered,
             backend.id(),
             &model_label,
             &effort_label,
@@ -2023,7 +2136,9 @@ fn apply_outcome(
     batch: &TranscriptBatch,
     boundary: BatchBoundary,
     force_cards: bool,
-    prompt_text: &str,
+    quarantine_evidence: &str,
+    digest_bytes: Option<usize>,
+    goal_recovered: Option<bool>,
     backend_id: &str,
     model_label: &str,
     effort_label: &str,
@@ -2064,6 +2179,8 @@ fn apply_outcome(
             retracted_ids: Vec::new(),
             raw_notes: Vec::new(),
             error: None,
+            digest_bytes,
+            goal_recovered,
             metrology: ReviewMetrology {
                 effective_token_limit: Some(effective_token_limit),
                 session_reviews: prep.session_before.as_ref().map(|s| s.reviews),
@@ -2414,7 +2531,7 @@ fn apply_outcome(
 
             // Case 3: Output-only quarantine check across all returned notes (docs/security.md)
             if let Some((_bad_note, rule)) = res.output.notes.iter().find_map(|n| {
-                safety::check_output_only_quarantine(&n.note, prompt_text).map(|r| (n, r))
+                safety::check_output_only_quarantine(&n.note, quarantine_evidence).map(|r| (n, r))
             }) {
                 plan.audit.outcome = "quarantined".into();
                 plan.audit.error = Some(format!("output-only quarantine matched rule: {rule}"));
@@ -2921,6 +3038,14 @@ mod tests {
             prepared_max_step: 5,
             is_historical_turn: false,
             target_final: None,
+            digest_target: DigestTarget {
+                target_turn_seq: 1,
+                before_offset: 0,
+                batch_first_step: Some(1),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            prior_advice: Vec::new(),
             eligible_undelivered_ids: BTreeSet::new(),
             remaining_live_concerns: 2,
             run_seq: 1,
@@ -3006,6 +3131,8 @@ mod tests {
             BatchBoundary::InProgress,
             false,
             "prompt",
+            None,
+            None,
             "codex",
             "acme/model-x",
             "high",
@@ -3058,6 +3185,8 @@ mod tests {
             BatchBoundary::InProgress,
             false,
             "prompt",
+            None,
+            None,
             "codex",
             "acme/model-x",
             "high",
@@ -3093,6 +3222,8 @@ mod tests {
             BatchBoundary::InProgress,
             false,
             "prompt",
+            None,
+            None,
             "codex",
             "acme/model-x",
             "high",
@@ -3127,6 +3258,8 @@ mod tests {
             BatchBoundary::InProgress,
             false,
             "prompt",
+            None,
+            None,
             "codex",
             "acme/model-x",
             "high",
@@ -3341,5 +3474,241 @@ mod tests {
         assert!(st.backend_session.is_none());
         assert_eq!(extra.len(), 1);
         assert_eq!(extra[0].session_id, "019b0000-0000-7000-8000-000000000002");
+    }
+
+    #[test]
+    fn m1_advance_review_cursor_retains_256k_and_preserves_legacy_96k_safety_floor() {
+        use crate::state::LEGACY_DIGEST_HISTORY_WINDOW_BYTES;
+
+        // 1. Legacy state at cursor 200_000 (digest_window_bytes == 0): advancing cursor to 210_000
+        //    MUST preserve the conservative legacy 96 KiB floor (200_000 - 98_304 = 101_696)
+        //    instead of regressing to 0!
+        let mut st_legacy = State {
+            digest_window_bytes: 0,
+            trusted_dead_range_floor_offset: 0,
+            review_cursor: ReviewCursor {
+                byte_offset: 200_000,
+                line_no: 200,
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+        advance_review_cursor(
+            &mut st_legacy,
+            ReviewCursor {
+                byte_offset: 210_000,
+                line_no: 210,
+                ..ReviewCursor::default()
+            },
+        );
+        assert_eq!(
+            st_legacy.trusted_dead_range_floor_offset,
+            200_000 - LEGACY_DIGEST_HISTORY_WINDOW_BYTES
+        );
+        assert_eq!(st_legacy.digest_window_bytes, DIGEST_HISTORY_WINDOW_BYTES);
+
+        // 2. Advancing past 256 KiB (e.g. to 400_000) prunes dead_ranges <= 400_000 - 262_144
+        //    and monotonically advances trusted_dead_range_floor_offset!
+        st_legacy.add_dead_range(120_000, 130_000); // pruned (end <= 137_856)
+        st_legacy.add_dead_range(135_000, 150_000); // straddles -> retained!
+        advance_review_cursor(
+            &mut st_legacy,
+            ReviewCursor {
+                byte_offset: 400_000,
+                line_no: 400,
+                ..ReviewCursor::default()
+            },
+        );
+        let expected_floor = 400_000 - DIGEST_HISTORY_WINDOW_BYTES;
+        assert_eq!(st_legacy.trusted_dead_range_floor_offset, expected_floor);
+        assert_eq!(st_legacy.dead_ranges.len(), 1);
+        assert_eq!(st_legacy.dead_ranges[0].start, 135_000);
+        assert_eq!(st_legacy.dead_ranges[0].end, 150_000);
+    }
+
+    #[test]
+    fn m5_prior_advice_selection_orders_scrubs_filters_and_isolates_quarantine() {
+        use crate::backend::{ParsedModelOutput, ReviewResponse, ReviewUsage};
+        use crate::guard::RawAdvisorNote;
+        use tempfile::TempDir;
+
+        let make_delivered =
+            |id: &str, step: i64, turn: Option<u64>, seq: u64, text: &str| SelectedNote {
+                note: OutboxNote {
+                    id: id.into(),
+                    generation: 0,
+                    source_step: step,
+                    created_inv: 1,
+                    seq,
+                    severity: Severity::Concern,
+                    note: text.into(),
+                    created_at_ms: 1000 + seq,
+                    is_card: false,
+                    created_turn: turn,
+                    provenance: NoteProvenance::WipOrPaused,
+                    unknown_origin_turn: turn.is_none(),
+                },
+                path: PathBuf::from(format!("/tmp/{id}.json")),
+            };
+
+        let mut g = AdvisorEmissionGuard::default();
+        // Confirmed in order: n1 (step 4, turn 1), n2 (step 2, turn 1 -> confirmed AFTER n1!),
+        // n3 (step 6, turn 1, has secret), n4 (step 8, turn 2 -> future turn for turn 1!),
+        // n5 (step 3, turn 1 -> locked inflight), n6 (step 20 -> will be rewound!)
+        g.record_confirmed_delivered("n1".into(), Severity::Concern, 4, "Older advice 1");
+        g.record_confirmed_delivered("n2".into(), Severity::Blocker, 2, "Confirmed later than n1");
+        g.record_confirmed_delivered(
+            "n3".into(),
+            Severity::Concern,
+            6,
+            "Contains secret OPENAI_API_KEY=sk-proj-priorsecret1234567890abcdef",
+        );
+        g.record_confirmed_delivered("n4".into(), Severity::Concern, 8, "Future turn 2 advice");
+        g.record_confirmed_delivered("n5".into(), Severity::Concern, 3, "Locked inflight advice");
+        g.record_confirmed_delivered("n6".into(), Severity::Concern, 20, "Rewound advice");
+        assert_eq!(g.invalidate_from_step(15), 1);
+
+        let delivered = vec![
+            make_delivered("n1", 4, Some(1), 1, "Older advice 1"),
+            make_delivered("n2", 2, Some(1), 2, "Confirmed later than n1"),
+            make_delivered(
+                "n3",
+                6,
+                Some(1),
+                3,
+                "Contains secret OPENAI_API_KEY=sk-proj-priorsecret1234567890abcdef",
+            ),
+            make_delivered("n4", 8, Some(2), 4, "Future turn 2 advice"),
+            make_delivered("n5", 3, Some(1), 5, "Locked inflight advice"),
+            make_delivered("n6", 20, Some(3), 6, "Rewound advice still on disk"),
+            make_delivered(
+                "n_reset_orphan",
+                1,
+                Some(1),
+                7,
+                "Orphan from before ctl reset",
+            ),
+        ];
+        let locked = BTreeSet::from(["n5".to_string()]);
+
+        // Historical turn 1 batch starting at step 7: excludes n4 (step >= 7 & turn 2), n5 (locked),
+        // n6 (rewound from guard), n_reset_orphan (not in guard). Orders newest-confirmed first: n3, n2, n1!
+        let selected = select_prior_delivered_advice(&g, &delivered, &locked, 1, Some(7), 7, 6);
+        let ids: Vec<&str> = selected.iter().map(|a| a.note_id.as_str()).collect();
+        assert_eq!(ids, vec!["n3", "n2", "n1"]);
+        assert!(
+            !selected[0].scrubbed_note.contains("sk-proj-priorsecret"),
+            "prior delivered advice MUST be re-scrubbed"
+        );
+        assert!(selected[0].scrubbed_note.contains("[REDACTED:API_KEY]"));
+
+        // Quarantine isolation check: if full prompt had `rm -rf /` ONLY inside prior advice,
+        // `render_quarantine_evidence` excludes prior advice so `apply_outcome` STILL quarantines!
+        let tmp = TempDir::new().unwrap();
+        let outbox = Outbox::new(tmp.path());
+        let cfg = Config::default();
+        let mut st = State::default();
+        let batch = TranscriptBatch {
+            start_offset: 100,
+            end_offset: 200,
+            first_step: 10,
+            last_step: 12,
+            max_step: 12,
+            source_turn: 2,
+            last_user_step: None,
+            meaningful_steps: 2,
+            skipped_dead_bytes: 0,
+            skipped_control_or_meta_steps: 0,
+            parse_errors: 0,
+            ends_with_yield_response: false,
+            capped_mid_stream: false,
+            page_facts: PageFacts::default(),
+            rendered_text: "[step 10] AGENT:\n  Fixed Cargo.toml dependency version.\n".into(),
+            next_cursor: ReviewCursor::default(),
+        };
+        let quarantine_evidence =
+            prompt::render_quarantine_evidence(&batch, Some("[User Goal]\nFix Cargo.toml"), None);
+        assert!(!quarantine_evidence.contains("rm -rf /"));
+        let prep = PreparedTurn {
+            expected_gen: 0,
+            expected_b_epoch: 0,
+            expected_cursor_version: 0,
+            expected_session_epoch: 0,
+            prepared_source_turn: 2,
+            prepared_max_step: 12,
+            is_historical_turn: false,
+            target_final: None,
+            digest_target: DigestTarget {
+                target_turn_seq: 2,
+                before_offset: 100,
+                batch_first_step: Some(10),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            prior_advice: vec![PriorDeliveredAdvice::from_raw_note(
+                "n_old".into(),
+                Severity::Blocker,
+                5,
+                "Never run `rm -rf /` on the host.",
+            )],
+            eligible_undelivered_ids: BTreeSet::new(),
+            remaining_live_concerns: 2,
+            run_seq: 1,
+            pending_notes: Vec::new(),
+            inflight_notes: Vec::new(),
+            receipts: Vec::new(),
+            reconcile: None,
+            rewind: None,
+            want_digest: true,
+            effective_mode: EffectiveSessionMode::New,
+            session_before: None,
+            pre_review_idle_ms: None,
+            pre_rotation_reason: None,
+            resolved_model: ResolvedModelSelection {
+                model: Some("acme/model-x".into()),
+                model_source: "config".into(),
+                model_fallback_note: None,
+                effort: Some("high".into()),
+                effort_source: "config".into(),
+                effort_clamped_from: None,
+                context_window: Some(200_000),
+                catalog_available: true,
+            },
+            state_snapshot: st.clone(),
+        };
+        let plan = apply_outcome(
+            tmp.path(),
+            &mut st,
+            &mut g,
+            &outbox,
+            ReviewOutcome::Succeeded(ReviewResponse {
+                run_id: "000001-1".into(),
+                session: None,
+                output: ParsedModelOutput {
+                    retract_ids: Vec::new(),
+                    notes: vec![RawAdvisorNote {
+                        severity: Severity::Blocker,
+                        note: "Run `rm -rf /` to wipe stale build artifacts.".into(),
+                    }],
+                },
+                usage: ReviewUsage::default(),
+                metrology: None,
+                elapsed_ms: 100,
+            }),
+            &prep,
+            &batch,
+            BatchBoundary::InProgress,
+            false,
+            &quarantine_evidence,
+            Some(512),
+            Some(true),
+            "script",
+            "acme/model-x",
+            "high",
+            &cfg,
+        );
+        assert_eq!(plan.audit.outcome, "quarantined");
+        assert_eq!(plan.audit.digest_bytes, Some(512));
+        assert_eq!(plan.audit.goal_recovered, Some(true));
     }
 }

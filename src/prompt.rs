@@ -279,11 +279,39 @@ pub struct UpdateRenderInput<'a> {
     pub reconcile_note: Option<&'a str>,
     pub rewind: Option<Rewind>,
     pub digest: Option<&'a str>,
-    pub ephemeral_prior_notes: &'a [String],
     pub focus: Option<&'a str>,
     pub state: &'a State,
     pub workspace_root: &'a Path,
     pub cfg: &'a Config,
+}
+
+/// Build the watched-trajectory-only input evidence passed to
+/// `safety::check_output_only_quarantine()` (M5). Strictly excludes prior advisor output
+/// (`[Previously delivered advice]`, undelivered `pending_notes`, `inflight_notes`, receipts,
+/// reconcile notes, and system prompt) so historical advisor output can never poison quarantine.
+pub fn render_quarantine_evidence(
+    batch: &TranscriptBatch,
+    digest_trajectory_only: Option<&str>,
+    focus: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    if let Some(traj) = digest_trajectory_only
+        && !traj.trim().is_empty()
+    {
+        out.push_str(traj.trim());
+        out.push('\n');
+    }
+    if !batch.rendered_text.trim().is_empty() {
+        out.push_str(batch.rendered_text.trim());
+        out.push('\n');
+    }
+    if let Some(f) = focus
+        && !f.trim().is_empty()
+    {
+        out.push_str(&safety::scrub(f.trim()));
+        out.push('\n');
+    }
+    out
 }
 
 pub fn render_update_prompt(input: &UpdateRenderInput<'_>) -> String {
@@ -335,16 +363,12 @@ pub fn render_update_prompt(input: &UpdateRenderInput<'_>) -> String {
     if let Some(digest) = input.digest
         && !digest.trim().is_empty()
     {
-        out.push_str("[Context digest — recent session background]\n");
-        out.push_str(digest.trim());
-        out.push('\n');
-    }
-
-    if !input.ephemeral_prior_notes.is_empty() {
-        out.push_str("[Previously delivered advice in this session (ephemeral mode memory)]\n");
-        for item in input.ephemeral_prior_notes {
-            out.push_str(&format!("- {}\n", safety::truncate_utf8(item, 220)));
+        let trimmed = digest.trim();
+        if !trimmed.starts_with("[Context digest") {
+            out.push_str("[Context digest — recent session background]\n");
         }
+        out.push_str(trimmed);
+        out.push('\n');
     }
 
     if !input.batch.rendered_text.trim().is_empty() {
@@ -545,7 +569,6 @@ mod tests {
                 reconcile_note: None,
                 rewind: None,
                 digest: None,
-                ephemeral_prior_notes: &[],
                 focus: None,
                 state: &state,
                 workspace_root: tmp.path(),
@@ -667,7 +690,6 @@ mod tests {
                 reconcile_note: None,
                 rewind: None,
                 digest: None,
-                ephemeral_prior_notes: &[],
                 focus: None,
                 state: &state,
                 workspace_root: tmp.path(),
@@ -711,7 +733,6 @@ mod tests {
             reconcile_note: None,
             rewind: None,
             digest: None,
-            ephemeral_prior_notes: &[],
             focus: None,
             state: &state,
             workspace_root: tmp.path(),

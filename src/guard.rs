@@ -824,6 +824,36 @@ impl AdvisorEmissionGuard {
         before - self.entries.len()
     }
 
+    /// Return a map of active `ConfirmedDelivered` note IDs to their confirmation order index
+    /// (higher index = more recently confirmed delivered), strictly excluding `LegacyUnknown`,
+    /// unproven entries without a `note_id`, locked inflight IDs, and notes at or after
+    /// `batch_first_step` (or above `max_step` when `batch_first_step` is `None`).
+    pub fn confirmed_delivered_order_before(
+        &self,
+        batch_first_step: Option<i64>,
+        max_step: i64,
+        excluded_ids: &BTreeSet<String>,
+    ) -> BTreeMap<String, usize> {
+        let mut out = BTreeMap::new();
+        for (order_idx, entry) in self.entries.iter().enumerate() {
+            if entry.origin != GuardEntryOrigin::ConfirmedDelivered {
+                continue;
+            }
+            if entry.note_id.is_empty() || excluded_ids.contains(&entry.note_id) {
+                continue;
+            }
+            let step_ok = match batch_first_step {
+                Some(first) => entry.source_step < first,
+                None => entry.source_step <= max_step,
+            };
+            if !step_ok {
+                continue;
+            }
+            out.insert(entry.note_id.clone(), order_idx);
+        }
+        out
+    }
+
     /// Review-time admission with full semantic separation (B7 + B8):
     /// - Does NOT pollute `self.entries` (`ConfirmedDelivered` history) with undelivered notes.
     /// - Deduplicates intra-batch, against locked `inflight` notes, and against `ConfirmedDelivered`
@@ -1388,5 +1418,51 @@ mod tests {
         assert_eq!(g2.entries.len(), 1);
         assert_eq!(g2.entries[0].note_id, "n_early");
         assert_eq!(g2.entries[0].source_step, 10);
+    }
+
+    #[test]
+    fn m5_confirmed_delivered_order_before_excludes_legacy_rewound_reset_inflight_and_future() {
+        let mut g = AdvisorEmissionGuard::default();
+        // LegacyUnknown entry (unproven delivery origin) -> MUST be excluded
+        g.entries.push(GuardEntry {
+            key: "legacy key".into(),
+            severity: Severity::Concern,
+            origin: GuardEntryOrigin::LegacyUnknown,
+            note_id: "n_legacy".into(),
+            source_step: 1,
+            raw_excerpt: "legacy note".into(),
+        });
+        // Confirmed entry without note_id -> MUST be excluded
+        g.record_confirmed_delivered(String::new(), Severity::Concern, 2, "no id note");
+        // Valid confirmed entries in confirmation order
+        g.record_confirmed_delivered("n_1".into(), Severity::Concern, 5, "first delivered note");
+        g.record_confirmed_delivered("n_2".into(), Severity::Blocker, 8, "second delivered note");
+        g.record_confirmed_delivered("n_3".into(), Severity::Concern, 12, "inflight locked note");
+        g.record_confirmed_delivered("n_4".into(), Severity::Concern, 15, "at batch first step");
+        g.record_confirmed_delivered("n_5".into(), Severity::Concern, 25, "future rewound note");
+
+        // Rewind to step 20 drops n_5
+        assert_eq!(g.invalidate_from_step(20), 1);
+
+        let locked = BTreeSet::from(["n_3".to_string()]);
+        let map = g.confirmed_delivered_order_before(Some(15), 15, &locked);
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key("n_1"));
+        assert!(map.contains_key("n_2"));
+        assert!(
+            map["n_2"] > map["n_1"],
+            "later confirmation order must have higher index"
+        );
+        assert!(!map.contains_key("n_legacy"));
+        assert!(!map.contains_key("n_3"));
+        assert!(!map.contains_key("n_4"));
+        assert!(!map.contains_key("n_5"));
+
+        // ctl reset clears all entries
+        g.reset();
+        assert!(
+            g.confirmed_delivered_order_before(Some(100), 100, &BTreeSet::new())
+                .is_empty()
+        );
     }
 }

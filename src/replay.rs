@@ -303,7 +303,6 @@ pub fn run_replay(
             reconcile_note: None,
             rewind: None,
             digest: None,
-            ephemeral_prior_notes: &[],
             focus: Some(focus_note),
             state: &synced_st,
             workspace_root: &effective_ws,

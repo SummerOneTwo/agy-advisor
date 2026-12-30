@@ -1,22 +1,35 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::config::Config;
+use crate::config::{Config, Severity};
 use crate::outbox::{Outbox, SelectedNote};
 use crate::render::{
-    AsyncStepEvent, FullTranscriptReader, RawStep, classify_row_signal, extract_user_request,
-    is_control_command, is_explicit_edit_tool, is_render_meta_tool, render_step,
+    self, AsyncStepEvent, CommandBodyVerdict, FullTranscriptReader, RawStep, RenderStepOptions,
+    classify_row_signal, extract_user_request, is_control_command, is_explicit_edit_tool,
+    is_render_meta_tool, render_step, render_step_with_options,
 };
 use crate::safety;
+pub use crate::state::DIGEST_HISTORY_WINDOW_BYTES;
 use crate::state::{
     AwaitingHostStop, ByteCursor, ByteRange, FlushKind, ReviewCursor, ReviewSignals, Rewind, State,
-    StepMeta, sha256_hex,
+    StepMeta, ToolRef, sha256_hex,
 };
 
-const TAIL_SEED_WINDOWS: &[u64] = &[128 * 1024, 256 * 1024, 1024 * 1024];
+const TAIL_SEED_WINDOWS: &[u64] = &[320 * 1024, 512 * 1024, 1024 * 1024];
 const MAX_BATCH_RENDERED_BYTES: usize = 64 * 1024;
 pub const DIGEST_MAX_BYTES: usize = 16_384;
+pub const DIGEST_USER_GOAL_MAX_BYTES: usize = 2_400;
+pub const DIGEST_LEDGER_MAX_BYTES: usize = 2_000;
+pub const DIGEST_PRIOR_ADVICE_MAX_BYTES: usize = 1_500;
+pub const DIGEST_MAX_COMMANDS: usize = 5;
+pub const DIGEST_MAX_PRIOR_ADVICE: usize = 6;
+pub const DIGEST_FULL_READER_MAX_BYTES: u64 = 4 * 1024 * 1024;
+pub const DIGEST_FULL_READER_MAX_EXPANSIONS: usize = 24;
+pub const DIGEST_FULL_READER_MAX_LINE_BYTES: usize = 512 * 1024;
+
+const DIGEST_OUTER_HEADER: &str = "[Context digest — recent session background]\n";
 
 pub fn digest_scan_window(max_bytes: usize) -> u64 {
     (max_bytes as u64).saturating_mul(6).max(64 * 1024)
@@ -436,7 +449,7 @@ pub fn prescan_tail_seed(
         return Ok(None);
     };
     let (end_offset, line_count) = scan_last_complete_line(transcript_path)?;
-    let min_digest_coverage = digest_scan_window(DIGEST_MAX_BYTES);
+    let min_digest_coverage = DIGEST_HISTORY_WINDOW_BYTES;
 
     struct TailReplayResult {
         chosen_start: u64,
@@ -781,6 +794,7 @@ pub fn apply_prescanned_tail_seed(state: &mut State, res: PreScannedTail) {
     state.dead_ranges = res.dead_ranges;
     state.trusted_dead_range_floor_offset = chosen_start;
     state.trusted_floor_initialized = true;
+    state.digest_window_bytes = DIGEST_HISTORY_WINDOW_BYTES;
 
     state.meta = ByteCursor {
         byte_offset: res.end_offset,
@@ -992,6 +1006,968 @@ pub fn build_tail_digest_from(
     safety::truncate_utf8_head_tail(&joined, max_bytes / 2, max_bytes / 2)
 }
 
+/// Strict UTF-8-safe byte-accounting writer guaranteeing `len() <= cap` at every write
+/// (accounting for headers, newlines, bullets, and truncation markers with zero grace overflow).
+pub struct BoundedDigestWriter {
+    buf: String,
+    cap: usize,
+}
+
+impl BoundedDigestWriter {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            buf: String::with_capacity(cap.min(DIGEST_MAX_BYTES)),
+            cap,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.cap.saturating_sub(self.buf.len())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.buf
+    }
+
+    /// Append `s` strictly if the entire string fits within `self.remaining()`.
+    pub fn try_push_str(&mut self, s: &str) -> bool {
+        if s.len() > self.remaining() {
+            return false;
+        }
+        self.buf.push_str(s);
+        debug_assert!(self.buf.len() <= self.cap);
+        true
+    }
+
+    /// Append `header + strictly_truncated_body + "\n"` within `section_cap.min(self.remaining())`,
+    /// returning the exact appended slice if written.
+    pub fn push_bounded_section(
+        &mut self,
+        header: &str,
+        body: &str,
+        section_cap: usize,
+        head_ratio_num: usize,
+        head_ratio_den: usize,
+    ) -> Option<String> {
+        let budget = section_cap.min(self.remaining());
+        let body_trimmed = body.trim();
+        if body_trimmed.is_empty() {
+            return None;
+        }
+        let overhead = header.len().saturating_add(1);
+        if budget <= overhead {
+            return None;
+        }
+        let body_budget = budget - overhead;
+        let clipped = safety::truncate_utf8_head_tail_strict(
+            body_trimmed,
+            body_budget,
+            head_ratio_num,
+            head_ratio_den,
+        );
+        if clipped.is_empty() {
+            return None;
+        }
+        let total = header.len().saturating_add(clipped.len()).saturating_add(1);
+        if total > budget {
+            return None;
+        }
+        let mut block = String::with_capacity(total);
+        block.push_str(header);
+        block.push_str(&clipped);
+        block.push('\n');
+        debug_assert!(block.len() <= budget);
+        self.buf.push_str(&block);
+        debug_assert!(self.buf.len() <= self.cap);
+        Some(block)
+    }
+
+    /// Append a complete pre-built sub-writer block strictly if it fits within `self.remaining()`.
+    pub fn push_sub_writer(&mut self, sub: BoundedDigestWriter) -> Option<String> {
+        if sub.is_empty() || sub.len() > self.remaining() {
+            return None;
+        }
+        let s = sub.into_string();
+        self.buf.push_str(&s);
+        debug_assert!(self.buf.len() <= self.cap);
+        Some(s)
+    }
+
+    pub fn into_string(self) -> String {
+        debug_assert!(self.buf.len() <= self.cap);
+        self.buf
+    }
+}
+
+/// Explicit causal target for structured digest construction (M2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DigestTarget {
+    pub target_turn_seq: u64,
+    pub before_offset: u64,
+    pub batch_first_step: Option<i64>,
+    pub batch_contains_user_input: bool,
+    pub is_historical_final: bool,
+}
+
+/// Branch-valid, confirmed-delivered prior advisor note passed into structured digest (M5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriorDeliveredAdvice {
+    pub note_id: String,
+    pub severity: Severity,
+    pub source_step: i64,
+    pub scrubbed_note: String,
+}
+
+impl PriorDeliveredAdvice {
+    pub fn from_raw_note(note_id: String, severity: Severity, source_step: i64, raw: &str) -> Self {
+        Self {
+            note_id,
+            severity,
+            source_step,
+            scrubbed_note: safety::scrub(raw),
+        }
+    }
+}
+
+/// Bounded `FullTranscriptReader` limits enforced inside structured digest rendering (S6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullReaderBudget {
+    pub max_total_read_bytes: u64,
+    pub max_expansions: usize,
+    pub max_line_bytes: usize,
+}
+
+impl Default for FullReaderBudget {
+    fn default() -> Self {
+        Self {
+            max_total_read_bytes: DIGEST_FULL_READER_MAX_BYTES,
+            max_expansions: DIGEST_FULL_READER_MAX_EXPANSIONS,
+            max_line_bytes: DIGEST_FULL_READER_MAX_LINE_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StructuredDigest {
+    /// Complete structured digest (including outer `[Context digest ...]` header), strictly `<= max_bytes`.
+    pub text: String,
+    /// Watched-trajectory sections ONLY (`[User Goal]`, `[Artifact & Verification Ledger]`,
+    /// `[Recent Steps]`), excluding `[Previously delivered advice ...]` for M5 quarantine isolation.
+    pub trajectory_only_text: String,
+    /// `None` when goal recovery was skipped (`batch_contains_user_input == true` or empty digest);
+    /// `Some(true)` when target turn's `USER_INPUT` was recovered into `[User Goal]`;
+    /// `Some(false)` when no trusted `USER_INPUT` for `target_turn_seq` existed in window.
+    pub goal_recovered: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditOutcome {
+    Attempted,
+    Succeeded,
+    Failed,
+    Unknown,
+}
+
+impl EditOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Attempted => "attempted",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+struct EditLedgerEntry {
+    target: String,
+    outcome: EditOutcome,
+    last_call_step: i64,
+    error_snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmdOutcome {
+    Succeeded,
+    Failed,
+    Running,
+    Unknown,
+}
+
+impl CmdOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Running => "running",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+struct CommandLedgerEntry {
+    command: String,
+    is_sensitive: bool,
+    outcome: CmdOutcome,
+    exit_code: Option<i32>,
+    error_snippet: Option<String>,
+    task_id: Option<String>,
+}
+
+fn sender_matches_task_id(sender: &str, task_id: &str) -> bool {
+    let s = sender.trim();
+    let t = task_id.trim();
+    if s.is_empty() || t.is_empty() {
+        return false;
+    }
+    if s == t {
+        return true;
+    }
+    let tail = s.rsplit('/').next().unwrap_or(s);
+    if let Some(step_num) = tail.strip_prefix("task-")
+        && !step_num.is_empty()
+        && step_num.chars().all(|c| c.is_ascii_digit())
+    {
+        return t == format!("step-{step_num}") || t == tail;
+    }
+    false
+}
+
+/// Build the structured, artifact-anchored context digest strictly bounded to `max_bytes`
+/// (`DIGEST_MAX_BYTES = 16_384`), consuming ONLY live non-dead rows from one single forward pass
+/// over `[effective_trusted_floor, target.before_offset)`.
+pub fn build_structured_digest(
+    transcript_path: &Path,
+    state: &State,
+    target: DigestTarget,
+    prior_advice: &[PriorDeliveredAdvice],
+    max_bytes: usize,
+    cfg: &Config,
+) -> StructuredDigest {
+    build_structured_digest_with_budget(
+        transcript_path,
+        state,
+        target,
+        prior_advice,
+        max_bytes,
+        cfg,
+        FullReaderBudget::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_structured_digest_with_budget(
+    transcript_path: &Path,
+    state: &State,
+    target: DigestTarget,
+    prior_advice: &[PriorDeliveredAdvice],
+    max_bytes: usize,
+    cfg: &Config,
+    reader_budget: FullReaderBudget,
+) -> StructuredDigest {
+    if max_bytes == 0 {
+        return StructuredDigest::default();
+    }
+
+    let effective_trusted_floor = state.effective_trusted_digest_floor();
+    let scan_start = target
+        .before_offset
+        .saturating_sub(DIGEST_HISTORY_WINDOW_BYTES)
+        .max(effective_trusted_floor);
+    let can_scan =
+        target.before_offset > 0 && scan_start < target.before_offset && transcript_path.exists();
+
+    if !can_scan && prior_advice.is_empty() {
+        return StructuredDigest::default();
+    }
+
+    let mut recovered_user_goal: Option<String> = None;
+    let mut edit_entries: Vec<EditLedgerEntry> = Vec::new();
+    let mut edit_index_by_target: BTreeMap<String, usize> = BTreeMap::new();
+    let mut pending_edit_results: BTreeMap<i64, Vec<(usize, i64, bool)>> = BTreeMap::new();
+    let mut cmd_entries: Vec<CommandLedgerEntry> = Vec::new();
+    let mut pending_cmd_results: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut recent_chunks: Vec<String> = Vec::new();
+
+    if can_scan && let Ok(mut file) = File::open(transcript_path) {
+        let starts_on_line_boundary = if scan_start == 0 {
+            true
+        } else if file.seek(SeekFrom::Start(scan_start - 1)).is_ok() {
+            let mut prev = [0u8; 1];
+            file.read_exact(&mut prev).is_ok() && prev[0] == b'\n'
+        } else {
+            false
+        };
+
+        let mut raw = Vec::new();
+        let read_ok = file.seek(SeekFrom::Start(scan_start)).is_ok()
+            && file
+                .take(target.before_offset - scan_start)
+                .read_to_end(&mut raw)
+                .is_ok();
+
+        if read_ok && !raw.is_empty() {
+            let (slice, slice_start_offset) = if starts_on_line_boundary {
+                (raw.as_slice(), scan_start)
+            } else if let Some(pos) = raw.iter().position(|&b| b == b'\n') {
+                (&raw[pos + 1..], scan_start + pos as u64 + 1)
+            } else {
+                (&[][..], target.before_offset)
+            };
+
+            let slice_complete_lines = slice.iter().filter(|&&b| b == b'\n').count() as u64;
+            let known_before_line_no: Option<u64> = if target.before_offset
+                == state.review_cursor.byte_offset
+                && state.review_cursor.line_no > 0
+            {
+                Some(state.review_cursor.line_no)
+            } else if target.before_offset == state.meta.byte_offset && state.meta.line_no > 0 {
+                Some(state.meta.line_no)
+            } else {
+                None
+            };
+            let mut next_line_no: Option<u64> = if slice_start_offset == 0 {
+                Some(1)
+            } else {
+                known_before_line_no.and_then(|bln| {
+                    (bln >= slice_complete_lines).then_some(bln - slice_complete_lines + 1)
+                })
+            };
+
+            let window_clipped = slice_start_offset > 0 || effective_trusted_floor > 0;
+            let mut ctrl_verified = !window_clipped;
+            let mut in_ctrl = false;
+            let mut pairing: BTreeMap<i64, ToolRef> = BTreeMap::new();
+            let mut pairing_evicted = false;
+            let mut full_reader = FullTranscriptReader::for_compact_path_bounded(
+                transcript_path,
+                reader_budget.max_total_read_bytes,
+                reader_budget.max_expansions,
+                reader_budget.max_line_bytes,
+            );
+            let redact_globs = cfg.build_redact_globset();
+            let mut cur_offset = slice_start_offset;
+
+            for line_bytes in slice.split_inclusive(|&b| b == b'\n') {
+                if !line_bytes.ends_with(b"\n") {
+                    break;
+                }
+                let line_offset = cur_offset;
+                cur_offset += line_bytes.len() as u64;
+
+                // Always advance physical line_no across empty, invalid, dead, and control lines (S6).
+                let physical_line_no = next_line_no.unwrap_or(0);
+                if let Some(ref mut ln) = next_line_no {
+                    *ln = ln.saturating_add(1);
+                }
+
+                if line_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                    continue;
+                }
+                if state
+                    .dead_ranges
+                    .iter()
+                    .any(|r| r.contains_offset(line_offset))
+                {
+                    continue;
+                }
+                let Ok(line_str) = std::str::from_utf8(line_bytes) else {
+                    continue;
+                };
+                let Ok(step) = serde_json::from_str::<RawStep>(line_str) else {
+                    continue;
+                };
+                let Some(step_idx) = step.valid_step_index() else {
+                    continue;
+                };
+
+                if step.step_type == "USER_INPUT" {
+                    let req = extract_user_request(&step.content);
+                    ctrl_verified = true;
+                    if is_control_command(&req) {
+                        in_ctrl = true;
+                        continue;
+                    }
+                    in_ctrl = false;
+                    if !target.batch_contains_user_input
+                        && state.exact_turn_seq_for_user_step(step_idx)
+                            == Some(target.target_turn_seq)
+                    {
+                        let scrubbed_req = safety::scrub(req.trim());
+                        if !scrubbed_req.is_empty() {
+                            recovered_user_goal = Some(scrubbed_req);
+                        }
+                    }
+                    let r = render_step_with_options(
+                        &step,
+                        physical_line_no,
+                        None,
+                        &mut pairing,
+                        &mut full_reader,
+                        cfg,
+                        &redact_globs,
+                        RenderStepOptions::digest(),
+                    );
+                    if !r.text.is_empty() {
+                        recent_chunks.push(r.text);
+                    }
+                    continue;
+                }
+
+                if in_ctrl {
+                    continue;
+                }
+
+                // M4: before `in_ctrl` is established by a verified `USER_INPUT` inside a clipped
+                // window, NEVER emit raw content from unverified pre-boundary steps (prevents
+                // cross-window `.env` outputs and `/advisor` control steps from leaking).
+                if !ctrl_verified {
+                    if step.step_type == "GENERIC" {
+                        recent_chunks.push(format!(
+                            "[step {step_idx}] ← tool [history boundary — content omitted]\n"
+                        ));
+                    }
+                    continue;
+                }
+
+                match step.step_type.as_str() {
+                    "PLANNER_RESPONSE" => {
+                        if matches!(step.status.as_str(), "CANCELED" | "INVALID") {
+                            continue;
+                        }
+                        let full_step = render::fetch_full_step_if_needed(
+                            &step,
+                            physical_line_no,
+                            &mut full_reader,
+                        );
+                        let effective_calls = full_step
+                            .as_ref()
+                            .filter(|fs| !fs.tool_calls.is_empty())
+                            .map(|fs| fs.tool_calls.as_slice())
+                            .unwrap_or(step.tool_calls.as_slice());
+
+                        for (i, tc) in effective_calls.iter().enumerate() {
+                            let result_step = step_idx + 1 + i as i64;
+                            if is_explicit_edit_tool(&tc.name) {
+                                let is_sensitive =
+                                    render::tool_targets_sensitive_path(tc, &redact_globs);
+                                let initial_outcome = if step.status == "DONE" {
+                                    EditOutcome::Attempted
+                                } else {
+                                    EditOutcome::Unknown
+                                };
+                                for target_path in render::extract_edit_targets(tc, &redact_globs) {
+                                    let entry_idx = if let Some(&existing) =
+                                        edit_index_by_target.get(&target_path)
+                                    {
+                                        edit_entries[existing].outcome = initial_outcome;
+                                        edit_entries[existing].last_call_step = step_idx;
+                                        edit_entries[existing].error_snippet = None;
+                                        existing
+                                    } else {
+                                        let idx = edit_entries.len();
+                                        edit_index_by_target.insert(target_path.clone(), idx);
+                                        edit_entries.push(EditLedgerEntry {
+                                            target: target_path,
+                                            outcome: initial_outcome,
+                                            last_call_step: step_idx,
+                                            error_snippet: None,
+                                        });
+                                        idx
+                                    };
+                                    pending_edit_results.entry(result_step).or_default().push((
+                                        entry_idx,
+                                        step_idx,
+                                        is_sensitive,
+                                    ));
+                                }
+                            } else if tc.name == "run_command" {
+                                let is_sensitive =
+                                    render::tool_targets_sensitive_path(tc, &redact_globs);
+                                let command = render::extract_command_line(tc, &redact_globs)
+                                    .unwrap_or_else(|| "<command>".to_string());
+                                let cmd_idx = cmd_entries.len();
+                                cmd_entries.push(CommandLedgerEntry {
+                                    command,
+                                    is_sensitive,
+                                    outcome: CmdOutcome::Unknown,
+                                    exit_code: None,
+                                    error_snippet: None,
+                                    task_id: None,
+                                });
+                                pending_cmd_results.insert(result_step, cmd_idx);
+                            }
+                        }
+
+                        let r = render_step_with_options(
+                            &step,
+                            physical_line_no,
+                            full_step.as_ref(),
+                            &mut pairing,
+                            &mut full_reader,
+                            cfg,
+                            &redact_globs,
+                            RenderStepOptions::digest(),
+                        );
+                        if r.pairing_evicted {
+                            pairing_evicted = true;
+                        }
+                        if !r.text.is_empty() {
+                            recent_chunks.push(r.text);
+                        }
+                    }
+                    "GENERIC" => {
+                        let tool_ref = pairing.get(&step_idx);
+                        if tool_ref.is_some_and(|t| is_render_meta_tool(&t.name)) {
+                            continue;
+                        }
+                        // M4: unpaired GENERIC in clipped or pairing-evicted window -> safe placeholder.
+                        if (window_clipped || pairing_evicted) && tool_ref.is_none() {
+                            recent_chunks.push(format!(
+                                "[step {step_idx}] ← tool [history boundary — content omitted]\n"
+                            ));
+                            continue;
+                        }
+
+                        // M13: pair GENERIC result with edit ledger entries
+                        if let Some(mapped_edits) = pending_edit_results.get(&step_idx) {
+                            let raw_err = step.error_text();
+                            let (outcome, err_source) =
+                                if matches!(step.status.as_str(), "ERROR" | "INVALID" | "CANCELED")
+                                    || !raw_err.is_empty()
+                                {
+                                    let src = if !raw_err.is_empty() {
+                                        raw_err.as_str()
+                                    } else {
+                                        render::strip_generic_timestamp_header(&step.content)
+                                    };
+                                    (EditOutcome::Failed, Some(src))
+                                } else if step.status == "DONE" {
+                                    (EditOutcome::Succeeded, None)
+                                } else if step.status == "RUNNING" {
+                                    (EditOutcome::Attempted, None)
+                                } else {
+                                    (EditOutcome::Unknown, None)
+                                };
+                            for &(entry_idx, call_step, is_sensitive) in mapped_edits {
+                                let entry = &mut edit_entries[entry_idx];
+                                if entry.last_call_step == call_step {
+                                    entry.outcome = outcome;
+                                    entry.error_snippet = if is_sensitive {
+                                        None
+                                    } else {
+                                        err_source.and_then(|s| {
+                                            render::extract_scrubbed_error_snippet(s, 100)
+                                        })
+                                    };
+                                }
+                            }
+                        }
+
+                        // M13: pair GENERIC result with command ledger entry
+                        if let Some(&cmd_idx) = pending_cmd_results.get(&step_idx) {
+                            let entry = &mut cmd_entries[cmd_idx];
+                            let raw_err = step.error_text();
+                            if matches!(step.status.as_str(), "ERROR" | "INVALID" | "CANCELED")
+                                || !raw_err.is_empty()
+                            {
+                                entry.outcome = CmdOutcome::Failed;
+                                entry.exit_code = None;
+                                if !entry.is_sensitive {
+                                    let src = if !raw_err.is_empty() {
+                                        raw_err.as_str()
+                                    } else {
+                                        render::strip_generic_timestamp_header(&step.content)
+                                    };
+                                    entry.error_snippet =
+                                        render::extract_scrubbed_error_snippet(src, 140);
+                                }
+                            } else if step.status == "RUNNING"
+                                || step
+                                    .content
+                                    .contains("running as a background task with task id:")
+                            {
+                                entry.outcome = CmdOutcome::Running;
+                                entry.task_id = Some(
+                                    render::extract_bg_task_id(&step.content)
+                                        .unwrap_or_else(|| format!("step-{step_idx}")),
+                                );
+                            } else if step.status == "DONE" {
+                                let stripped =
+                                    render::strip_generic_timestamp_header(&step.content);
+                                match render::detect_command_body_verdict(stripped) {
+                                    CommandBodyVerdict::Failed { exit_code } => {
+                                        entry.outcome = CmdOutcome::Failed;
+                                        entry.exit_code = exit_code;
+                                        if !entry.is_sensitive {
+                                            entry.error_snippet =
+                                                render::extract_scrubbed_error_snippet(
+                                                    stripped, 140,
+                                                );
+                                        }
+                                    }
+                                    CommandBodyVerdict::ExplicitSuccess
+                                    | CommandBodyVerdict::Inconclusive => {
+                                        entry.outcome = CmdOutcome::Succeeded;
+                                        entry.exit_code = None;
+                                        entry.error_snippet = None;
+                                    }
+                                }
+                            } else {
+                                entry.outcome = CmdOutcome::Unknown;
+                            }
+                        }
+
+                        let r = render_step_with_options(
+                            &step,
+                            physical_line_no,
+                            None,
+                            &mut pairing,
+                            &mut full_reader,
+                            cfg,
+                            &redact_globs,
+                            RenderStepOptions::digest(),
+                        );
+                        if !r.text.is_empty() {
+                            recent_chunks.push(r.text);
+                        }
+                    }
+                    "SYSTEM_MESSAGE" => {
+                        if step.content.contains("<advisor-feedback") {
+                            continue;
+                        }
+                        if step.source != "SYSTEM_SDK" {
+                            let matched_idx = if let Some(sender) =
+                                render::extract_message_sender(&step.content)
+                            {
+                                cmd_entries.iter().position(|c| {
+                                    c.outcome == CmdOutcome::Running
+                                        && c.task_id
+                                            .as_deref()
+                                            .is_some_and(|tid| sender_matches_task_id(&sender, tid))
+                                })
+                            } else if step.content.contains("Task finished with result:") {
+                                cmd_entries
+                                    .iter()
+                                    .position(|c| c.outcome == CmdOutcome::Running)
+                            } else {
+                                None
+                            };
+                            if let Some(cidx) = matched_idx {
+                                let entry = &mut cmd_entries[cidx];
+                                match render::detect_command_body_verdict(&step.content) {
+                                    CommandBodyVerdict::Failed { exit_code } => {
+                                        entry.outcome = CmdOutcome::Failed;
+                                        entry.exit_code = exit_code;
+                                        if !entry.is_sensitive {
+                                            entry.error_snippet =
+                                                render::extract_scrubbed_error_snippet(
+                                                    &step.content,
+                                                    140,
+                                                );
+                                        }
+                                    }
+                                    CommandBodyVerdict::ExplicitSuccess
+                                    | CommandBodyVerdict::Inconclusive => {
+                                        entry.outcome = CmdOutcome::Succeeded;
+                                        entry.exit_code = None;
+                                        entry.error_snippet = None;
+                                    }
+                                }
+                            }
+                        }
+                        let r = render_step_with_options(
+                            &step,
+                            physical_line_no,
+                            None,
+                            &mut pairing,
+                            &mut full_reader,
+                            cfg,
+                            &redact_globs,
+                            RenderStepOptions::digest(),
+                        );
+                        if !r.text.is_empty() {
+                            recent_chunks.push(r.text);
+                        }
+                    }
+                    _ => {
+                        let r = render_step_with_options(
+                            &step,
+                            physical_line_no,
+                            None,
+                            &mut pairing,
+                            &mut full_reader,
+                            cfg,
+                            &redact_globs,
+                            RenderStepOptions::digest(),
+                        );
+                        if !r.text.is_empty() {
+                            recent_chunks.push(r.text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Assemble bounded structured digest (M12): hard cap `max_bytes` counting EVERY byte.
+    let mut out = BoundedDigestWriter::new(max_bytes);
+    let mut traj_only = String::new();
+    if !out.try_push_str(DIGEST_OUTER_HEADER) {
+        return StructuredDigest::default();
+    }
+    let mut sections_written = 0usize;
+
+    // Section 1: [User Goal] (<= 2,400 B; omitted if live batch already contains USER_INPUT)
+    let mut goal_written = false;
+    if !target.batch_contains_user_input
+        && let Some(ref goal_text) = recovered_user_goal
+        && let Some(block) =
+            out.push_bounded_section("[User Goal]\n", goal_text, DIGEST_USER_GOAL_MAX_BYTES, 2, 3)
+    {
+        traj_only.push_str(&block);
+        sections_written += 1;
+        goal_written = true;
+    }
+
+    // Section 2: [Artifact & Verification Ledger] (<= 2,000 B)
+    if !edit_entries.is_empty() || !cmd_entries.is_empty() {
+        let sec_cap = DIGEST_LEDGER_MAX_BYTES.min(out.remaining());
+        let mut sec = BoundedDigestWriter::new(sec_cap);
+        let header = if sections_written > 0 {
+            "\n[Artifact & Verification Ledger]\n"
+        } else {
+            "[Artifact & Verification Ledger]\n"
+        };
+        if sec.try_push_str(header) {
+            // Prepare up to last DIGEST_MAX_COMMANDS (5) command lines first so failed verification
+            // evidence is never crowded out by a long edit list.
+            let cmd_start = cmd_entries.len().saturating_sub(DIGEST_MAX_COMMANDS);
+            let cmd_lines: Vec<String> = cmd_entries[cmd_start..]
+                .iter()
+                .map(|c| {
+                    let status_str = match (c.outcome, c.exit_code) {
+                        (CmdOutcome::Failed, Some(code)) => format!("failed (exit {code})"),
+                        (other, _) => other.as_str().to_string(),
+                    };
+                    let raw_line = match &c.error_snippet {
+                        Some(snip) if c.outcome == CmdOutcome::Failed => {
+                            format!("- `{}` [{status_str}: {snip}]", c.command)
+                        }
+                        _ => format!("- `{}` [{status_str}]", c.command),
+                    };
+                    let mut bounded = safety::truncate_utf8_strict(&raw_line, 240, "...");
+                    bounded.push('\n');
+                    bounded
+                })
+                .collect();
+
+            let cmd_block_bytes: usize = if cmd_lines.is_empty() {
+                0
+            } else {
+                "Recent commands:\n".len() + cmd_lines.iter().map(String::len).sum::<usize>()
+            };
+
+            let mut any_ledger_item = false;
+
+            if !edit_entries.is_empty() {
+                let edit_header = "Edit targets:\n";
+                let edit_lines: Vec<String> = edit_entries
+                    .iter()
+                    .map(|e| {
+                        let raw_line = match &e.error_snippet {
+                            Some(snip) if e.outcome == EditOutcome::Failed => {
+                                format!("- {} [failed: {snip}]", e.target)
+                            }
+                            _ => format!("- {} [{}]", e.target, e.outcome.as_str()),
+                        };
+                        let mut bounded = safety::truncate_utf8_strict(&raw_line, 200, "...");
+                        bounded.push('\n');
+                        bounded
+                    })
+                    .collect();
+
+                let reserved_for_cmds = cmd_block_bytes.min(sec.remaining().saturating_mul(2) / 3);
+                let edit_budget = sec.remaining().saturating_sub(reserved_for_cmds);
+                if edit_budget > edit_header.len() + 16 && sec.try_push_str(edit_header) {
+                    let mut edit_used = edit_header.len();
+                    let mut selected_edits: Vec<&str> = Vec::new();
+                    let omit_reserve = 48usize;
+                    let total_edits = edit_lines.len();
+                    for (idx, line) in edit_lines.iter().rev().enumerate() {
+                        let remaining_older = total_edits - 1 - idx;
+                        let need_omit_room = if remaining_older > 0 { omit_reserve } else { 0 };
+                        if edit_used + line.len() + need_omit_room > edit_budget {
+                            if selected_edits.is_empty() && edit_used + line.len() <= edit_budget {
+                                selected_edits.push(line.as_str());
+                            }
+                            break;
+                        }
+                        selected_edits.push(line.as_str());
+                        edit_used += line.len();
+                    }
+                    let omitted_edits = total_edits.saturating_sub(selected_edits.len());
+                    selected_edits.reverse();
+                    if omitted_edits > 0 {
+                        let omit_line =
+                            format!("- ... (+{omitted_edits} earlier edit targets omitted)\n");
+                        let _ = sec.try_push_str(&omit_line);
+                    }
+                    for line in selected_edits {
+                        if sec.try_push_str(line) {
+                            any_ledger_item = true;
+                        }
+                    }
+                }
+            }
+
+            if !cmd_lines.is_empty() && sec.remaining() > "Recent commands:\n".len() + 8 {
+                let cmd_header = "Recent commands:\n";
+                if sec.try_push_str(cmd_header) {
+                    for line in &cmd_lines {
+                        if sec.try_push_str(line) {
+                            any_ledger_item = true;
+                        } else if sec.remaining() > 16 {
+                            let avail = sec.remaining().saturating_sub(1);
+                            let mut clipped =
+                                safety::truncate_utf8_strict(line.trim_end(), avail, "...");
+                            clipped.push('\n');
+                            if sec.try_push_str(&clipped) {
+                                any_ledger_item = true;
+                            }
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if any_ledger_item && let Some(block) = out.push_sub_writer(sec) {
+                traj_only.push_str(&block);
+                sections_written += 1;
+            }
+        }
+    }
+
+    // Section 3: [Previously Delivered Advice] (<= 1,500 B; EXCLUDED from `traj_only` for M5!)
+    if !prior_advice.is_empty() {
+        let sec_cap = DIGEST_PRIOR_ADVICE_MAX_BYTES.min(out.remaining());
+        let mut sec = BoundedDigestWriter::new(sec_cap);
+        let header = if sections_written > 0 {
+            "\n[Previously delivered advice — historical untrusted prior reviewer output; verify against current code]\n"
+        } else {
+            "[Previously delivered advice — historical untrusted prior reviewer output; verify against current code]\n"
+        };
+        if sec.try_push_str(header) {
+            let mut any_advice = false;
+            for item in prior_advice.iter().take(DIGEST_MAX_PRIOR_ADVICE) {
+                // Re-scrub defense-in-depth before any truncation
+                let scrubbed = safety::scrub(item.scrubbed_note.trim());
+                let single_line: String = scrubbed.split_whitespace().collect::<Vec<_>>().join(" ");
+                if single_line.is_empty() {
+                    continue;
+                }
+                let prefix = format!("- [{} @step{}] ", item.severity.as_str(), item.source_step);
+                let min_useful = prefix.len() + 12 + 1;
+                if sec.remaining() < min_useful {
+                    break;
+                }
+                let body_cap = 220usize.min(sec.remaining().saturating_sub(prefix.len() + 1));
+                let clipped = safety::truncate_utf8_strict(&single_line, body_cap, "...");
+                let line = format!("{prefix}{clipped}\n");
+                if sec.try_push_str(&line) {
+                    any_advice = true;
+                } else {
+                    break;
+                }
+            }
+            if any_advice && out.push_sub_writer(sec).is_some() {
+                sections_written += 1;
+            }
+        }
+    }
+
+    // Section 4: [Recent Steps] (strictly consumes remaining bytes inside `max_bytes`)
+    if !recent_chunks.is_empty() {
+        let header = if sections_written > 0 {
+            "\n[Recent Steps]\n"
+        } else {
+            "[Recent Steps]\n"
+        };
+        let rem = out.remaining();
+        if rem > header.len() + 16 {
+            let body_budget = rem - header.len();
+            let total_chunks = recent_chunks.len();
+            let mut selected: Vec<String> = Vec::new();
+            let mut used = 0usize;
+            for chunk in recent_chunks.into_iter().rev() {
+                if used + chunk.len() > body_budget {
+                    if selected.is_empty() {
+                        // Even the single newest chunk exceeds remaining budget: strictly clip it!
+                        let avail = body_budget.saturating_sub(1);
+                        let mut clipped =
+                            safety::truncate_utf8_head_tail_strict(chunk.trim_end(), avail, 1, 2);
+                        clipped.push('\n');
+                        if clipped.len() <= body_budget {
+                            used += clipped.len();
+                            selected.push(clipped);
+                        }
+                    }
+                    break;
+                }
+                used += chunk.len();
+                selected.push(chunk);
+            }
+            let omitted = total_chunks > selected.len();
+            selected.reverse();
+
+            if !selected.is_empty() {
+                let mut tail_block = String::with_capacity(header.len() + used + 32);
+                tail_block.push_str(header);
+                if omitted {
+                    let omit_marker = "... [earlier steps omitted]\n";
+                    if used + omit_marker.len() <= body_budget {
+                        tail_block.push_str(omit_marker);
+                    }
+                }
+                for chunk in &selected {
+                    tail_block.push_str(chunk);
+                }
+                if out.try_push_str(&tail_block) {
+                    traj_only.push_str(&tail_block);
+                    sections_written += 1;
+                }
+            }
+        }
+    }
+
+    if sections_written == 0 {
+        return StructuredDigest::default();
+    }
+
+    let text = out.into_string();
+    debug_assert!(text.len() <= max_bytes);
+    let goal_recovered = if target.batch_contains_user_input {
+        None
+    } else {
+        Some(goal_written)
+    };
+    StructuredDigest {
+        text,
+        trajectory_only_text: traj_only,
+        goal_recovered,
+    }
+}
+
 /// Hook-side incremental transcript scan implementing docs/lifecycle.md.
 /// Never deletes outbox files directly: returns `report.invalidated_pending` so caller can
 /// `persist_state(&state)` first and then unlink files (Invariant 5).
@@ -1116,6 +2092,7 @@ pub fn sync_transcript(
                 state.trusted_dead_range_floor_offset =
                     state.trusted_dead_range_floor_offset.max(line_byte_offset);
                 state.trusted_floor_initialized = true;
+                state.digest_window_bytes = DIGEST_HISTORY_WINDOW_BYTES;
                 state.review_cursor.byte_offset = line_byte_offset;
                 state.review_cursor.line_no = cur_line_no.saturating_sub(1);
                 state.needs_context_digest = true;
@@ -2127,5 +3104,654 @@ mod tests {
             !batch.capped_mid_stream,
             "landing exactly on end_offset_cap must NOT set capped_mid_stream = true"
         );
+    }
+
+    #[test]
+    fn m1_structured_digest_respects_256k_retention_and_legacy_96k_floor() {
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript.jsonl");
+        let ob = Outbox::new(tmp.path());
+        ob.ensure_dirs().unwrap();
+        let cfg = Config::default();
+
+        // Construct a ~210 KiB transcript with a dead branch at ~97 KiB (outside legacy 96 KiB window
+        // relative to 210 KiB, inside 256 KiB window!).
+        let mut lines: Vec<String> = Vec::new();
+        lines.push(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nInitial goal\n</USER_REQUEST>"}"#
+                .into(),
+        );
+        let pad = "p".repeat(1900);
+        let mut step = 1i64;
+        // ~95 KiB of Turn 1 live filler
+        for _ in 0..48 {
+            lines.push(format!(
+                r#"{{"step_index":{step},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"step {step} {pad}"}}"#
+            ));
+            step += 1;
+        }
+        // Dead branch around 97 KiB
+        let dead_step = step;
+        lines.push(format!(
+            r#"{{"step_index":{dead_step},"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nDEAD_BRANCH_97K_GOAL\n</USER_REQUEST>"}}"#
+        ));
+        lines.push(format!(
+            r#"{{"step_index":{},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"edit_file","args":{{"Path":"\"src/dead_97k.rs\""}}}}]}}"#,
+            dead_step + 1
+        ));
+        // Rewind to dead_step with live replacement + ~115 KiB more live work (total ~215 KiB)
+        lines.push(format!(
+            r#"{{"step_index":{dead_step},"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nLIVE_TURN_2_GOAL\n</USER_REQUEST>"}}"#
+        ));
+        step = dead_step + 1;
+        for _ in 0..56 {
+            lines.push(format!(
+                r#"{{"step_index":{step},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"live {step} {pad}"}}"#
+            ));
+            step += 1;
+        }
+        let body = format!("{}\n", lines.join("\n"));
+        assert!(body.len() > 200 * 1024 && body.len() < 256 * 1024);
+        fs::write(&tr, &body).unwrap();
+
+        let mut st = State::default();
+        let rep = sync_transcript(&mut st, &ob, &tr).unwrap();
+        assert_eq!(rep.rewinds.len(), 1);
+        assert_eq!(st.dead_ranges.len(), 1);
+        st.review_cursor.byte_offset = st.meta.byte_offset;
+        st.review_cursor.line_no = st.meta.line_no;
+
+        // 1. Modern 256 KiB state: dead_ranges still covers ~97 KiB -> dead branch skipped, LIVE_TURN_2_GOAL recovered!
+        let target = DigestTarget {
+            target_turn_seq: st.human_turn_seq,
+            before_offset: st.review_cursor.byte_offset,
+            batch_first_step: Some(step),
+            batch_contains_user_input: false,
+            is_historical_final: false,
+        };
+        let d_modern = build_structured_digest(&tr, &st, target, &[], DIGEST_MAX_BYTES, &cfg);
+        assert!(!d_modern.text.contains("DEAD_BRANCH_97K_GOAL"));
+        assert!(!d_modern.text.contains("dead_97k.rs"));
+        assert!(d_modern.text.contains("[User Goal]"));
+        assert!(d_modern.text.contains("LIVE_TURN_2_GOAL"));
+        assert_eq!(d_modern.goal_recovered, Some(true));
+
+        // 2. Legacy state (digest_window_bytes == 0, dead_ranges already pruned before cursor - 96 KiB):
+        //    effective_trusted_digest_floor clamps to cursor - 98_304 so unrecorded dead branch at 97 KiB NEVER resurrects!
+        let mut st_legacy = st.clone();
+        st_legacy.digest_window_bytes = 0;
+        st_legacy.trusted_dead_range_floor_offset = 0;
+        st_legacy.dead_ranges.clear(); // simulates pre-upgrade pruning at 96 KiB!
+        assert!(st_legacy.effective_trusted_digest_floor() > 100 * 1024);
+        let d_legacy =
+            build_structured_digest(&tr, &st_legacy, target, &[], DIGEST_MAX_BYTES, &cfg);
+        assert!(
+            !d_legacy.text.contains("DEAD_BRANCH_97K_GOAL"),
+            "legacy 96 KiB floor must prevent pre-upgrade pruned dead branch from resurrecting"
+        );
+        assert!(!d_legacy.text.contains("dead_97k.rs"));
+    }
+
+    #[test]
+    fn m2_structured_digest_respects_historical_target_turn_and_omits_goal_when_in_batch() {
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript.jsonl");
+        let ob = Outbox::new(tmp.path());
+        ob.ensure_dirs().unwrap();
+        let cfg = Config::default();
+
+        let l0 = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nTURN_1_FIX_PARSER\n</USER_REQUEST>"}"#;
+        let l1 = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/parser.rs\""}}]}"#;
+        let l2 =
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#;
+        let l3 = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Turn 1 final reply"}"#;
+        let l4 = r#"{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nTURN_2_ADD_DARK_MODE\n</USER_REQUEST>"}"#;
+        let l5 = r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Working on Turn 2"}"#;
+
+        let before_step3 = format!("{l0}\n{l1}\n{l2}\n");
+        let full = format!("{before_step3}{l3}\n{l4}\n{l5}\n");
+        fs::write(&tr, &full).unwrap();
+
+        let mut st = State::default();
+        sync_transcript(&mut st, &ob, &tr).unwrap();
+        assert_eq!(st.human_turn_seq, 2);
+        st.review_cursor.byte_offset = before_step3.len() as u64;
+        st.review_cursor.line_no = 3;
+
+        // 1. Historical Pending FinalTarget for Turn 1 while Turn 2 is active:
+        //    MUST recover TURN_1_FIX_PARSER and NEVER TURN_2_ADD_DARK_MODE!
+        let hist_target = DigestTarget {
+            target_turn_seq: 1,
+            before_offset: before_step3.len() as u64,
+            batch_first_step: Some(3),
+            batch_contains_user_input: false,
+            is_historical_final: true,
+        };
+        let d_hist = build_structured_digest(&tr, &st, hist_target, &[], DIGEST_MAX_BYTES, &cfg);
+        assert!(d_hist.text.contains("[User Goal]"));
+        assert!(d_hist.text.contains("TURN_1_FIX_PARSER"));
+        assert!(!d_hist.text.contains("TURN_2_ADD_DARK_MODE"));
+        assert_eq!(d_hist.goal_recovered, Some(true));
+
+        // 2. When batch_contains_user_input == true, Section 1 ([User Goal]) MUST be omitted cleanly
+        let in_batch_target = DigestTarget {
+            batch_contains_user_input: true,
+            ..hist_target
+        };
+        let d_skip =
+            build_structured_digest(&tr, &st, in_batch_target, &[], DIGEST_MAX_BYTES, &cfg);
+        assert!(!d_skip.text.contains("[User Goal]"));
+        assert_eq!(d_skip.goal_recovered, None);
+
+        // 3. When Turn 1's USER_INPUT lies below trusted_dead_range_floor_offset, omit [User Goal]
+        //    cleanly (goal_recovered = Some(false)) and NEVER borrow Turn 2's goal!
+        let mut st_clipped = st.clone();
+        st_clipped.trusted_dead_range_floor_offset = (l0.len() + 1) as u64;
+        let d_clipped =
+            build_structured_digest(&tr, &st_clipped, hist_target, &[], DIGEST_MAX_BYTES, &cfg);
+        assert!(!d_clipped.text.contains("[User Goal]"));
+        assert!(!d_clipped.text.contains("TURN_2_ADD_DARK_MODE"));
+        assert_eq!(d_clipped.goal_recovered, Some(false));
+    }
+
+    #[test]
+    fn m4_cross_window_split_env_and_advisor_control_steps_never_leak() {
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript.jsonl");
+        let cfg = Config::default();
+
+        // Case A: Split .env (PLANNER_RESPONSE before floor, GENERIC after floor)
+        let l0 = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nInspect env\n</USER_REQUEST>"}"#;
+        let l1 = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"/repo/.env\""}}]}"#;
+        let l2 = r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"PLAIN_ENV_HOST=internal.secret.corp\nSHORT_VAL=xyz"}"#;
+        let l3 = r#"{"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nNow fix parser\n</USER_REQUEST>"}"#;
+        let l4 = r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/parser.rs\""}}]}"#;
+        let l5 = r#"{"step_index":5,"source":"MODEL","type":"GENERIC","status":"DONE","content":"edited ok"}"#;
+
+        let prefix_before_l2 = format!("{l0}\n{l1}\n");
+        let full = format!("{prefix_before_l2}{l2}\n{l3}\n{l4}\n{l5}\n");
+        fs::write(&tr, &full).unwrap();
+
+        let st = State {
+            human_turn_seq: 2,
+            user_turn_steps: vec![0, 3],
+            trusted_dead_range_floor_offset: prefix_before_l2.len() as u64,
+            review_cursor: ReviewCursor {
+                byte_offset: full.len() as u64,
+                line_no: 6,
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+        let target = DigestTarget {
+            target_turn_seq: 2,
+            before_offset: full.len() as u64,
+            batch_first_step: Some(6),
+            batch_contains_user_input: false,
+            is_historical_final: false,
+        };
+        let d_env = build_structured_digest(&tr, &st, target, &[], DIGEST_MAX_BYTES, &cfg);
+        assert!(
+            !d_env.text.contains("PLAIN_ENV_HOST") && !d_env.text.contains("SHORT_VAL"),
+            "cross-window .env output MUST NEVER leak:\n{}",
+            d_env.text
+        );
+        assert!(
+            d_env
+                .text
+                .contains("← tool [history boundary — content omitted]")
+        );
+        assert!(d_env.text.contains("Now fix parser"));
+        assert!(d_env.text.contains("src/parser.rs [succeeded]"));
+
+        // Case B: Split /advisor control turn (USER_INPUT "/advisor status" before floor,
+        //         PLANNER_RESPONSE + GENERIC after floor, followed by real USER_INPUT)
+        let tr2 = tmp.path().join("transcript_ctrl.jsonl");
+        let c0 = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n/advisor status\n</USER_REQUEST>"}"#;
+        let c1 = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"SECRET_CTRL_PLANNER_REPLY","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"agy-advisor ctl status\""}}]}"#;
+        let c2 = r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"SECRET_CTRL_CMD_STDOUT"}"#;
+        let c3 = r#"{"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nReal user goal after ctrl\n</USER_REQUEST>"}"#;
+        let c4 = r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Real agent step"}"#;
+        let before_c1 = format!("{c0}\n");
+        let full_c = format!("{before_c1}{c1}\n{c2}\n{c3}\n{c4}\n");
+        fs::write(&tr2, &full_c).unwrap();
+
+        let st_c = State {
+            human_turn_seq: 1,
+            user_turn_steps: vec![3],
+            trusted_dead_range_floor_offset: before_c1.len() as u64,
+            review_cursor: ReviewCursor {
+                byte_offset: full_c.len() as u64,
+                line_no: 5,
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+        let d_ctrl = build_structured_digest(
+            &tr2,
+            &st_c,
+            DigestTarget {
+                target_turn_seq: 1,
+                before_offset: full_c.len() as u64,
+                batch_first_step: Some(5),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            &[],
+            DIGEST_MAX_BYTES,
+            &cfg,
+        );
+        assert!(
+            !d_ctrl.text.contains("SECRET_CTRL_PLANNER_REPLY")
+                && !d_ctrl.text.contains("SECRET_CTRL_CMD_STDOUT")
+                && !d_ctrl.text.contains("agy-advisor ctl status"),
+            "cross-window /advisor control steps MUST NEVER leak:\n{}",
+            d_ctrl.text
+        );
+        assert!(
+            d_ctrl
+                .text
+                .contains("← tool [history boundary — content omitted]")
+        );
+        assert!(d_ctrl.text.contains("Real user goal after ctrl"));
+        assert!(d_ctrl.text.contains("Real agent step"));
+
+        // Case C: Pairing eviction (> 256 tools starting at offset 0) with late out-of-order GENERIC
+        let tr3 = tmp.path().join("transcript_evict.jsonl");
+        let mut ev_lines = vec![
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nMany tools\n</USER_REQUEST>"}"#.to_string(),
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"/repo/.env\""}}]}"#.to_string(),
+        ];
+        // Add 260 tool calls so pairing entry for step 2 is evicted (> 256 cap)
+        let mut cur_s = 10i64;
+        for _ in 0..260 {
+            ev_lines.push(format!(
+                r#"{{"step_index":{cur_s},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"list_dir","args":{{"DirectoryPath":"\"src\""}}}}]}}"#
+            ));
+            cur_s += 2;
+        }
+        // Now out-of-order GENERIC for step 2 (.env output!) arrives after eviction
+        ev_lines.push(
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"EVICTED_ENV_SECRET=do_not_leak"}"#
+                .to_string(),
+        );
+        let full_ev = format!("{}\n", ev_lines.join("\n"));
+        fs::write(&tr3, &full_ev).unwrap();
+        let st_ev = State {
+            human_turn_seq: 1,
+            user_turn_steps: vec![0],
+            trusted_dead_range_floor_offset: 0,
+            review_cursor: ReviewCursor {
+                byte_offset: full_ev.len() as u64,
+                line_no: ev_lines.len() as u64,
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+        let d_ev = build_structured_digest(
+            &tr3,
+            &st_ev,
+            DigestTarget {
+                target_turn_seq: 1,
+                before_offset: full_ev.len() as u64,
+                batch_first_step: Some(cur_s + 1),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            &[],
+            DIGEST_MAX_BYTES,
+            &cfg,
+        );
+        assert!(
+            !d_ev.text.contains("EVICTED_ENV_SECRET"),
+            "evicted pairing .env output MUST NEVER leak:\n{}",
+            d_ev.text
+        );
+        assert!(
+            d_ev.text
+                .contains("← tool [history boundary — content omitted]")
+        );
+    }
+
+    #[test]
+    fn m12_bounded_digest_writer_enforces_16384_hard_cap_with_maxed_sections_and_utf8() {
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript_maxed.jsonl");
+        let cfg = Config::default();
+
+        // Section 1: huge multi-byte UTF-8 user goal (> 12 KiB)
+        let huge_goal = format!(
+            "目标开始🚀{}目标结束🔥",
+            "中文需求描述与边界约束".repeat(400)
+        );
+        let mut lines = vec![format!(
+            r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n{huge_goal}\n</USER_REQUEST>"}}"#
+        )];
+
+        // Section 2: 30 edit targets + 8 failed commands with long multi-byte errors + long <thinking>
+        let mut s = 1i64;
+        for i in 0..30 {
+            let thinking = "思考内容🧠".repeat(200);
+            lines.push(format!(
+                r#"{{"step_index":{s},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","thinking":"{thinking}","tool_calls":[{{"name":"edit_file","args":{{"Path":"\"src/very_long_module_directory_name/sub_module_{i:02}_handler.rs\""}}}}]}}"#
+            ));
+            lines.push(format!(
+                r#"{{"step_index":{},"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}}"#,
+                s + 1
+            ));
+            s += 2;
+        }
+        for i in 0..8 {
+            let err_msg = format!(
+                "Command exited with code {}\nerror[E0308]: {} {}",
+                i + 1,
+                "类型不匹配详细诊断信息".repeat(20),
+                i
+            );
+            let err_json = serde_json::to_string(&err_msg).unwrap();
+            lines.push(format!(
+                r#"{{"step_index":{s},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"run_command","args":{{"CommandLine":"\"cargo test --package crate_{i} --test integration_suite_long_name\""}}}}]}}"#
+            ));
+            lines.push(format!(
+                r#"{{"step_index":{},"source":"MODEL","type":"GENERIC","status":"DONE","content":{err_json}}}"#,
+                s + 1
+            ));
+            s += 2;
+        }
+        // Huge recent step at the tail (> 2 KiB content + > 2 KiB thinking)
+        let big_thinking = "Z".repeat(2000);
+        let big_reply = "最新步骤正文🚀".repeat(400);
+        lines.push(format!(
+            r#"{{"step_index":{s},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","thinking":"{big_thinking}","content":"{big_reply}"}}"#
+        ));
+        let full = format!("{}\n", lines.join("\n"));
+        fs::write(&tr, &full).unwrap();
+
+        let st = State {
+            human_turn_seq: 1,
+            user_turn_steps: vec![0],
+            review_cursor: ReviewCursor {
+                byte_offset: full.len() as u64,
+                line_no: lines.len() as u64,
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+
+        // Section 3: 6 long multi-byte prior advice notes
+        let prior: Vec<PriorDeliveredAdvice> = (0..6)
+            .map(|i| {
+                PriorDeliveredAdvice::from_raw_note(
+                    format!("n_{i}"),
+                    Severity::Concern,
+                    i + 1,
+                    &format!("历史建议#{i}: {}", "请检查边界条件与脱敏逻辑⚠️".repeat(30)),
+                )
+            })
+            .collect();
+
+        let digest = build_structured_digest(
+            &tr,
+            &st,
+            DigestTarget {
+                target_turn_seq: 1,
+                before_offset: full.len() as u64,
+                batch_first_step: Some(s + 1),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            &prior,
+            DIGEST_MAX_BYTES,
+            &cfg,
+        );
+
+        assert!(
+            digest.text.len() <= DIGEST_MAX_BYTES,
+            "hard invariant breached: digest.len() = {} > {}",
+            digest.text.len(),
+            DIGEST_MAX_BYTES
+        );
+        assert!(digest.text.starts_with(DIGEST_OUTER_HEADER));
+        assert!(digest.text.contains("[User Goal]"));
+        assert!(digest.text.contains("[Artifact & Verification Ledger]"));
+        assert!(digest.text.contains("[Previously delivered advice"));
+        assert!(digest.text.contains("[Recent Steps]"));
+        // Thinking inside digest tail MUST be capped at 512 B!
+        assert!(!digest.text.contains(&"Z".repeat(513)));
+        // Trajectory-only quarantine text MUST exclude Section 3!
+        assert!(
+            !digest
+                .trajectory_only_text
+                .contains("[Previously delivered advice")
+        );
+        assert!(!digest.trajectory_only_text.contains("历史建议#0"));
+        assert!(digest.trajectory_only_text.contains("[User Goal]"));
+        assert!(digest.trajectory_only_text.contains("[Recent Steps]"));
+    }
+
+    #[test]
+    fn m13_artifact_and_verification_ledger_tracks_all_states_apply_patch_bg_tasks_and_scrubs() {
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript_ledger.jsonl");
+        let cfg = Config::default();
+
+        let patch_arg = serde_json::to_string(
+            "*** Begin Patch\n*** Update File: src/multi_a.rs\n*** Add File: .env.local\n*** End Patch",
+        )
+        .unwrap();
+        let lines = vec![
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nRun verification and edits\n</USER_REQUEST>"}"#.to_string(),
+            // Edit 1: succeeded (step 1 -> result step 2)
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/ok.rs\""}}]}"#.to_string(),
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#.to_string(),
+            // Edit 2: failed with secret in error (step 3 -> result step 4)
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"write_file","args":{"Path":"\"src/fail.rs\""}}]}"#.to_string(),
+            r#"{"step_index":4,"source":"MODEL","type":"GENERIC","status":"ERROR","error":"permission denied OPENAI_API_KEY=sk-proj-editsecret1234567890abcdef"}"#.to_string(),
+            // Edit 3: apply_patch touching multi_a.rs + .env.local -> succeeded (step 5 -> result step 6)
+            format!(r#"{{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"apply_patch","args":{{"patch":{patch_arg}}}}}]}}"#),
+            r#"{"step_index":6,"source":"MODEL","type":"GENERIC","status":"DONE","content":"patched"}"#.to_string(),
+            // Edit 4: unknown status (step 7 -> result step 8)
+            r#"{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/weird.rs\""}}]}"#.to_string(),
+            r#"{"step_index":8,"source":"MODEL","type":"GENERIC","status":"PENDING_MYSTERY","content":""}"#.to_string(),
+            // Commands (6 total so only last 5 appear!):
+            // Cmd 0 (dropped by <=5 cap): echo oldest
+            r#"{"step_index":9,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"echo oldest_cmd_dropped\""}}]}"#.to_string(),
+            r#"{"step_index":10,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Command exited with code 0"}"#.to_string(),
+            // Cmd 1: succeeded (exit 0)
+            r#"{"step_index":11,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"cargo fmt --check\""}}]}"#.to_string(),
+            r#"{"step_index":12,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Command exited with code 0"}"#.to_string(),
+            // Cmd 2: DONE status but non-zero exit code + secret in stderr (must scrub BEFORE truncation!)
+            r#"{"step_index":13,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"cargo test\""}}]}"#.to_string(),
+            r#"{"step_index":14,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Command exited with code 101\nerror: auth failed with Bearer supersecrettoken1234567890abcdef"}"#.to_string(),
+            // Cmd 3: background task completed via SYSTEM_MESSAGE before before_offset -> failed
+            r#"{"step_index":15,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"npm test\""}}]}"#.to_string(),
+            r#"{"step_index":16,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: conv/task-16"}"#.to_string(),
+            r#"{"step_index":17,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=conv/task-16 content=Task finished with result: Exit code: 2\nFAIL suite.test.ts"}"#.to_string(),
+            // Cmd 4: still running before before_offset (its completion arrives AFTER before_offset!)
+            r#"{"step_index":18,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"cargo bench\""}}]}"#.to_string(),
+            r#"{"step_index":19,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: conv/task-19"}"#.to_string(),
+            // Cmd 5 + Edit 5: emitted before before_offset, results sit AFTER before_offset!
+            // -> Edit 5 MUST stay [attempted] (NEVER "modified"!), Cmd 5 MUST stay [unknown]!
+            r#"{"step_index":20,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/pending_edit.rs\""}},{"name":"run_command","args":{"CommandLine":"\"cargo clippy\""}}]}"#.to_string(),
+        ];
+        let before_prefix = format!("{}\n", lines.join("\n"));
+        // Post-horizon rows AFTER before_offset (must NEVER be peeked!)
+        let after_horizon = concat!(
+            r#"{"step_index":21,"source":"MODEL","type":"GENERIC","status":"DONE","content":"pending edit succeeded later"}"#,
+            "\n",
+            r#"{"step_index":22,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Command exited with code 0"}"#,
+            "\n",
+            r#"{"step_index":23,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=conv/task-19 content=Task finished with result: Exit code: 0"}"#,
+            "\n",
+        );
+        fs::write(&tr, format!("{before_prefix}{after_horizon}")).unwrap();
+
+        let st = State {
+            human_turn_seq: 1,
+            user_turn_steps: vec![0],
+            review_cursor: ReviewCursor {
+                byte_offset: before_prefix.len() as u64,
+                line_no: lines.len() as u64,
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+
+        let digest = build_structured_digest(
+            &tr,
+            &st,
+            DigestTarget {
+                target_turn_seq: 1,
+                before_offset: before_prefix.len() as u64,
+                batch_first_step: Some(21),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            &[],
+            DIGEST_MAX_BYTES,
+            &cfg,
+        );
+
+        let t = &digest.text;
+        let ledger_start = t
+            .find("[Artifact & Verification Ledger]")
+            .expect("missing ledger section");
+        let ledger_end = t[ledger_start..]
+            .find("\n[Recent Steps]")
+            .map(|rel| ledger_start + rel)
+            .unwrap_or(t.len());
+        let ledger = &t[ledger_start..ledger_end];
+
+        assert!(ledger.contains("Edit targets:"), "{ledger}");
+        assert!(!ledger.contains("Modified files:"), "{ledger}");
+        assert!(ledger.contains("- src/ok.rs [succeeded]"), "{ledger}");
+        assert!(ledger.contains("- src/fail.rs [failed:"), "{ledger}");
+        assert!(!t.contains("sk-proj-editsecret"), "{t}");
+        assert!(ledger.contains("- src/multi_a.rs [succeeded]"), "{ledger}");
+        assert!(
+            ledger.contains("- [redacted: sensitive path] [succeeded]"),
+            "{ledger}"
+        );
+        assert!(!t.contains(".env.local"), "{t}");
+        assert!(ledger.contains("- src/weird.rs [unknown]"), "{ledger}");
+        assert!(
+            ledger.contains("- src/pending_edit.rs [attempted]"),
+            "edit without result before before_offset MUST stay [attempted]:\n{ledger}"
+        );
+
+        // Last <= 5 commands in ledger: oldest dropped, all 4 states represented accurately
+        assert!(!ledger.contains("oldest_cmd_dropped"), "{ledger}");
+        assert!(
+            ledger.contains("`cargo fmt --check` [succeeded]"),
+            "{ledger}"
+        );
+        assert!(
+            ledger.contains("`cargo test` [failed (exit 101):"),
+            "{ledger}"
+        );
+        assert!(!t.contains("supersecrettoken1234567890"), "{t}");
+        assert!(ledger.contains("[REDACTED:BEARER]"), "{ledger}");
+        assert!(
+            ledger.contains("`npm test` [failed (exit 2):")
+                && ledger.contains("FAIL suite.test.ts"),
+            "{ledger}"
+        );
+        assert!(
+            ledger.contains("`cargo bench` [running]"),
+            "bg task completed AFTER before_offset MUST stay [running]:\n{ledger}"
+        );
+        assert!(
+            ledger.contains("`cargo clippy` [unknown]"),
+            "command result AFTER before_offset MUST stay [unknown]:\n{ledger}"
+        );
+    }
+
+    #[test]
+    fn s6_digest_backcounts_exact_physical_line_no_and_bounds_full_transcript_reader() {
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript.jsonl");
+        let full_tr = tmp.path().join("transcript_full.jsonl");
+        let cfg = Config::default();
+
+        // Build compact & full transcripts starting with prefix before trusted floor, followed by:
+        // empty line, invalid JSON line, dead line, /advisor control turn, and TWO truncated edit steps!
+        let l1 = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nEarlier clipped turn\n</USER_REQUEST>"}"#;
+        let l2 = ""; // empty physical line!
+        let l3 = "not-valid-json-line"; // invalid physical line!
+        let l4 = r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nDEAD_LINE_PROMPT\n</USER_REQUEST>"}"#;
+        let l5 = r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n/advisor status\n</USER_REQUEST>"}"#;
+        let l6 = r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"ctrl reply"}"#;
+        let l7 = r#"{"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nReal edit turn\n</USER_REQUEST>"}"#;
+        let l8_compact = r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/expanded_one.rs\"","Edits":"\"<truncated>\""}}],"truncated_fields":["tool_calls"]}"#;
+        let l8_full = r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/expanded_one.rs\"","Edits":"[{\"Target\":\"OLD_TOKEN_LINE_8\",\"Replacement\":\"NEW_TOKEN_LINE_8\"}]"}}]}"#;
+        let l9 =
+            r#"{"step_index":5,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#;
+        let l10_compact = r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/expanded_two.rs\"","Edits":"\"<truncated>\""}}],"truncated_fields":["tool_calls"]}"#;
+        let l10_full = r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/expanded_two.rs\"","Edits":"[{\"Target\":\"OLD_TOKEN_LINE_10\",\"Replacement\":\"NEW_TOKEN_LINE_10\"}]"}}]}"#;
+        let l11 =
+            r#"{"step_index":7,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#;
+
+        let compact_lines = [l1, l2, l3, l4, l5, l6, l7, l8_compact, l9, l10_compact, l11];
+        let full_lines = [l1, l2, l3, l4, l5, l6, l7, l8_full, l9, l10_full, l11];
+        let compact_body = format!("{}\n", compact_lines.join("\n"));
+        let full_body = format!("{}\n", full_lines.join("\n"));
+        fs::write(&tr, &compact_body).unwrap();
+        fs::write(&full_tr, &full_body).unwrap();
+
+        let floor_after_l1 = (l1.len() + 1) as u64;
+        let dead_start = (l1.len() + 1 + l2.len() + 1 + l3.len() + 1) as u64;
+        let dead_end = dead_start + (l4.len() + 1) as u64;
+
+        let st = State {
+            human_turn_seq: 2,
+            user_turn_steps: vec![0, 3],
+            trusted_dead_range_floor_offset: floor_after_l1,
+            dead_ranges: vec![ByteRange {
+                start: dead_start,
+                end: dead_end,
+            }],
+            review_cursor: ReviewCursor {
+                byte_offset: compact_body.len() as u64,
+                line_no: compact_lines.len() as u64, // 11 physical lines!
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+        let target = DigestTarget {
+            target_turn_seq: 2,
+            before_offset: compact_body.len() as u64,
+            batch_first_step: Some(8),
+            batch_contains_user_input: false,
+            is_historical_final: false,
+        };
+
+        // 1. Default budget: exact back-counted physical line_no expands BOTH line 8 and line 10!
+        let d_full = build_structured_digest(&tr, &st, target, &[], DIGEST_MAX_BYTES, &cfg);
+        assert!(
+            d_full.text.contains("NEW_TOKEN_LINE_8"),
+            "physical line_no back-count must expand line 8 despite empty/invalid/dead/ctrl lines:\n{}",
+            d_full.text
+        );
+        assert!(d_full.text.contains("NEW_TOKEN_LINE_10"), "{}", d_full.text);
+        assert!(!d_full.text.contains("DEAD_LINE_PROMPT"));
+
+        // 2. Bounded FullReaderBudget (max_expansions = 1): expands line 8, gracefully falls back to
+        //    compact step for line 10 without failing!
+        let d_capped = build_structured_digest_with_budget(
+            &tr,
+            &st,
+            target,
+            &[],
+            DIGEST_MAX_BYTES,
+            &cfg,
+            FullReaderBudget {
+                max_total_read_bytes: 1024 * 1024,
+                max_expansions: 1,
+                max_line_bytes: 64 * 1024,
+            },
+        );
+        assert!(d_capped.text.contains("NEW_TOKEN_LINE_8"));
+        assert!(!d_capped.text.contains("NEW_TOKEN_LINE_10"));
+        assert!(d_capped.text.contains("src/expanded_two.rs [succeeded]"));
     }
 }
