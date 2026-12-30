@@ -989,12 +989,20 @@ exit 1
         "doctor --skip-live-canary failed: {out_doc}\n{err_doc}"
     );
     assert!(
-        out_doc.contains("codex_resume_strict_config_canary"),
-        "expected offline resume canary in doctor output:\n{out_doc}"
+        out_doc
+            .lines()
+            .any(|l| l.contains("[OK  ]") && l.contains("codex_resume_strict_config_canary")),
+        "expected [OK  ] codex_resume_strict_config_canary line in doctor output:\n{out_doc}"
+    );
+    assert!(
+        out_doc
+            .lines()
+            .any(|l| l.contains("[OK  ]") && l.contains("codex_capabilities")),
+        "expected [OK  ] codex_capabilities line in doctor output:\n{out_doc}"
     );
     assert!(data.join("backends/codex-caps.cache.json").is_file());
 
-    // 2. `ctl diag` exports doctor.txt containing `codex_resume_strict_config_canary`
+    // 2. `ctl diag` exports doctor.txt containing `[OK  ] codex_resume_strict_config_canary`
     let conv_id = "conv-diag-resume-canary";
     let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
     let mut st = agy_advisor::state::State {
@@ -1019,8 +1027,13 @@ exit 1
     );
     assert!(ok_diag, "ctl diag failed: {err_diag}");
     let doctor_txt = fs::read_to_string(diag_out.join("doctor.txt")).unwrap();
-    assert!(doctor_txt.contains("codex_resume_strict_config_canary"));
-    assert!(doctor_txt.contains("PASS"));
+    assert!(
+        doctor_txt
+            .lines()
+            .any(|l| l.contains("[OK  ]") && l.contains("codex_resume_strict_config_canary")),
+        "expected [OK  ] codex_resume_strict_config_canary line in doctor.txt:\n{doctor_txt}"
+    );
+    assert!(doctor_txt.contains("— PASS"));
 
     // 3. Broken fake CLI (unknown feature on resume) MUST FAIL `doctor --skip-live-canary`
     fs::write(
@@ -1059,6 +1072,244 @@ exit 1
         !ok_bad,
         "doctor MUST fail when resume canary hits Unknown feature flag:\n{out_bad}"
     );
-    assert!(out_bad.contains("codex_resume_strict_config_canary"));
-    assert!(out_bad.contains("FAIL"));
+    assert!(
+        out_bad
+            .lines()
+            .any(|l| l.contains("[FAIL]") && l.contains("codex_resume_strict_config_canary")),
+        "expected [FAIL] specifically on codex_resume_strict_config_canary line:\n{out_bad}"
+    );
+}
+
+#[test]
+fn ctl_diag_rescrubs_legacy_tool_ref_sensitive_paths_and_rejects_symlinks_and_non_regular_files() {
+    use agy_advisor::state::{State, ToolRef, conversation_dir, persist_state};
+
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(ws.join(".agents")).unwrap();
+    fs::write(data.join("advisor.toml"), "backend = \"script\"\n").unwrap();
+    // Workspace additive redact glob that was added AFTER legacy state.json was persisted!
+    fs::write(
+        ws.join(".agents/advisor.toml"),
+        "redact_path_globs = [\"*custom_billing*\"]\n",
+    )
+    .unwrap();
+
+    let conv_id = "conv-sf11-diag-hardening";
+    let conv_dir = conversation_dir(&data, conv_id);
+    fs::create_dir_all(conv_dir.join("run")).unwrap();
+
+    let mut st = State {
+        conv_id: conv_id.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        reconcile_note: Some("token sk-proj-1111222233334444555566667777 leaked".into()),
+        ..State::default()
+    };
+    // Legacy ToolRef entries with sensitive display_path / summary not yet redacted
+    st.review_cursor.pairing.insert(
+        10,
+        ToolRef {
+            name: "read_file".into(),
+            summary: "cat /repo/.env.production".into(),
+            is_sensitive: false,
+            display_path: Some("/repo/.env.production".into()),
+            line_range: Some("L1-20".into()),
+            ..ToolRef::default()
+        },
+    );
+    st.review_cursor.pairing.insert(
+        11,
+        ToolRef {
+            name: "edit_file".into(),
+            summary: "vault/custom_billing.yaml".into(),
+            is_sensitive: false,
+            display_path: Some("vault/custom_billing.yaml".into()),
+            line_range: Some("L5-15".into()),
+            ..ToolRef::default()
+        },
+    );
+    st.review_cursor.pairing.insert(
+        12,
+        ToolRef {
+            name: "read_file".into(),
+            summary: "leaked/old.pem".into(),
+            is_sensitive: true,
+            display_path: Some("leaked/old.pem".into()),
+            line_range: Some("L1-5".into()),
+            ..ToolRef::default()
+        },
+    );
+    st.review_cursor.pairing.insert(
+        13,
+        ToolRef {
+            name: "read_file".into(),
+            summary: "src/main.rs".into(),
+            is_sensitive: false,
+            display_path: Some("src/main.rs".into()),
+            line_range: Some("L1-50".into()),
+            ..ToolRef::default()
+        },
+    );
+    st.review_cursor
+        .turn_modified_paths
+        .insert("src/main.rs".into());
+    st.review_cursor
+        .turn_modified_paths
+        .insert("vault/custom_billing.yaml".into());
+    st.review_cursor
+        .turn_modified_paths
+        .insert(".env.production".into());
+    persist_state(&conv_dir, &mut st).unwrap();
+
+    let data_str = data.to_str().unwrap();
+
+    // 1. Happy path: structured JSON re-scrubbing redacts sensitive ToolRefs & turn_modified_paths
+    let diag_clean = tmp.path().join("diag_clean");
+    let (ok, _, err) = run_cmd(
+        &[
+            "ctl",
+            "--data-dir",
+            data_str,
+            "--conv",
+            conv_id,
+            "diag",
+            "--out",
+            diag_clean.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(ok, "ctl diag failed on legacy state: {err}");
+
+    let exported_state_raw = fs::read_to_string(diag_clean.join("state.json")).unwrap();
+    assert!(!exported_state_raw.contains(".env.production"));
+    assert!(!exported_state_raw.contains("custom_billing.yaml"));
+    assert!(!exported_state_raw.contains("leaked/old.pem"));
+    assert!(!exported_state_raw.contains("sk-proj-11112222"));
+
+    let exported_json: Value = serde_json::from_str(&exported_state_raw).unwrap();
+    let pairing = exported_json["review_cursor"]["pairing"]
+        .as_object()
+        .unwrap();
+    for k in ["10", "11", "12"] {
+        let tr = pairing[k].as_object().unwrap();
+        assert_eq!(tr["is_sensitive"].as_bool(), Some(true));
+        assert_eq!(tr["summary"].as_str(), Some("[redacted: sensitive path]"));
+        assert!(tr.get("display_path").is_none());
+        assert!(tr.get("line_range").is_none());
+    }
+    let benign = pairing["13"].as_object().unwrap();
+    assert_eq!(benign["is_sensitive"].as_bool(), Some(false));
+    assert_eq!(benign["display_path"].as_str(), Some("src/main.rs"));
+    assert_eq!(benign["summary"].as_str(), Some("src/main.rs"));
+    assert_eq!(benign["line_range"].as_str(), Some("L1-50"));
+
+    let mod_paths: Vec<&str> = exported_json["review_cursor"]["turn_modified_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(mod_paths, vec!["src/main.rs"]);
+
+    // Original state.json on disk must remain untouched (read-only export)
+    let orig_raw = fs::read_to_string(conv_dir.join("state.json")).unwrap();
+    assert!(orig_raw.contains("custom_billing.yaml"));
+
+    // 2. Non-regular file (directory named `guard.json`) MUST be rejected!
+    fs::create_dir_all(conv_dir.join("guard.json")).unwrap();
+    let diag_dir_err = tmp.path().join("diag_dir_err");
+    let (ok_dir, _, err_dir) = run_cmd(
+        &[
+            "ctl",
+            "--data-dir",
+            data_str,
+            "--conv",
+            conv_id,
+            "diag",
+            "--out",
+            diag_dir_err.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(!ok_dir, "ctl diag must reject directory named guard.json");
+    assert!(
+        err_dir.contains("non-regular file"),
+        "expected non-regular file rejection, got: {err_dir}"
+    );
+    fs::remove_dir_all(conv_dir.join("guard.json")).unwrap();
+
+    // 3. Symlinks (top-level log file, run/ file, and run/ directory) MUST all be rejected without reading!
+    #[cfg(unix)]
+    {
+        let outside_secret = tmp.path().join("outside_secret.txt");
+        fs::write(&outside_secret, "OUTSIDE_SECRET_DO_NOT_EXPORT").unwrap();
+
+        // 3a. Symlinked conv_dir/hook.jsonl -> outside_secret.txt
+        let hook_link = conv_dir.join("hook.jsonl");
+        std::os::unix::fs::symlink(&outside_secret, &hook_link).unwrap();
+        let diag_sym1 = tmp.path().join("diag_sym1");
+        let (ok_s1, _, err_s1) = run_cmd(
+            &[
+                "ctl",
+                "--data-dir",
+                data_str,
+                "--conv",
+                conv_id,
+                "diag",
+                "--out",
+                diag_sym1.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(!ok_s1, "ctl diag must reject symlinked hook.jsonl");
+        assert!(err_s1.contains("symlink"), "got: {err_s1}");
+        assert!(!diag_sym1.join("hook.jsonl").exists());
+        fs::remove_file(&hook_link).unwrap();
+
+        // 3b. Symlinked run/000001-1.err.stderr.log -> outside_secret.txt
+        let run_link = conv_dir.join("run/000001-1.err.stderr.log");
+        std::os::unix::fs::symlink(&outside_secret, &run_link).unwrap();
+        let diag_sym2 = tmp.path().join("diag_sym2");
+        let (ok_s2, _, err_s2) = run_cmd(
+            &[
+                "ctl",
+                "--data-dir",
+                data_str,
+                "--conv",
+                conv_id,
+                "diag",
+                "--out",
+                diag_sym2.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(!ok_s2, "ctl diag must reject symlinked run/ file");
+        assert!(err_s2.contains("symlink"), "got: {err_s2}");
+        assert!(!diag_sym2.join("run/000001-1.err.stderr.log").exists());
+        fs::remove_file(&run_link).unwrap();
+
+        // 3c. Symlinked conv_dir/run -> outside_dir
+        let outside_dir = tmp.path().join("outside_run_dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::remove_dir_all(conv_dir.join("run")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, conv_dir.join("run")).unwrap();
+        let diag_sym3 = tmp.path().join("diag_sym3");
+        let (ok_s3, _, err_s3) = run_cmd(
+            &[
+                "ctl",
+                "--data-dir",
+                data_str,
+                "--conv",
+                conv_id,
+                "diag",
+                "--out",
+                diag_sym3.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(!ok_s3, "ctl diag must reject symlinked run/ directory");
+        assert!(err_s3.contains("symlink"), "got: {err_s3}");
+    }
 }

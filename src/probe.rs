@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
-use crate::backend::{AdvisorBackend, HostEnv, ReviewOutcome, ReviewRequest, codex::CodexBackend};
+use crate::backend::{
+    AdvisorBackend, HostEnv, ReviewOutcome, ReviewRequest,
+    codex::{CodexBackend, observed_thread_id_in_run},
+};
 use crate::config::{Config, SessionMode, ensure_private_dir, resolve_data_dir, user_home_dir};
 use crate::safety;
 use crate::state::proc_start_time_secs;
@@ -217,6 +220,16 @@ fn probe_codex_persistent_roundtrip_with_cfg(
                         safety::truncate_utf8(&s.session_id, 32)
                     ));
                 }
+                let obs1 = observed_thread_id_in_run(&conv_dir, &r.run_id).ok_or_else(|| {
+                    "Turn 1 omitted thread.started / observed thread_id in stdout JSONL".to_string()
+                })?;
+                if obs1 != s.session_id {
+                    return Err(format!(
+                        "Turn 1 observed thread_id ({}...) != session handle ({}...)",
+                        safety::truncate_utf8(&obs1, 8),
+                        safety::truncate_utf8(&s.session_id, 8)
+                    ));
+                }
                 let m = r
                     .metrology
                     .as_ref()
@@ -247,15 +260,42 @@ fn probe_codex_persistent_roundtrip_with_cfg(
         on_spawn: &noop_spawn,
     });
 
-    // Always delete temporary thread(s) via `codex delete --force <uuid>` before returning!
-    codex.end_session(&host_env, &sess1);
+    // Always delete temporary thread(s) via `codex delete --force <uuid>` and inspect the actual
+    // result rather than blindly printing `delete --force OK` (SF1).
+    let del1 = codex.end_session_checked(&host_env, &sess1);
 
     match res2 {
         ReviewOutcome::Succeeded(r2) => {
+            let obs2 = match observed_thread_id_in_run(&conv_dir, &r2.run_id) {
+                Some(id) => id,
+                None => {
+                    if let Some(ref s2) = r2.session
+                        && s2.session_id != sess1.session_id
+                    {
+                        let _ = codex.end_session_checked(&host_env, s2);
+                    }
+                    return Err(
+                        "Turn 2 resume omitted thread.started / observed thread_id; cannot verify thread continuity without fallback"
+                            .into(),
+                    );
+                }
+            };
+            if obs2 != sess1.session_id {
+                if let Some(ref s2) = r2.session
+                    && s2.session_id != sess1.session_id
+                {
+                    let _ = codex.end_session_checked(&host_env, s2);
+                }
+                return Err(format!(
+                    "Turn 2 observed unexpected thread_id ({}... != {}...)",
+                    safety::truncate_utf8(&obs2, 8),
+                    safety::truncate_utf8(&sess1.session_id, 8)
+                ));
+            }
             let sess2 = match r2.session {
                 Some(s2) => {
                     if s2.session_id != sess1.session_id {
-                        codex.end_session(&host_env, &s2);
+                        let _ = codex.end_session_checked(&host_env, &s2);
                         return Err(format!(
                             "Turn 2 resumed unexpected thread id ({}... != {}...)",
                             safety::truncate_utf8(&s2.session_id, 8),
@@ -274,6 +314,13 @@ fn probe_codex_persistent_roundtrip_with_cfg(
                 .and_then(|m| m.usage_mode)
                 .map(|u| u.as_str())
                 .unwrap_or("unknown");
+            if let Err(del_err) = del1 {
+                return Err(format!(
+                    "exec ({ms1}ms, usage_mode={mode1}) -> resume ({}ms, usage_mode={usage_mode}) succeeded on thread={}..., but delete --force failed: {del_err}",
+                    r2.elapsed_ms,
+                    safety::truncate_utf8(&sess2.session_id, 8)
+                ));
+            }
             Ok(format!(
                 "exec ({ms1}ms, usage_mode={mode1}) -> resume ({}ms, usage_mode={usage_mode}, cached_tokens={}, input_tokens={}) -> delete --force OK (thread={}...)",
                 r2.elapsed_ms,
@@ -282,10 +329,16 @@ fn probe_codex_persistent_roundtrip_with_cfg(
                 safety::truncate_utf8(&sess2.session_id, 8)
             ))
         }
-        ReviewOutcome::Failed(e) => Err(format!(
-            "Turn 2 resume failed ({:?}): {}",
-            e.kind, e.message
-        )),
+        ReviewOutcome::Failed(e) => {
+            let del_note = match del1 {
+                Ok(()) => String::new(),
+                Err(de) => format!("; cleanup delete --force also failed: {de}"),
+            };
+            Err(format!(
+                "Turn 2 resume failed ({:?}): {}{del_note}",
+                e.kind, e.message
+            ))
+        }
         ReviewOutcome::Preempted { .. } => Err("Turn 2 resume unexpectedly preempted".into()),
     }
 }
@@ -427,5 +480,121 @@ exit 1
             del.contains(tid),
             "expected delete --force for {tid}: {del}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_codex_persistent_roundtrip_rejects_missing_resume_thread_started_and_delete_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let tid = "019b9999-aaaa-7bbb-8ccc-dddddddddddd";
+
+        // Case 1: Turn 2 omits `thread.started` -> MUST FAIL instead of silently falling back to sess1!
+        let fake_omit_tid = tmp.path().join("fake-codex-omit-tid");
+        let script1 = format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex-cli 0.180.0"; exit 0; fi
+if [ "$1" = "features" ]; then echo "memories stable true"; exit 0; fi
+if [ "$1" = "delete" ]; then exit 0; fi
+if [ "$1" = "exec" ]; then
+  is_resume=0
+  out_file=""
+  prev=""
+  for a in "$@"; do
+    if [ "$a" = "resume" ]; then is_resume=1; fi
+    if [ "$prev" = "-o" ]; then out_file="$a"; fi
+    prev="$a"
+  done
+  if [ "$is_resume" = "1" ]; then
+    if echo "$*" | grep -q "{tid}"; then
+      # Deliberately omit thread.started!
+      printf '%s\n' '{{"type":"item.completed","item":{{"id":"m2","type":"agent_message","text":"{{\"retract_ids\":[],\"notes\":[]}}"}}}}'
+      printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":32000,"cached_input_tokens":18000,"output_tokens":400}}}}'
+      if [ -n "$out_file" ]; then printf '%s' '{{"retract_ids":[],"notes":[]}}' > "$out_file"; fi
+      exit 0
+    else
+      echo "Error: thread/resume: no rollout found for thread id" >&2
+      exit 1
+    fi
+  else
+    printf '%s\n' '{{"type":"thread.started","thread_id":"{tid}"}}'
+    printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"{{\"retract_ids\":[],\"notes\":[]}}"}}}}'
+    printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":12000,"cached_input_tokens":1000,"output_tokens":200}}}}'
+    if [ -n "$out_file" ]; then printf '%s' '{{"retract_ids":[],"notes":[]}}' > "$out_file"; fi
+    exit 0
+  fi
+fi
+exit 1
+"#
+        );
+        fs::write(&fake_omit_tid, script1).unwrap();
+        fs::set_permissions(&fake_omit_tid, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg1 = Config::default();
+        cfg1.backends.codex.bin = fake_omit_tid.to_string_lossy().into_owned();
+        let err1 = probe_codex_persistent_roundtrip_with_cfg(&data, cfg1)
+            .expect_err("resume omitting thread.started must fail verification");
+        assert!(
+            err1.contains("omitted thread.started"),
+            "unexpected error: {err1}"
+        );
+
+        // Case 2: `codex delete --force` fails -> MUST report actual delete error (never print delete --force OK!)
+        let fake_del_fail = tmp.path().join("fake-codex-del-fail");
+        let script2 = format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex-cli 0.180.0"; exit 0; fi
+if [ "$1" = "features" ]; then echo "memories stable true"; exit 0; fi
+if [ "$1" = "delete" ]; then
+  echo "database locked while deleting thread" >&2
+  exit 1
+fi
+if [ "$1" = "exec" ]; then
+  is_resume=0
+  out_file=""
+  prev=""
+  for a in "$@"; do
+    if [ "$a" = "resume" ]; then is_resume=1; fi
+    if [ "$prev" = "-o" ]; then out_file="$a"; fi
+    prev="$a"
+  done
+  if [ "$is_resume" = "1" ]; then
+    if echo "$*" | grep -q "{tid}"; then
+      printf '%s\n' '{{"type":"thread.started","thread_id":"{tid}"}}'
+      printf '%s\n' '{{"type":"item.completed","item":{{"id":"m2","type":"agent_message","text":"{{\"retract_ids\":[],\"notes\":[]}}"}}}}'
+      printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":32000,"cached_input_tokens":18000,"output_tokens":400}}}}'
+      if [ -n "$out_file" ]; then printf '%s' '{{"retract_ids":[],"notes":[]}}' > "$out_file"; fi
+      exit 0
+    else
+      echo "Error: thread/resume: no rollout found for thread id" >&2
+      exit 1
+    fi
+  else
+    printf '%s\n' '{{"type":"thread.started","thread_id":"{tid}"}}'
+    printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"{{\"retract_ids\":[],\"notes\":[]}}"}}}}'
+    printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":12000,"cached_input_tokens":1000,"output_tokens":200}}}}'
+    if [ -n "$out_file" ]; then printf '%s' '{{"retract_ids":[],"notes":[]}}' > "$out_file"; fi
+    exit 0
+  fi
+fi
+exit 1
+"#
+        );
+        fs::write(&fake_del_fail, script2).unwrap();
+        fs::set_permissions(&fake_del_fail, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg2 = Config::default();
+        cfg2.backends.codex.bin = fake_del_fail.to_string_lossy().into_owned();
+        let err2 = probe_codex_persistent_roundtrip_with_cfg(&data, cfg2)
+            .expect_err("failing delete --force must be reported as error");
+        assert!(
+            err2.contains("delete --force failed") && err2.contains("database locked"),
+            "unexpected delete error: {err2}"
+        );
+        assert!(!err2.contains("delete --force OK"));
     }
 }

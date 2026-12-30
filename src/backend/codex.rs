@@ -18,7 +18,7 @@ use crate::backend::{
     ReviewUsage, SessionWatermarkUpdate, UsageMode, parse_model_output_text,
 };
 use crate::config::{
-    SessionMode, create_private_file, ensure_private_dir, set_private_file_perms,
+    SessionMode, create_private_file, ensure_private_dir, open_private_rw, set_private_file_perms,
     strip_windows_verbatim_prefix, user_home_dir,
 };
 use crate::obs;
@@ -32,8 +32,10 @@ use crate::state::{
 pub const CODEX_PROFILE_NAME: &str = "agy-advisor";
 pub const CODEX_PROFILE_FILENAME: &str = "agy-advisor.config.toml";
 pub const CODEX_CAPS_CACHE_REL_PATH: &str = "backends/codex-caps.cache.json";
-const CODEX_CAPS_CACHE_VERSION: u32 = 1;
+const CODEX_CAPS_CACHE_LOCK_REL_PATH: &str = "backends/codex-caps.cache.lock";
+const CODEX_CAPS_CACHE_VERSION: u32 = 2;
 const CODEX_CAPS_CACHE_MAX_ENTRIES: usize = 16;
+const CACHE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const DUMMY_RESUME_UUID: &str = "019b1111-2222-7333-8444-555566667777";
 
 const HELPER_CMD_TIMEOUT: Duration = Duration::from_secs(12);
@@ -776,24 +778,42 @@ pub fn parse_codex_semver(raw: &str) -> Option<CodexSemver> {
 pub struct CodexBinaryIdentity {
     pub canonical_bin_path: String,
     pub mtime_secs: u64,
+    pub mtime_nanos: u32,
     pub file_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix_dev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix_ino: Option<u64>,
 }
 
 pub fn codex_binary_identity(bin: &Path) -> CodexBinaryIdentity {
     let canon =
         strip_windows_verbatim_prefix(&fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf()));
     let meta = fs::metadata(&canon).ok();
-    let mtime_secs = meta
+    let modified_dur = meta
         .as_ref()
         .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    let mtime_secs = modified_dur.map(|d| d.as_secs()).unwrap_or(0);
+    let mtime_nanos = modified_dur.map(|d| d.subsec_nanos()).unwrap_or(0);
     let file_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    #[cfg(unix)]
+    let (unix_dev, unix_ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            meta.as_ref().map(|m| m.dev()),
+            meta.as_ref().map(|m| m.ino()),
+        )
+    };
+    #[cfg(not(unix))]
+    let (unix_dev, unix_ino) = (None, None);
     CodexBinaryIdentity {
         canonical_bin_path: canon.to_string_lossy().into_owned(),
         mtime_secs,
+        mtime_nanos,
         file_len,
+        unix_dev,
+        unix_ino,
     }
 }
 
@@ -838,7 +858,12 @@ fn codex_provider_identity_hash(codex_home: &Path) -> String {
 pub struct CodexCapsCacheKey {
     pub canonical_bin_path: String,
     pub mtime_secs: u64,
+    pub mtime_nanos: u32,
     pub file_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix_dev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix_ino: Option<u64>,
     pub codex_home_hash: String,
 }
 
@@ -848,10 +873,59 @@ impl CodexCapsCacheKey {
         Self {
             canonical_bin_path: ident.canonical_bin_path,
             mtime_secs: ident.mtime_secs,
+            mtime_nanos: ident.mtime_nanos,
             file_len: ident.file_len,
+            unix_dev: ident.unix_dev,
+            unix_ino: ident.unix_ino,
             codex_home_hash: codex_home_identity_hash(codex_home),
         }
     }
+}
+
+struct CacheFileLock {
+    file: File,
+}
+
+impl CacheFileLock {
+    fn acquire(lock_path: &Path, timeout: Duration) -> Result<Self, String> {
+        if let Some(parent) = lock_path.parent() {
+            ensure_private_dir(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        let file =
+            open_private_rw(lock_path).map_err(|e| format!("open {}: {e}", lock_path.display()))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "cache lock {} timed out after {}ms",
+                            lock_path.display(),
+                            timeout.as_millis()
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(format!("lock {}: {e}", lock_path.display()));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CacheFileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CapsLoadStatus {
+    Cached,
+    Probed,
+    ProbeFailed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -952,6 +1026,12 @@ fn write_codex_caps_cache_atomic(cache_path: &Path, cache: &CodexCapsCacheFile) 
 
 /// Probe whether `codex exec --strict-config -p agy-advisor resume <dummy-uuid>` accepts
 /// a given set of `-c` overrides in an isolated offline temp `CODEX_HOME`.
+///
+/// Returns:
+/// - `Ok(true)`: CLI accepted the overrides and positively reached session lookup / offline provider.
+/// - `Ok(false)`: CLI definitively rejected the flag/config override under `--strict-config`.
+/// - `Err(reason)`: transient/unverified failure (timeout, crash, empty output, missing profile) —
+///   callers MUST NOT persist this into `codex-caps.cache.json`.
 fn probe_strict_config_c_overrides(
     bin: &Path,
     path_env: &OsString,
@@ -1016,42 +1096,79 @@ fn probe_strict_config_c_overrides(
     }
     let chk =
         evaluate_resume_strict_config_canary(exit_ok, false, false, true, &stdout_txt, &stderr_txt);
-    Ok(chk.ok)
+    if chk.ok {
+        return Ok(true);
+    }
+    let stream = parse_codex_stdout_jsonl_str(&stdout_txt);
+    let stream_err = stream.stream_error.as_deref().unwrap_or("");
+    let lower = format!("{stderr_txt}\n{stream_err}\n{stdout_txt}").to_ascii_lowercase();
+    if find_profile_rejection_pattern(&lower).is_some() {
+        return Err(format!(
+            "strict-config capability probe profile rejected: {}",
+            chk.detail
+        ));
+    }
+    if find_config_override_rejection_pattern(&lower).is_some() {
+        return Ok(false);
+    }
+    Err(format!(
+        "strict-config capability probe unverified: {}",
+        chk.detail
+    ))
+}
+
+fn load_or_probe_codex_caps_with_status(
+    data_dir: &Path,
+    bin: &Path,
+    path_env: &OsString,
+    codex_home: &Path,
+) -> (CodexCliCapabilities, CapsLoadStatus) {
+    let cache_path = data_dir.join(CODEX_CAPS_CACHE_REL_PATH);
+    let key = CodexCapsCacheKey::for_bin_and_home(bin, codex_home);
+
+    let initial_cache = read_codex_caps_cache(&cache_path);
+    if let Some(entry) = initial_cache.entries.iter().find(|e| e.key == key) {
+        return (entry.caps.clone(), CapsLoadStatus::Cached);
+    }
+
+    let probed = match probe_codex_cli_capabilities(bin, path_env, codex_home) {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                CodexCliCapabilities::default(),
+                CapsLoadStatus::ProbeFailed(err),
+            );
+        }
+    };
+
+    // Serialize cache RMW through flock lockfile so concurrent reviewers never clobber entries.
+    let lock_path = data_dir.join(CODEX_CAPS_CACHE_LOCK_REL_PATH);
+    if let Ok(_lock) = CacheFileLock::acquire(&lock_path, CACHE_LOCK_TIMEOUT) {
+        let mut cache_file = read_codex_caps_cache(&cache_path);
+        cache_file.entries.retain(|e| e.key != key);
+        cache_file.entries.push(CodexCapsCacheEntry {
+            key,
+            caps: probed.clone(),
+        });
+        if cache_file.entries.len() > CODEX_CAPS_CACHE_MAX_ENTRIES {
+            let excess = cache_file.entries.len() - CODEX_CAPS_CACHE_MAX_ENTRIES;
+            cache_file.entries.drain(0..excess);
+        }
+        write_codex_caps_cache_atomic(&cache_path, &cache_file);
+    }
+    (probed, CapsLoadStatus::Probed)
 }
 
 /// Probe Codex CLI capabilities for `(bin, codex_home)` once and persist atomically to
-/// `<data_dir>/backends/codex-caps.cache.json`. Falls back safely to baseline capabilities if
-/// probing fails without poisoning the cache. NEVER call from `ctl status`!
+/// `<data_dir>/backends/codex-caps.cache.json`. Falls back safely in-memory to baseline
+/// capabilities if probing fails without poisoning the disk cache. NEVER call from `ctl status`!
 pub fn load_or_probe_codex_caps(
     data_dir: &Path,
     bin: &Path,
     path_env: &OsString,
     codex_home: &Path,
 ) -> CodexCliCapabilities {
-    let cache_path = data_dir.join(CODEX_CAPS_CACHE_REL_PATH);
-    let key = CodexCapsCacheKey::for_bin_and_home(bin, codex_home);
-
-    let mut cache_file = read_codex_caps_cache(&cache_path);
-    if let Some(entry) = cache_file.entries.iter().find(|e| e.key == key) {
-        return entry.caps.clone();
-    }
-
-    let probed = match probe_codex_cli_capabilities(bin, path_env, codex_home) {
-        Ok(c) => c,
-        Err(_) => return CodexCliCapabilities::default(),
-    };
-
-    cache_file.entries.retain(|e| e.key != key);
-    cache_file.entries.push(CodexCapsCacheEntry {
-        key,
-        caps: probed.clone(),
-    });
-    if cache_file.entries.len() > CODEX_CAPS_CACHE_MAX_ENTRIES {
-        let excess = cache_file.entries.len() - CODEX_CAPS_CACHE_MAX_ENTRIES;
-        cache_file.entries.drain(0..excess);
-    }
-    write_codex_caps_cache_atomic(&cache_path, &cache_file);
-    probed
+    load_or_probe_codex_caps_with_status(data_dir, bin, path_env, codex_home).0
 }
 
 fn probe_codex_cli_capabilities(
@@ -1068,52 +1185,59 @@ fn probe_codex_cli_capabilities(
     };
     let semver = parse_codex_semver(&version_raw);
 
-    let features = match run_helper_command_with_env(
+    let (feat_ok, feat_stdout, feat_stderr) = run_helper_command_with_env(
         bin,
         &["features", "list"],
         path_env,
         Some(codex_home),
         HELPER_CMD_TIMEOUT,
-    ) {
-        Ok((true, stdout, _)) => parse_codex_features_list(&stdout),
-        _ => BTreeSet::new(),
-    };
+    )?;
+    if !feat_ok {
+        return Err(format!(
+            "codex features list failed during capability probe: {}",
+            safety::truncate_utf8(&safety::scrub(feat_stderr.trim()), 200)
+        ));
+    }
+    let features = parse_codex_features_list(&feat_stdout);
+    if features.is_empty() {
+        return Err("codex features list returned empty/unparseable output".into());
+    }
 
     let disable_memories = features.contains("memories");
     let disable_multi_agent_v2 = features.contains("multi_agent_v2");
 
     // Probe per-invocation `-c` overrides under `--strict-config`: fast-path combined probe
-    // first (1 subprocess on modern CLIs), falling back to independent probes if combined fails.
-    let (config_memories_overrides, config_include_env_time) = match probe_strict_config_c_overrides(
-        bin,
-        path_env,
-        &[
-            "memories.use_memories=false",
-            "memories.generate_memories=false",
-            "include_environment_context_time=false",
-        ],
-    ) {
-        Ok(true) => (true, true),
-        Ok(false) => {
-            let mem_ok = probe_strict_config_c_overrides(
-                bin,
-                path_env,
-                &[
-                    "memories.use_memories=false",
-                    "memories.generate_memories=false",
-                ],
-            )
-            .unwrap_or(false);
-            let time_ok = probe_strict_config_c_overrides(
-                bin,
-                path_env,
-                &["include_environment_context_time=false"],
-            )
-            .unwrap_or(false);
-            (mem_ok, time_ok)
-        }
-        Err(_) => (false, false),
-    };
+    // first (1 subprocess on modern CLIs), falling back to independent probes only when the
+    // combined probe is definitively rejected by CLI config parsing. Any transient/unverified
+    // error propagates out via `?` so failed/partial probes are NEVER persisted to cache!
+    let (config_memories_overrides, config_include_env_time) =
+        match probe_strict_config_c_overrides(
+            bin,
+            path_env,
+            &[
+                "memories.use_memories=false",
+                "memories.generate_memories=false",
+                "include_environment_context_time=false",
+            ],
+        )? {
+            true => (true, true),
+            false => {
+                let mem_ok = probe_strict_config_c_overrides(
+                    bin,
+                    path_env,
+                    &[
+                        "memories.use_memories=false",
+                        "memories.generate_memories=false",
+                    ],
+                )?;
+                let time_ok = probe_strict_config_c_overrides(
+                    bin,
+                    path_env,
+                    &["include_environment_context_time=false"],
+                )?;
+                (mem_ok, time_ok)
+            }
+        };
 
     Ok(CodexCliCapabilities {
         version_raw,
@@ -1211,10 +1335,38 @@ struct ModelsCache {
     catalog_mtime_ms: u64,
     canonical_bin_path: String,
     bin_mtime_secs: u64,
+    bin_mtime_nanos: u32,
     bin_file_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bin_unix_dev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bin_unix_ino: Option<u64>,
     codex_home_hash: String,
     provider_identity_hash: String,
     models: Vec<ModelInfo>,
+}
+
+impl ModelsCache {
+    fn matches_key(
+        &self,
+        config_mtime: u64,
+        catalog_mtime: u64,
+        bin_ident: &CodexBinaryIdentity,
+        home_hash: &str,
+        provider_hash: &str,
+    ) -> bool {
+        self.config_mtime_ms == config_mtime
+            && self.catalog_mtime_ms == catalog_mtime
+            && self.canonical_bin_path == bin_ident.canonical_bin_path
+            && self.bin_mtime_secs == bin_ident.mtime_secs
+            && self.bin_mtime_nanos == bin_ident.mtime_nanos
+            && self.bin_file_len == bin_ident.file_len
+            && self.bin_unix_dev == bin_ident.unix_dev
+            && self.bin_unix_ino == bin_ident.unix_ino
+            && self.codex_home_hash == home_hash
+            && self.provider_identity_hash == provider_hash
+            && !self.models.is_empty()
+    }
 }
 
 fn parse_codex_debug_models(json_str: &str) -> Result<Vec<ModelInfo>, String> {
@@ -1268,10 +1420,16 @@ fn parse_codex_debug_models(json_str: &str) -> Result<Vec<ModelInfo>, String> {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct RawTurnUsageSnapshot {
-    input_tokens: u64,
-    cached_tokens: u64,
-    output_tokens: u64,
+    input_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
+    output_tokens: Option<u64>,
     usage_anomaly: bool,
+}
+
+impl RawTurnUsageSnapshot {
+    fn has_valid_input(self) -> bool {
+        self.input_tokens.is_some_and(|v| v > 0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1286,6 +1444,7 @@ struct CodexStreamMetrology {
 #[derive(Debug, Default)]
 struct StdoutStreamSummary {
     thread_id: Option<String>,
+    raw_usage: RawTurnUsageSnapshot,
     usage: ReviewUsage,
     usage_anomaly: bool,
     tool_waves: u32,
@@ -1356,8 +1515,10 @@ fn parse_codex_stdout_jsonl_str(text: &str) -> StdoutStreamSummary {
                 }
             }
             "turn.started" => {
-                // Close any completion-only fallback wave and account for orphaned active tools
-                // from an interrupted prior turn so they cannot leak into the new turn.
+                // Close any completion-only fallback wave, reset per-turn completed ID dedup scope
+                // (SF3: synthetic/multi-turn traces reusing item IDs across turns must not be
+                // falsely deduplicated), and account for orphaned active tools from an interrupted
+                // prior turn so they cannot leak into the new turn.
                 let orphaned = named_active.len().saturating_add(anon_in_flight);
                 if orphaned > 0 {
                     sum.unmatched_events = sum
@@ -1366,24 +1527,40 @@ fn parse_codex_stdout_jsonl_str(text: &str) -> StdoutStreamSummary {
                     named_active.clear();
                     anon_in_flight = 0;
                 }
+                completed_ids.clear();
                 unmatched_wave_open = false;
             }
             "turn.completed" => {
                 // Replace the usage snapshot atomically per turn.completed event (zero partial
-                // field carry-over from an earlier turn.completed).
+                // field carry-over from an earlier turn.completed) and preserve Option<u64>
+                // presence so missing fields NEVER fabricate 0 and overwrite raw_cum_* (MF2).
                 raw_usage = if let Some(u) = v.get("usage").and_then(|x| x.as_object()) {
-                    let input_tokens = u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-                    let raw_cached = u
-                        .get("cached_input_tokens")
-                        .and_then(|x| x.as_u64())
-                        .unwrap_or(0);
-                    let output_tokens =
-                        u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-                    let (cached_tokens, usage_anomaly) = if raw_cached > input_tokens {
-                        (input_tokens, true)
-                    } else {
-                        (raw_cached, false)
+                    let parse_opt_u64 = |key: &str| -> (Option<u64>, bool) {
+                        match u.get(key) {
+                            None | Some(Value::Null) => (None, false),
+                            Some(val) => match val.as_u64() {
+                                Some(n) => (Some(n), false),
+                                None => (None, true),
+                            },
+                        }
                     };
+                    let (input_tokens, in_bad) = parse_opt_u64("input_tokens");
+                    let (raw_cached, cached_bad) = parse_opt_u64("cached_input_tokens");
+                    let (output_tokens, out_bad) = parse_opt_u64("output_tokens");
+                    let mut usage_anomaly = in_bad || cached_bad || out_bad;
+                    let cached_tokens = match (input_tokens, raw_cached) {
+                        (Some(inp), Some(c)) if c > inp => {
+                            usage_anomaly = true;
+                            Some(inp)
+                        }
+                        (_, c) => c,
+                    };
+                    if !input_tokens.is_some_and(|n| n > 0)
+                        && (output_tokens.is_some_and(|n| n > 0)
+                            || cached_tokens.is_some_and(|n| n > 0))
+                    {
+                        usage_anomaly = true;
+                    }
                     RawTurnUsageSnapshot {
                         input_tokens,
                         cached_tokens,
@@ -1497,9 +1674,16 @@ fn parse_codex_stdout_jsonl_str(text: &str) -> StdoutStreamSummary {
             .saturating_add(trailing_orphans.min(u32::MAX as usize) as u32);
     }
 
-    sum.usage.input_tokens = raw_usage.input_tokens;
-    sum.usage.cached_tokens = raw_usage.cached_tokens;
-    sum.usage.output_tokens = raw_usage.output_tokens;
+    sum.raw_usage = raw_usage;
+    if raw_usage.has_valid_input() {
+        sum.usage.input_tokens = raw_usage.input_tokens.unwrap_or(0);
+        sum.usage.cached_tokens = raw_usage.cached_tokens.unwrap_or(0);
+        sum.usage.output_tokens = raw_usage.output_tokens.unwrap_or(0);
+    } else {
+        sum.usage.input_tokens = 0;
+        sum.usage.cached_tokens = 0;
+        sum.usage.output_tokens = 0;
+    }
     sum.usage_anomaly = raw_usage.usage_anomaly;
     sum
 }
@@ -1509,6 +1693,22 @@ fn parse_codex_stdout_jsonl(path: &Path) -> StdoutStreamSummary {
         return StdoutStreamSummary::default();
     };
     parse_codex_stdout_jsonl_str(&text)
+}
+
+/// Inspect the actual `thread.started` thread ID emitted in `{conv_dir}/run/{run_id}.stdout.jsonl`
+/// (or `.err.stdout.jsonl` if archived as fault), returning `None` if no `thread.started` event
+/// was observed on the wire (never falling back to any prior session ID).
+pub fn observed_thread_id_in_run(conv_dir: &Path, run_id: &str) -> Option<String> {
+    let run_dir = conv_dir.join("run");
+    let normal = run_dir.join(format!("{run_id}.stdout.jsonl"));
+    if normal.is_file() {
+        return parse_codex_stdout_jsonl(&normal).thread_id;
+    }
+    let fault = run_dir.join(format!("{run_id}.err.stdout.jsonl"));
+    if fault.is_file() {
+        return parse_codex_stdout_jsonl(&fault).thread_id;
+    }
+    None
 }
 
 fn classify_codex_error(msg: &str) -> ReviewErrorKind {
@@ -1550,22 +1750,25 @@ fn compute_codex_turn_usage_and_session(
     prev_session: Option<SessionHandle>,
     resumed_tid: Option<&str>,
     observed_tid: Option<String>,
-    raw_usage: ReviewUsage,
+    raw_usage: RawTurnUsageSnapshot,
+    readonly_tools: u32,
     stream_meta: CodexStreamMetrology,
     model: Option<String>,
     effort: Option<String>,
 ) -> CodexTurnAccounting {
     let api_turns_est = stream_meta.api_turns_est.max(1);
-    let mut usage_anomaly = stream_meta.usage_anomaly;
-    let raw_input = raw_usage.input_tokens;
-    let raw_output = raw_usage.output_tokens;
-    let raw_cached = if raw_usage.cached_tokens > raw_input {
-        usage_anomaly = true;
-        raw_input
-    } else {
-        raw_usage.cached_tokens
-    };
-    let usage_present = raw_input > 0 || raw_output > 0;
+    let mut usage_anomaly = stream_meta.usage_anomaly || raw_usage.usage_anomaly;
+    let usage_present = raw_usage.has_valid_input();
+    let raw_input = raw_usage.input_tokens.unwrap_or(0);
+    let raw_cached_opt = raw_usage.cached_tokens.map(|c| {
+        if usage_present && c > raw_input {
+            usage_anomaly = true;
+            raw_input
+        } else {
+            c
+        }
+    });
+    let raw_output_opt = raw_usage.output_tokens;
 
     let thread_changed =
         resumed_tid.is_some_and(|rtid| observed_tid.as_deref().is_some_and(|o| o != rtid));
@@ -1596,13 +1799,19 @@ fn compute_codex_turn_usage_and_session(
             let prev = matched_prev.expect("CumulativeDelta requires matched_prev");
             (
                 raw_input.saturating_sub(prev.raw_cum_input_tokens),
-                raw_cached.saturating_sub(prev.raw_cum_cached_tokens),
-                raw_output.saturating_sub(prev.raw_cum_output_tokens),
+                raw_cached_opt
+                    .map(|c| c.saturating_sub(prev.raw_cum_cached_tokens))
+                    .unwrap_or(0),
+                raw_output_opt
+                    .map(|o| o.saturating_sub(prev.raw_cum_output_tokens))
+                    .unwrap_or(0),
             )
         }
-        UsageMode::NewThread | UsageMode::CounterReset | UsageMode::ThreadChanged => {
-            (raw_input, raw_cached, raw_output)
-        }
+        UsageMode::NewThread | UsageMode::CounterReset | UsageMode::ThreadChanged => (
+            raw_input,
+            raw_cached_opt.unwrap_or(0),
+            raw_output_opt.unwrap_or(0),
+        ),
     };
 
     if delta_cached > delta_in {
@@ -1623,9 +1832,8 @@ fn compute_codex_turn_usage_and_session(
     // Estimate single-call context occupancy using observed API roundtrips (`api_turns_est >= 1`),
     // bounded by tool calls, and spanning any prior missing-usage gap turns when cumulative usage
     // resumes across multiple reviews.
-    let cur_turn_divisor =
-        (api_turns_est as u64).min((raw_usage.readonly_tools as u64).saturating_add(1));
-    let max_effective_divisor = (raw_usage.readonly_tools as u64)
+    let cur_turn_divisor = (api_turns_est as u64).min((readonly_tools as u64).saturating_add(1));
+    let max_effective_divisor = (readonly_tools as u64)
         .saturating_add(gap_tools as u64)
         .saturating_add(1)
         .saturating_add(gap_reviews as u64);
@@ -1639,7 +1847,7 @@ fn compute_codex_turn_usage_and_session(
         input_tokens: delta_in,
         cached_tokens: delta_cached,
         output_tokens: delta_out,
-        readonly_tools: raw_usage.readonly_tools,
+        readonly_tools,
     };
 
     let next_session = if session_mode == SessionMode::Ephemeral {
@@ -1673,8 +1881,16 @@ fn compute_codex_turn_usage_and_session(
             if usage_present {
                 h.last_input_tokens = est_context_tokens;
                 h.raw_cum_input_tokens = raw_input;
-                h.raw_cum_cached_tokens = raw_cached;
-                h.raw_cum_output_tokens = raw_output;
+                h.raw_cum_cached_tokens = match (usage_mode, raw_cached_opt) {
+                    (_, Some(c)) => c,
+                    (UsageMode::CumulativeDelta, None) => h.raw_cum_cached_tokens,
+                    (_, None) => 0,
+                };
+                h.raw_cum_output_tokens = match (usage_mode, raw_output_opt) {
+                    (_, Some(o)) => o,
+                    (UsageMode::CumulativeDelta, None) => h.raw_cum_output_tokens,
+                    (_, None) => 0,
+                };
                 h.usage_gap_turns = 0;
                 h.usage_gap_reviews = 0;
                 h.usage_gap_tools = 0;
@@ -1683,7 +1899,7 @@ fn compute_codex_turn_usage_and_session(
                     .usage_gap_turns
                     .saturating_add(cur_turn_divisor.min(u32::MAX as u64) as u32);
                 h.usage_gap_reviews = h.usage_gap_reviews.saturating_add(1);
-                h.usage_gap_tools = h.usage_gap_tools.saturating_add(raw_usage.readonly_tools);
+                h.usage_gap_tools = h.usage_gap_tools.saturating_add(readonly_tools);
             }
             h
         })
@@ -1719,13 +1935,12 @@ fn build_failed_stream_telemetry(
     resumed_tid: Option<&str>,
     stream: &StdoutStreamSummary,
 ) -> (Option<ReviewMetrology>, Option<SessionWatermarkUpdate>) {
-    let raw_input = stream.usage.input_tokens;
-    let raw_output = stream.usage.output_tokens;
-    let raw_cached = stream.usage.cached_tokens.min(raw_input);
-    let usage_present = raw_input > 0 || raw_output > 0;
+    let usage_present = stream.raw_usage.has_valid_input();
+    let raw_input = stream.raw_usage.input_tokens.unwrap_or(0);
+    let usage_anomaly = stream.usage_anomaly || stream.raw_usage.usage_anomaly;
     let has_activity = stream.has_model_or_tool_activity();
 
-    if !usage_present && !has_activity && stream.unmatched_events == 0 {
+    if !usage_present && !has_activity && stream.unmatched_events == 0 && !usage_anomaly {
         return (None, None);
     }
 
@@ -1759,11 +1974,20 @@ fn build_failed_stream_telemetry(
     let watermark = matched_prev.and_then(|prev| {
         if usage_present {
             (raw_input >= prev.raw_cum_input_tokens).then(|| {
+                let next_cached = stream
+                    .raw_usage
+                    .cached_tokens
+                    .map(|c| c.min(raw_input))
+                    .unwrap_or(prev.raw_cum_cached_tokens);
+                let next_output = stream
+                    .raw_usage
+                    .output_tokens
+                    .unwrap_or(prev.raw_cum_output_tokens);
                 SessionWatermarkUpdate::AdvanceRawCumulative {
                     session_id: prev.session_id.clone(),
                     raw_cum_input_tokens: raw_input,
-                    raw_cum_cached_tokens: raw_cached,
-                    raw_cum_output_tokens: raw_output,
+                    raw_cum_cached_tokens: next_cached,
+                    raw_cum_output_tokens: next_output,
                 }
             })
         } else if has_activity {
@@ -1785,7 +2009,7 @@ fn build_failed_stream_telemetry(
         unmatched_events: Some(stream.unmatched_events),
         usage_mode: Some(usage_mode),
         usage_gap: Some(!usage_present),
-        usage_anomaly: stream.usage_anomaly.then_some(true),
+        usage_anomaly: usage_anomaly.then_some(true),
         est_context_tokens: None,
         effective_token_limit: None,
         session_reviews: None,
@@ -2020,14 +2244,13 @@ impl AdvisorBackend for CodexBackend {
         let cache_path = env_ctx.data_dir.join("backends/codex/models.cache.json");
         if let Ok(text) = fs::read_to_string(&cache_path)
             && let Ok(cached) = serde_json::from_str::<ModelsCache>(&text)
-            && cached.config_mtime_ms == config_mtime
-            && cached.catalog_mtime_ms == catalog_mtime
-            && cached.canonical_bin_path == bin_ident.canonical_bin_path
-            && cached.bin_mtime_secs == bin_ident.mtime_secs
-            && cached.bin_file_len == bin_ident.file_len
-            && cached.codex_home_hash == home_hash
-            && cached.provider_identity_hash == provider_hash
-            && !cached.models.is_empty()
+            && cached.matches_key(
+                config_mtime,
+                catalog_mtime,
+                &bin_ident,
+                &home_hash,
+                &provider_hash,
+            )
         {
             return cached.models;
         }
@@ -2068,14 +2291,13 @@ impl AdvisorBackend for CodexBackend {
         let cache_path = cache_dir.join("models.cache.json");
         if let Ok(text) = fs::read_to_string(&cache_path)
             && let Ok(cached) = serde_json::from_str::<ModelsCache>(&text)
-            && cached.config_mtime_ms == config_mtime
-            && cached.catalog_mtime_ms == catalog_mtime
-            && cached.canonical_bin_path == bin_ident.canonical_bin_path
-            && cached.bin_mtime_secs == bin_ident.mtime_secs
-            && cached.bin_file_len == bin_ident.file_len
-            && cached.codex_home_hash == home_hash
-            && cached.provider_identity_hash == provider_hash
-            && !cached.models.is_empty()
+            && cached.matches_key(
+                config_mtime,
+                catalog_mtime,
+                &bin_ident,
+                &home_hash,
+                &provider_hash,
+            )
         {
             return Ok(cached.models);
         }
@@ -2090,19 +2312,29 @@ impl AdvisorBackend for CodexBackend {
         }
         let models = parse_codex_debug_models(&stdout)?;
 
-        if ensure_private_dir(&cache_dir).is_ok() {
+        let lock_path = cache_dir.join("models.cache.lock");
+        if ensure_private_dir(&cache_dir).is_ok()
+            && let Ok(_lock) = CacheFileLock::acquire(&lock_path, CACHE_LOCK_TIMEOUT)
+        {
             let cache = ModelsCache {
                 config_mtime_ms: config_mtime,
                 catalog_mtime_ms: catalog_mtime,
                 canonical_bin_path: bin_ident.canonical_bin_path,
                 bin_mtime_secs: bin_ident.mtime_secs,
+                bin_mtime_nanos: bin_ident.mtime_nanos,
                 bin_file_len: bin_ident.file_len,
+                bin_unix_dev: bin_ident.unix_dev,
+                bin_unix_ino: bin_ident.unix_ino,
                 codex_home_hash: home_hash,
                 provider_identity_hash: provider_hash,
                 models: models.clone(),
             };
             if let Ok(bytes) = serde_json::to_vec_pretty(&cache) {
-                let tmp = cache_dir.join(format!(".models.cache.tmp.{}", std::process::id()));
+                let tmp = cache_dir.join(format!(
+                    ".models.cache.tmp.{}-{}",
+                    std::process::id(),
+                    Uuid::new_v4().simple()
+                ));
                 let wrote_ok = create_private_file(&tmp)
                     .and_then(|mut f| {
                         f.write_all(&bytes)?;
@@ -2112,6 +2344,8 @@ impl AdvisorBackend for CodexBackend {
                 // File handle is closed BEFORE rename (Windows ERROR_SHARING_VIOLATION safe)
                 if wrote_ok {
                     let _ = fs::rename(&tmp, &cache_path);
+                } else {
+                    let _ = fs::remove_file(&tmp);
                 }
             }
         }
@@ -2351,8 +2585,10 @@ impl AdvisorBackend for CodexBackend {
                     }
                     if Instant::now() >= deadline {
                         tree_guard.terminate_and_wait(&mut child, proc_ref);
-                        obs::mark_run_as_fault(&run_dir, &run_prefix);
+                        // MF1: parse stdout BEFORE `mark_run_as_fault` renames `{prefix}.stdout.jsonl`
+                        // into `{prefix}.err.stdout.jsonl` so timeout telemetry & watermarks read the real stream!
                         let partial_stream = parse_codex_stdout_jsonl(&stdout_path);
+                        obs::mark_run_as_fault(&run_dir, &run_prefix);
                         let (metrology, session_watermark) = build_failed_stream_telemetry(
                             session_mode,
                             req.session.as_ref(),
@@ -2372,13 +2608,22 @@ impl AdvisorBackend for CodexBackend {
                 }
                 Err(e) => {
                     tree_guard.terminate_and_wait(&mut child, proc_ref);
+                    let partial_stream = parse_codex_stdout_jsonl(&stdout_path);
                     obs::mark_run_as_fault(&run_dir, &run_prefix);
-                    return ReviewOutcome::Failed(ReviewError::new(
-                        run_prefix,
-                        ReviewErrorKind::ProcessFailed,
-                        format!("wait codex: {e}"),
-                        t0.elapsed().as_millis() as u64,
-                    ));
+                    let (metrology, session_watermark) = build_failed_stream_telemetry(
+                        session_mode,
+                        req.session.as_ref(),
+                        resume_uuid,
+                        &partial_stream,
+                    );
+                    return ReviewOutcome::Failed(ReviewError {
+                        run_id: run_prefix,
+                        kind: ReviewErrorKind::ProcessFailed,
+                        message: format!("wait codex: {e}"),
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        metrology,
+                        session_watermark,
+                    });
                 }
             }
         };
@@ -2493,7 +2738,8 @@ impl AdvisorBackend for CodexBackend {
             req.session,
             resumed_tid_owned.as_deref(),
             stream.thread_id,
-            stream.usage,
+            stream.raw_usage,
+            stream.usage.readonly_tools,
             stream_meta,
             req.model,
             req.effort,
@@ -2587,7 +2833,42 @@ impl AdvisorBackend for CodexBackend {
 
         // Offline resume `--strict-config` + feature + MCP canary: ALWAYS runs (even with
         // `--skip-live-canary` and `ctl diag`), reusing production `build_codex_exec_args_with_caps`!
-        let cli_caps = load_or_probe_codex_caps(&env_ctx.data_dir, &bin, &path_env, &codex_home);
+        let (cli_caps, caps_status) =
+            load_or_probe_codex_caps_with_status(&env_ctx.data_dir, &bin, &path_env, &codex_home);
+        match caps_status {
+            CapsLoadStatus::Cached => checks.push(DoctorCheck {
+                name: "codex_capabilities".into(),
+                ok: true,
+                detail: format!(
+                    "cached ({}; disable_memories={}, disable_multi_agent_v2={}, config_memories_overrides={}, config_include_env_time={})",
+                    cli_caps.version_raw,
+                    cli_caps.disable_memories,
+                    cli_caps.disable_multi_agent_v2,
+                    cli_caps.config_memories_overrides,
+                    cli_caps.config_include_env_time
+                ),
+            }),
+            CapsLoadStatus::Probed => checks.push(DoctorCheck {
+                name: "codex_capabilities".into(),
+                ok: true,
+                detail: format!(
+                    "probed ({}; disable_memories={}, disable_multi_agent_v2={}, config_memories_overrides={}, config_include_env_time={})",
+                    cli_caps.version_raw,
+                    cli_caps.disable_memories,
+                    cli_caps.disable_multi_agent_v2,
+                    cli_caps.config_memories_overrides,
+                    cli_caps.config_include_env_time
+                ),
+            }),
+            CapsLoadStatus::ProbeFailed(ref err) => checks.push(DoctorCheck {
+                name: "codex_capabilities".into(),
+                ok: false,
+                detail: format!(
+                    "probe failed (in-memory baseline fallback, cache not written): {}",
+                    safety::truncate_utf8(&safety::scrub(err), 200)
+                ),
+            }),
+        }
         checks.push(run_codex_resume_strict_config_canary(
             env_ctx, &bin, &path_env, &cli_caps,
         ));
@@ -2855,10 +3136,49 @@ fn run_isolated_codex_exec(
     Ok((exit_ok, timed_out, stdout_txt, stderr_txt))
 }
 
-/// Pure, unit-testable verdict for `codex_resume_strict_config_canary` (S10):
+fn find_profile_rejection_pattern(lower: &str) -> Option<&'static str> {
+    [
+        "profile not found",
+        "unknown profile",
+        "missing profile",
+        "no such profile",
+    ]
+    .into_iter()
+    .find(|pat| lower.contains(pat))
+}
+
+fn find_config_override_rejection_pattern(lower: &str) -> Option<&'static str> {
+    [
+        "error loading config.toml",
+        "unknown configuration field",
+        "failed to parse config",
+        "invalid config",
+        "unexpected argument",
+        "invalid value",
+    ]
+    .into_iter()
+    .find(|pat| lower.contains(pat))
+}
+
+fn find_cli_flag_or_config_rejection_pattern(lower: &str) -> Option<&'static str> {
+    find_config_override_rejection_pattern(lower).or_else(|| {
+        [
+            "unknown feature",
+            "unrecognized subcommand",
+            "invalid uuid",
+            "invalid session id",
+            "invalid thread id",
+        ]
+        .into_iter()
+        .find(|pat| lower.contains(pat))
+    })
+}
+
+/// Pure, unit-testable verdict for `codex_resume_strict_config_canary` (S10 / SF1):
 /// inspects exit status, stdout JSONL `error`/`turn.failed` events, stderr, profile presence, and
-/// MCP sentinel, requiring a POSITIVE post-config reachability assertion so unknown features,
-/// config errors, missing profiles, or empty-stderr crashes can NEVER pass as false positives!
+/// MCP sentinel, requiring a POSITIVE post-config reachability assertion (specific session-lookup
+/// miss or offline `127.0.0.1:9` connection refusal, never generic uncorroborated substrings) so
+/// unknown features, config errors, missing profiles, or empty-stderr crashes can NEVER pass!
 pub fn evaluate_resume_strict_config_canary(
     exit_ok: bool,
     timed_out: bool,
@@ -2895,42 +3215,25 @@ pub fn evaluate_resume_strict_config_canary(
     let combined = format!("{stderr_txt}\n{stream_err}\n{stdout_jsonl}");
     let lower = combined.to_ascii_lowercase();
 
-    let rejection_patterns = [
-        "unknown feature",
-        "error loading config.toml",
-        "unknown configuration field",
-        "failed to parse config",
-        "invalid config",
-        "profile not found",
-        "unknown profile",
-        "missing profile",
-        "no such profile",
-        "unexpected argument",
-        "unrecognized subcommand",
-        "invalid value",
-        "invalid uuid",
-        "invalid session id",
-        "invalid thread id",
-    ];
-    for pat in rejection_patterns {
-        if lower.contains(pat) {
-            let excerpt_src = if !stderr_txt.trim().is_empty() {
-                stderr_txt.trim()
-            } else if !stream_err.is_empty() {
-                stream_err
-            } else {
-                stdout_jsonl.trim()
-            };
-            let scrubbed = safety::scrub(excerpt_src);
-            return DoctorCheck {
-                name,
-                ok: false,
-                detail: format!(
-                    "FAILURE: resume args/config rejected ({pat}): {}",
-                    safety::truncate_utf8(&scrubbed, 220)
-                ),
-            };
-        }
+    if let Some(pat) = find_cli_flag_or_config_rejection_pattern(&lower)
+        .or_else(|| find_profile_rejection_pattern(&lower))
+    {
+        let excerpt_src = if !stderr_txt.trim().is_empty() {
+            stderr_txt.trim()
+        } else if !stream_err.is_empty() {
+            stream_err
+        } else {
+            stdout_jsonl.trim()
+        };
+        let scrubbed = safety::scrub(excerpt_src);
+        return DoctorCheck {
+            name,
+            ok: false,
+            detail: format!(
+                "FAILURE: resume args/config rejected ({pat}): {}",
+                safety::truncate_utf8(&scrubbed, 220)
+            ),
+        };
     }
 
     if !exit_ok && stderr_txt.trim().is_empty() && stdout_jsonl.trim().is_empty() {
@@ -2941,20 +3244,25 @@ pub fn evaluate_resume_strict_config_canary(
         };
     }
 
-    let reached_session_or_provider = lower.contains("no rollout found")
-        || lower.contains("thread/resume")
+    // SF1: require specific session-lookup miss OR explicit offline canary (`127.0.0.1:9`)
+    // connection failure — never pass on uncorroborated generic substrings like `"rollout"`,
+    // `"failed to connect"`, `"error sending request"`, or bare `"connection refused"`.
+    let reached_session_lookup = lower.contains("no rollout found")
         || lower.contains("thread not found")
         || lower.contains("session not found")
         || lower.contains("no such thread")
         || lower.contains("no recorded session")
         || lower.contains("conversation not found")
-        || lower.contains("rollout")
-        || lower.contains("connection refused")
-        || lower.contains("127.0.0.1:9")
-        || lower.contains("failed to connect")
-        || lower.contains("error sending request");
+        || (lower.contains("thread/resume") && lower.contains(DUMMY_RESUME_UUID));
 
-    if reached_session_or_provider {
+    let reached_offline_provider = lower.contains("127.0.0.1:9")
+        && (lower.contains("connection refused")
+            || lower.contains("failed to connect")
+            || lower.contains("error sending request")
+            || lower.contains("tcp connect error")
+            || lower.contains("connect error"));
+
+    if reached_session_lookup || reached_offline_provider {
         return DoctorCheck {
             name,
             ok: true,
@@ -2964,7 +3272,10 @@ pub fn evaluate_resume_strict_config_canary(
         };
     }
 
-    if exit_ok && (stream.thread_id.is_some() || stream.last_agent_message.is_some()) {
+    if exit_ok
+        && stream.stream_error.is_none()
+        && stream.thread_id.as_deref() == Some(DUMMY_RESUME_UUID)
+    {
         return DoctorCheck {
             name,
             ok: true,
@@ -3750,6 +4061,15 @@ mod tests {
         assert!(collect_all_mcp_keys_to_disable(&broken_home, &ws).is_err());
     }
 
+    fn raw_usage_snap(input: u64, cached: u64, output: u64) -> RawTurnUsageSnapshot {
+        RawTurnUsageSnapshot {
+            input_tokens: (input > 0).then_some(input),
+            cached_tokens: (input > 0 || cached > 0).then_some(cached),
+            output_tokens: (input > 0 || output > 0).then_some(output),
+            usage_anomaly: false,
+        }
+    }
+
     #[test]
     fn codex_cumulative_usage_computes_exact_per_turn_deltas_and_context_occupancy() {
         let tid = "019b0000-0000-7000-8000-000000000001";
@@ -3765,12 +4085,8 @@ mod tests {
             None,
             None,
             Some(tid.into()),
-            ReviewUsage {
-                input_tokens: 18_711,
-                cached_tokens: 768,
-                output_tokens: 1_127,
-                readonly_tools: 0,
-            },
+            raw_usage_snap(18_711, 768, 1_127),
+            0,
             meta_turns(1, 0),
             Some("acme/model-x".into()),
             Some("high".into()),
@@ -3791,12 +4107,8 @@ mod tests {
             Some(s1),
             Some(tid),
             Some(tid.into()),
-            ReviewUsage {
-                input_tokens: 40_035,
-                cached_tokens: 19_456,
-                output_tokens: 1_838,
-                readonly_tools: 0,
-            },
+            raw_usage_snap(40_035, 19_456, 1_838),
+            0,
             meta_turns(1, 0),
             Some("acme/model-x".into()),
             Some("high".into()),
@@ -3817,12 +4129,8 @@ mod tests {
             Some(s2),
             Some(tid),
             Some(tid.into()),
-            ReviewUsage {
-                input_tokens: 86_671,
-                cached_tokens: 60_000,
-                output_tokens: 3_000,
-                readonly_tools: 2,
-            },
+            raw_usage_snap(86_671, 60_000, 3_000),
+            2,
             meta_turns(2, 1),
             Some("acme/model-x".into()),
             Some("high".into()),
@@ -3839,7 +4147,8 @@ mod tests {
             Some(s3),
             Some(tid),
             Some(tid.into()),
-            ReviewUsage::default(),
+            RawTurnUsageSnapshot::default(),
+            0,
             meta_turns(1, 0),
             Some("acme/model-x".into()),
             Some("high".into()),
@@ -3863,12 +4172,8 @@ mod tests {
             Some(s4),
             Some(tid),
             Some(tid.into()),
-            ReviewUsage {
-                input_tokens: 156_671,
-                cached_tokens: 110_000,
-                output_tokens: 4_500,
-                readonly_tools: 0,
-            },
+            raw_usage_snap(156_671, 110_000, 4_500),
+            0,
             meta_turns(1, 0),
             Some("acme/model-x".into()),
             Some("high".into()),
@@ -3892,12 +4197,8 @@ mod tests {
             Some(s5),
             Some(tid),
             Some(tid.into()),
-            ReviewUsage {
-                input_tokens: 196_671,
-                cached_tokens: 145_000,
-                output_tokens: 5_200,
-                readonly_tools: 0,
-            },
+            raw_usage_snap(196_671, 145_000, 5_200),
+            0,
             meta_turns(1, 0),
             Some("acme/model-x".into()),
             Some("high".into()),
@@ -4082,12 +4383,8 @@ mod tests {
             None,
             None,
             Some(tid_a.into()),
-            ReviewUsage {
-                input_tokens: 10_000,
-                cached_tokens: 12_500,
-                output_tokens: 200,
-                readonly_tools: 0,
-            },
+            raw_usage_snap(10_000, 12_500, 200),
+            0,
             meta(1, 0),
             None,
             None,
@@ -4105,12 +4402,8 @@ mod tests {
             Some(s_a.clone()),
             Some(tid_a),
             Some(tid_a.into()),
-            ReviewUsage {
-                input_tokens: 6_000,
-                cached_tokens: 2_000,
-                output_tokens: 150,
-                readonly_tools: 0,
-            },
+            raw_usage_snap(6_000, 2_000, 150),
+            0,
             meta(1, 0),
             None,
             None,
@@ -4129,12 +4422,8 @@ mod tests {
             Some(s_a.clone()),
             Some(tid_a),
             Some(tid_b.into()),
-            ReviewUsage {
-                input_tokens: 14_000,
-                cached_tokens: 1_000,
-                output_tokens: 300,
-                readonly_tools: 0,
-            },
+            raw_usage_snap(14_000, 1_000, 300),
+            0,
             meta(1, 0),
             None,
             None,
@@ -4155,12 +4444,8 @@ mod tests {
             Some(s_b),
             Some(tid_b),
             Some(tid_b.into()),
-            ReviewUsage {
-                input_tokens: 0,
-                cached_tokens: 0,
-                output_tokens: 0,
-                readonly_tools: 2,
-            },
+            RawTurnUsageSnapshot::default(),
+            2,
             meta(3, 2),
             None,
             None,
@@ -4176,12 +4461,8 @@ mod tests {
             Some(s_gap),
             Some(tid_b),
             Some(tid_b.into()),
-            ReviewUsage {
-                input_tokens: 164_000,
-                cached_tokens: 120_000,
-                output_tokens: 2_300,
-                readonly_tools: 1,
-            },
+            raw_usage_snap(164_000, 120_000, 2_300),
+            1,
             meta(2, 1),
             None,
             None,
@@ -4832,6 +5113,660 @@ mod tests {
         let bad_zero =
             evaluate_resume_strict_config_canary(true, false, false, true, "not codex jsonl", "");
         assert!(!bad_zero.ok);
+
+        // SF1 Negative 10: uncorroborated generic substrings MUST NOT produce false positives!
+        for generic_err in [
+            "Error: failed to read rollout directory permissions",
+            "Error: failed to connect to local daemon",
+            "Error: error sending request to https://api.example.com/v1",
+            "Error: connection refused by unrelated service",
+            "Error: thread/resume internal panic",
+        ] {
+            let chk =
+                evaluate_resume_strict_config_canary(false, false, false, true, "", generic_err);
+            assert!(
+                !chk.ok,
+                "generic substring should NOT pass canary ({generic_err}): {}",
+                chk.detail
+            );
+        }
+
+        // SF1 Negative 11: exit 0 with unrelated thread_id or missing thread.started -> FAIL
+        let wrong_tid = evaluate_resume_strict_config_canary(
+            true,
+            false,
+            false,
+            true,
+            r#"{"type":"thread.started","thread_id":"019b9999-9999-7999-8999-999999999999"}"#,
+            "",
+        );
+        assert!(!wrong_tid.ok);
+
+        let msg_only = evaluate_resume_strict_config_canary(
+            true,
+            false,
+            false,
+            true,
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"ok"}}"#,
+            "",
+        );
+        assert!(!msg_only.ok);
+
+        // SF1 Positive: exit 0 with exact DUMMY_RESUME_UUID and no stream error -> PASS
+        let exact_ok = evaluate_resume_strict_config_canary(
+            true,
+            false,
+            false,
+            true,
+            &format!(r#"{{"type":"thread.started","thread_id":"{DUMMY_RESUME_UUID}"}}"#),
+            "",
+        );
+        assert!(exact_ok.ok, "{}", exact_ok.detail);
+    }
+
+    #[test]
+    fn codex_turn_started_clears_completed_ids_for_cross_turn_id_reuse() {
+        // SF3: synthetic / multi-turn traces reusing `item_0` across turns MUST NOT dedup Turn 2!
+        let trace = [
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"item.started","item":{"id":"item_0","type":"command_execution"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"command_execution"}}"#,
+            // Intra-turn duplicate completion MUST still be deduplicated
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"command_execution"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":10000,"cached_input_tokens":1000,"output_tokens":200}}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"item.started","item":{"id":"item_0","type":"command_execution"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"command_execution"}}"#,
+            // Orphaned start in Turn 2 followed by Turn 3 reusing same ID
+            r#"{"type":"item.started","item":{"id":"item_1","type":"tool_call"}}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"item.started","item":{"id":"item_1","type":"tool_call"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"tool_call"}}"#,
+        ]
+        .join("\n");
+        let s = parse_codex_stdout_jsonl_str(&trace);
+        assert_eq!(s.usage.readonly_tools, 3);
+        assert_eq!(s.tool_waves, 4);
+        assert_eq!(s.unmatched_events, 1);
+    }
+
+    #[test]
+    fn codex_partial_usage_fields_never_fabricate_zeros_or_clobber_watermarks() {
+        let tid = "019b0000-0000-7000-8000-000000000055";
+        let prev = SessionHandle {
+            backend: "codex".into(),
+            session_id: tid.into(),
+            raw_cum_input_tokens: 50_000,
+            raw_cum_cached_tokens: 30_000,
+            raw_cum_output_tokens: 1_200,
+            last_input_tokens: 25_000,
+            reviews: 2,
+            ..SessionHandle::default()
+        };
+
+        // 1. Missing required `input_tokens` (only `output_tokens` present) -> MissingUsage + anomaly,
+        //    NEVER fabricates input=0 or triggers CounterReset or zeroes raw_cum_*!
+        let output_only = parse_codex_stdout_jsonl_str(
+            r#"{"type":"turn.completed","usage":{"output_tokens":450}}"#,
+        );
+        assert_eq!(output_only.raw_usage.input_tokens, None);
+        assert_eq!(output_only.raw_usage.output_tokens, Some(450));
+        assert!(output_only.usage_anomaly);
+        assert_eq!(output_only.usage.input_tokens, 0);
+        assert_eq!(output_only.usage.output_tokens, 0);
+
+        let a_out_only = compute_codex_turn_usage_and_session(
+            SessionMode::Persistent,
+            Some(prev.clone()),
+            Some(tid),
+            Some(tid.into()),
+            output_only.raw_usage,
+            0,
+            output_only.stream_metrology(),
+            None,
+            None,
+        );
+        assert_eq!(
+            a_out_only.metrology.usage_mode,
+            Some(UsageMode::MissingUsage)
+        );
+        assert_eq!(a_out_only.metrology.usage_gap, Some(true));
+        assert_eq!(a_out_only.metrology.usage_anomaly, Some(true));
+        assert_eq!(a_out_only.metrology.est_context_tokens, None);
+        let s_out = a_out_only.session.unwrap();
+        assert_eq!(s_out.raw_cum_input_tokens, 50_000);
+        assert_eq!(s_out.raw_cum_cached_tokens, 30_000);
+        assert_eq!(s_out.raw_cum_output_tokens, 1_200);
+        assert_eq!(s_out.usage_gap_reviews, 1);
+        assert_eq!(s_out.usage_gap_turns, 1);
+
+        // 2. Missing optional `cached_input_tokens` on resumed CumulativeDelta turn -> preserves
+        //    prior `raw_cum_cached_tokens` (30_000) instead of overwriting it with 0!
+        let no_cached = parse_codex_stdout_jsonl_str(
+            r#"{"type":"turn.completed","usage":{"input_tokens":75000,"output_tokens":1800}}"#,
+        );
+        assert_eq!(no_cached.raw_usage.input_tokens, Some(75_000));
+        assert_eq!(no_cached.raw_usage.cached_tokens, None);
+        assert_eq!(no_cached.raw_usage.output_tokens, Some(1_800));
+        let a_no_cached = compute_codex_turn_usage_and_session(
+            SessionMode::Persistent,
+            Some(prev.clone()),
+            Some(tid),
+            Some(tid.into()),
+            no_cached.raw_usage,
+            0,
+            no_cached.stream_metrology(),
+            None,
+            None,
+        );
+        assert_eq!(
+            a_no_cached.metrology.usage_mode,
+            Some(UsageMode::CumulativeDelta)
+        );
+        assert_eq!(a_no_cached.usage.input_tokens, 25_000);
+        assert_eq!(a_no_cached.usage.cached_tokens, 0);
+        assert_eq!(a_no_cached.usage.output_tokens, 600);
+        let s_nc = a_no_cached.session.unwrap();
+        assert_eq!(s_nc.raw_cum_input_tokens, 75_000);
+        assert_eq!(s_nc.raw_cum_cached_tokens, 30_000);
+        assert_eq!(s_nc.raw_cum_output_tokens, 1_800);
+
+        // 3. Missing optional `output_tokens` on resumed CumulativeDelta turn -> preserves
+        //    prior `raw_cum_output_tokens` (1_200) instead of overwriting it with 0!
+        let no_out = parse_codex_stdout_jsonl_str(
+            r#"{"type":"turn.completed","usage":{"input_tokens":80000,"cached_input_tokens":45000}}"#,
+        );
+        let a_no_out = compute_codex_turn_usage_and_session(
+            SessionMode::Persistent,
+            Some(prev.clone()),
+            Some(tid),
+            Some(tid.into()),
+            no_out.raw_usage,
+            0,
+            no_out.stream_metrology(),
+            None,
+            None,
+        );
+        assert_eq!(
+            a_no_out.metrology.usage_mode,
+            Some(UsageMode::CumulativeDelta)
+        );
+        assert_eq!(a_no_out.usage.input_tokens, 30_000);
+        assert_eq!(a_no_out.usage.cached_tokens, 15_000);
+        assert_eq!(a_no_out.usage.output_tokens, 0);
+        let s_no = a_no_out.session.unwrap();
+        assert_eq!(s_no.raw_cum_output_tokens, 1_200);
+
+        // 4. Failed stream with output-only usage + tool activity -> AccumulateUsageGap, NOT AdvanceRawCumulative!
+        let failed_partial = parse_codex_stdout_jsonl_str(
+            &[
+                r#"{"type":"item.started","item":{"id":"c1","type":"command_execution"}}"#,
+                r#"{"type":"item.completed","item":{"id":"c1","type":"command_execution"}}"#,
+                r#"{"type":"turn.completed","usage":{"output_tokens":300}}"#,
+            ]
+            .join("\n"),
+        );
+        let (m_fp, w_fp) = build_failed_stream_telemetry(
+            SessionMode::Persistent,
+            Some(&prev),
+            Some(tid),
+            &failed_partial,
+        );
+        assert_eq!(
+            m_fp.as_ref().unwrap().usage_mode,
+            Some(UsageMode::MissingUsage)
+        );
+        assert_eq!(m_fp.as_ref().unwrap().usage_anomaly, Some(true));
+        assert_eq!(
+            w_fp,
+            Some(SessionWatermarkUpdate::AccumulateUsageGap {
+                session_id: tid.into(),
+                gap_turns: 2,
+                gap_reviews: 1,
+                gap_tools: 1,
+            })
+        );
+
+        // 5. Failed stream with input_tokens present but cached/output omitted preserves prior watermarks
+        let failed_partial_in = parse_codex_stdout_jsonl_str(
+            r#"{"type":"turn.completed","usage":{"input_tokens":70000}}"#,
+        );
+        let (_, w_fpi) = build_failed_stream_telemetry(
+            SessionMode::Persistent,
+            Some(&prev),
+            Some(tid),
+            &failed_partial_in,
+        );
+        assert_eq!(
+            w_fpi,
+            Some(SessionWatermarkUpdate::AdvanceRawCumulative {
+                session_id: tid.into(),
+                raw_cum_input_tokens: 70_000,
+                raw_cum_cached_tokens: 30_000,
+                raw_cum_output_tokens: 1_200,
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_review_timeout_parses_stdout_before_mark_run_as_fault_and_preserves_watermarks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        let ws = tmp.path().join("ws");
+        let conv_dir = tmp.path().join("conv");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&conv_dir).unwrap();
+
+        let tid = "019b0000-0000-7000-8000-0000000000f1";
+        let mode_file = tmp.path().join("mode.txt");
+        let fake_codex = tmp.path().join("fake-codex-timeout");
+        let script = format!(
+            r#"#!/bin/sh
+case "$1" in
+  --version) echo "codex-cli 0.180.0"; exit 0 ;;
+  features)
+    echo "memories stable true"
+    echo "multi_agent_v2 stable true"
+    exit 0 ;;
+  exec)
+    is_real=0
+    out_file=""
+    prev=""
+    for a in "$@"; do
+      if [ "$a" = "{tid}" ]; then is_real=1; fi
+      if [ "$prev" = "-o" ]; then out_file="$a"; fi
+      prev="$a"
+    done
+    if [ "$is_real" = "0" ]; then
+      echo "Error: thread/resume: no rollout found for thread id 019b1111-2222-7333-8444-555566667777" >&2
+      exit 1
+    fi
+    mode=$(cat "{mode_file}")
+    if [ "$mode" = "timeout_tools" ]; then
+      printf '%s\n' '{{"type":"thread.started","thread_id":"{tid}"}}'
+      printf '%s\n' '{{"type":"item.started","item":{{"id":"c1","type":"command_execution"}}}}'
+      printf '%s\n' '{{"type":"item.completed","item":{{"id":"c1","type":"command_execution"}}}}'
+      sleep 5
+      exit 0
+    elif [ "$mode" = "timeout_usage" ]; then
+      printf '%s\n' '{{"type":"thread.started","thread_id":"{tid}"}}'
+      printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":80000,"cached_input_tokens":55000,"output_tokens":1600}}}}'
+      sleep 5
+      exit 0
+    else
+      printf '%s\n' '{{"type":"thread.started","thread_id":"{tid}"}}'
+      printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"{{\"retract_ids\":[],\"notes\":[]}}"}}}}'
+      printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":140000,"cached_input_tokens":100000,"output_tokens":2200}}}}'
+      if [ -n "$out_file" ]; then printf '%s' '{{"retract_ids":[],"notes":[]}}' > "$out_file"; fi
+      exit 0
+    fi
+    ;;
+esac
+exit 1
+"#,
+            mode_file = mode_file.display()
+        );
+        fs::write(&fake_codex, script).unwrap();
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = crate::config::Config::default();
+        cfg.backends.codex.bin = fake_codex.to_string_lossy().into_owned();
+        cfg.backends.codex.session_mode = SessionMode::Persistent;
+        let host_env = HostEnv {
+            data_dir: data.clone(),
+            workspace_root: ws.clone(),
+            cfg,
+        };
+        let prev = SessionHandle {
+            backend: "codex".into(),
+            session_id: tid.into(),
+            raw_cum_input_tokens: 50_000,
+            raw_cum_cached_tokens: 30_000,
+            raw_cum_output_tokens: 1_000,
+            last_input_tokens: 25_000,
+            reviews: 2,
+            ..SessionHandle::default()
+        };
+        let noop_spawn = |_| {};
+
+        // 1. Timeout after 1 tool wave -> real mark_run_as_fault renames to `.err.stdout.jsonl`
+        //    AND timeout telemetry extracts AccumulateUsageGap!
+        fs::write(&mode_file, "timeout_tools").unwrap();
+        let res1 = CodexBackend.review(ReviewRequest {
+            env: &host_env,
+            conv_dir: &conv_dir,
+            run_seq: 1,
+            session: Some(prev.clone()),
+            model: None,
+            effort: None,
+            prompt: "review",
+            timeout: Duration::from_millis(450),
+            expected_generation: 0,
+            on_spawn: &noop_spawn,
+        });
+        let err1 = match res1 {
+            ReviewOutcome::Failed(e) => e,
+            other => panic!("expected timeout failure, got {other:?}"),
+        };
+        assert_eq!(err1.kind, ReviewErrorKind::Timeout);
+        let run_dir = conv_dir.join("run");
+        assert!(
+            run_dir
+                .join(format!("{}.err.stdout.jsonl", err1.run_id))
+                .is_file(),
+            "mark_run_as_fault must rename stdout to .err.stdout.jsonl"
+        );
+        assert!(
+            !run_dir
+                .join(format!("{}.stdout.jsonl", err1.run_id))
+                .exists(),
+            "pre-rename stdout.jsonl should no longer exist"
+        );
+        let m1 = err1.metrology.expect("timeout metrology must be extracted");
+        assert_eq!(m1.tool_waves, Some(1));
+        assert_eq!(m1.usage_mode, Some(UsageMode::MissingUsage));
+        assert_eq!(m1.usage_gap, Some(true));
+        assert_eq!(
+            err1.session_watermark,
+            Some(SessionWatermarkUpdate::AccumulateUsageGap {
+                session_id: tid.into(),
+                gap_turns: 2,
+                gap_reviews: 1,
+                gap_tools: 1,
+            })
+        );
+
+        // Apply extracted gap to prev and verify next resume divides across 2 gap turns + 1 turn = 3!
+        let mut after_gap = prev.clone();
+        after_gap.usage_gap_turns += 2;
+        after_gap.usage_gap_reviews += 1;
+        after_gap.usage_gap_tools += 1;
+        fs::write(&mode_file, "ok").unwrap();
+        let res_ok = CodexBackend.review(ReviewRequest {
+            env: &host_env,
+            conv_dir: &conv_dir,
+            run_seq: 2,
+            session: Some(after_gap),
+            model: None,
+            effort: None,
+            prompt: "review",
+            timeout: Duration::from_secs(5),
+            expected_generation: 0,
+            on_spawn: &noop_spawn,
+        });
+        let ok_resp = match res_ok {
+            ReviewOutcome::Succeeded(r) => r,
+            other => panic!("expected succeeded follow-up review, got {other:?}"),
+        };
+        // Delta = 140_000 - 50_000 = 90_000 across effective divisor 3 => est_context_tokens = 30_000
+        assert_eq!(ok_resp.usage.input_tokens, 90_000);
+        assert_eq!(
+            ok_resp
+                .metrology
+                .as_ref()
+                .and_then(|m| m.est_context_tokens),
+            Some(30_000)
+        );
+        assert_eq!(
+            ok_resp.session.as_ref().map(|s| s.last_input_tokens),
+            Some(30_000)
+        );
+
+        // 2. Timeout after turn.completed emitted usage -> AdvanceRawCumulative extracted!
+        fs::write(&mode_file, "timeout_usage").unwrap();
+        let res2 = CodexBackend.review(ReviewRequest {
+            env: &host_env,
+            conv_dir: &conv_dir,
+            run_seq: 3,
+            session: Some(prev),
+            model: None,
+            effort: None,
+            prompt: "review",
+            timeout: Duration::from_millis(450),
+            expected_generation: 0,
+            on_spawn: &noop_spawn,
+        });
+        let err2 = match res2 {
+            ReviewOutcome::Failed(e) => e,
+            other => panic!("expected timeout failure, got {other:?}"),
+        };
+        assert_eq!(err2.kind, ReviewErrorKind::Timeout);
+        assert!(
+            run_dir
+                .join(format!("{}.err.stdout.jsonl", err2.run_id))
+                .is_file()
+        );
+        assert_eq!(
+            err2.session_watermark,
+            Some(SessionWatermarkUpdate::AdvanceRawCumulative {
+                session_id: tid.into(),
+                raw_cum_input_tokens: 80_000,
+                raw_cum_cached_tokens: 55_000,
+                raw_cum_output_tokens: 1_600,
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_caps_probe_failure_never_poisons_disk_cache_and_recovers_on_retry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("codex_home");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let mode_file = tmp.path().join("probe_mode.txt");
+        let fake_bin = tmp.path().join("fake-codex-flaky");
+        let script = format!(
+            r#"#!/bin/sh
+mode=$(cat "{mode_file}")
+case "$1" in
+  --version)
+    echo "codex-cli 0.180.0"
+    exit 0 ;;
+  features)
+    if [ "$mode" = "features_fail" ]; then
+      echo "transient error" >&2
+      exit 1
+    elif [ "$mode" = "features_empty" ]; then
+      exit 0
+    fi
+    echo "memories stable true"
+    echo "multi_agent_v2 stable true"
+    exit 0 ;;
+  exec)
+    if [ "$mode" = "exec_crash" ]; then
+      exit 139
+    fi
+    echo "Error: thread/resume: no rollout found for thread id 019b1111-2222-7333-8444-555566667777" >&2
+    exit 1 ;;
+esac
+exit 1
+"#,
+            mode_file = mode_file.display()
+        );
+        fs::write(&fake_bin, script).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let path_env = hydrated_path_env();
+        let cache_path = data.join(CODEX_CAPS_CACHE_REL_PATH);
+
+        // 1. `features list` non-zero -> Err, falls back in-memory, NEVER writes cache!
+        fs::write(&mode_file, "features_fail").unwrap();
+        assert!(probe_codex_cli_capabilities(&fake_bin, &path_env, &home).is_err());
+        let (caps1, st1) = load_or_probe_codex_caps_with_status(&data, &fake_bin, &path_env, &home);
+        assert_eq!(caps1, CodexCliCapabilities::default());
+        assert!(matches!(st1, CapsLoadStatus::ProbeFailed(_)));
+        assert!(
+            !cache_path.exists(),
+            "failing features list probe MUST NOT write codex-caps.cache.json"
+        );
+
+        // 2. `features list` empty output -> Err, NEVER writes cache!
+        fs::write(&mode_file, "features_empty").unwrap();
+        assert!(probe_codex_cli_capabilities(&fake_bin, &path_env, &home).is_err());
+        let (caps2, st2) = load_or_probe_codex_caps_with_status(&data, &fake_bin, &path_env, &home);
+        assert_eq!(caps2, CodexCliCapabilities::default());
+        assert!(matches!(st2, CapsLoadStatus::ProbeFailed(_)));
+        assert!(!cache_path.exists());
+
+        // 3. `exec` strict-config probe crashes with empty stdout/stderr -> Err, NEVER writes cache!
+        fs::write(&mode_file, "exec_crash").unwrap();
+        assert!(probe_codex_cli_capabilities(&fake_bin, &path_env, &home).is_err());
+        let (caps3, st3) = load_or_probe_codex_caps_with_status(&data, &fake_bin, &path_env, &home);
+        assert_eq!(caps3, CodexCliCapabilities::default());
+        assert!(matches!(st3, CapsLoadStatus::ProbeFailed(_)));
+        assert!(!cache_path.exists());
+
+        // 4. Transient fault resolves (SAME binary path/mtime/len/ino!) -> probes full caps & caches!
+        fs::write(&mode_file, "ok").unwrap();
+        let (caps_ok, st_ok) =
+            load_or_probe_codex_caps_with_status(&data, &fake_bin, &path_env, &home);
+        assert_eq!(st_ok, CapsLoadStatus::Probed);
+        assert!(caps_ok.disable_memories);
+        assert!(caps_ok.disable_multi_agent_v2);
+        assert!(caps_ok.config_memories_overrides);
+        assert!(caps_ok.config_include_env_time);
+        assert!(cache_path.is_file());
+
+        // 5. Subsequent lookup hits cache!
+        let (caps_cached, st_cached) =
+            load_or_probe_codex_caps_with_status(&data, &fake_bin, &path_env, &home);
+        assert_eq!(st_cached, CapsLoadStatus::Cached);
+        assert_eq!(caps_cached, caps_ok);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_caches_detect_equal_length_same_second_atomic_replace_and_concurrent_rmw() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("codex_home");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let bin_path = tmp.path().join("fake-codex-eq");
+        let make_script = |ver_digit: char, mem_feat: &str| {
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+  --version) echo "codex-cli 0.18{ver_digit}.0"; exit 0 ;;
+  features) echo "{mem_feat} stable true"; exit 0 ;;
+  debug) echo '{{"models":[{{"slug":"acme/model-{ver_digit}","display_name":"M{ver_digit}","supported_reasoning_levels":["low"]}}]}}'; exit 0 ;;
+  exec) echo "Error: thread/resume: no rollout found for thread id 019b1111-2222-7333-8444-555566667777" >&2; exit 1 ;;
+esac
+exit 1
+"#
+            )
+        };
+        let s_a = make_script('1', "memories");
+        let s_b = make_script('2', "mem_none");
+        assert_eq!(
+            s_a.len(),
+            s_b.len(),
+            "test scripts must have identical byte length"
+        );
+
+        let write_atomic = |dst: &Path, body: &str| {
+            let tmp_f = dst.with_extension(format!("tmp.{}", Uuid::new_v4().simple()));
+            fs::write(&tmp_f, body).unwrap();
+            fs::set_permissions(&tmp_f, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::rename(&tmp_f, dst).unwrap();
+        };
+
+        write_atomic(&bin_path, &s_a);
+        let path_env = hydrated_path_env();
+        let mut cfg = crate::config::Config::default();
+        cfg.backends.codex.bin = bin_path.to_string_lossy().into_owned();
+        let host_env = HostEnv {
+            data_dir: data.clone(),
+            workspace_root: ws.clone(),
+            cfg,
+        };
+
+        let caps_a = load_or_probe_codex_caps(&data, &bin_path, &path_env, &home);
+        assert!(caps_a.disable_memories);
+        let models_a = CodexBackend.list_models(&host_env).unwrap();
+        assert_eq!(models_a[0].slug, "acme/model-1");
+        assert_eq!(CodexBackend.list_models_cached_only(&host_env).len(), 1);
+
+        // Immediately atomically replace with EQUAL-LENGTH script (same path, same second -> new ino/nanos!)
+        write_atomic(&bin_path, &s_b);
+        assert!(
+            CodexBackend.list_models_cached_only(&host_env).is_empty(),
+            "equal-length same-second replacement must invalidate models.cache.json"
+        );
+        let caps_b = load_or_probe_codex_caps(&data, &bin_path, &path_env, &home);
+        assert!(!caps_b.disable_memories);
+        assert_eq!(caps_b.version_raw, "codex-cli 0.182.0");
+        let models_b = CodexBackend.list_models(&host_env).unwrap();
+        assert_eq!(models_b[0].slug, "acme/model-2");
+
+        // Symlink retargeting from target_a -> target_b (equal length) must also invalidate both caches!
+        let target_a = tmp.path().join("target_a");
+        let target_b = tmp.path().join("target_b");
+        let sym_bin = tmp.path().join("codex-symlink");
+        write_atomic(&target_a, &s_a);
+        write_atomic(&target_b, &s_b);
+        std::os::unix::fs::symlink(&target_a, &sym_bin).unwrap();
+        let mut sym_cfg = crate::config::Config::default();
+        sym_cfg.backends.codex.bin = sym_bin.to_string_lossy().into_owned();
+        let sym_env = HostEnv {
+            data_dir: data.clone(),
+            workspace_root: ws.clone(),
+            cfg: sym_cfg,
+        };
+        let sym_caps_a = load_or_probe_codex_caps(&data, &sym_bin, &path_env, &home);
+        assert!(sym_caps_a.disable_memories);
+        assert_eq!(
+            CodexBackend.list_models(&sym_env).unwrap()[0].slug,
+            "acme/model-1"
+        );
+        fs::remove_file(&sym_bin).unwrap();
+        std::os::unix::fs::symlink(&target_b, &sym_bin).unwrap();
+        assert!(CodexBackend.list_models_cached_only(&sym_env).is_empty());
+        let sym_caps_b = load_or_probe_codex_caps(&data, &sym_bin, &path_env, &home);
+        assert!(!sym_caps_b.disable_memories);
+        assert_eq!(
+            CodexBackend.list_models(&sym_env).unwrap()[0].slug,
+            "acme/model-2"
+        );
+
+        // Concurrent RMW across 6 distinct CODEX_HOMEs must preserve ALL 6 entries without clobbering!
+        let conc_data = tmp.path().join("conc_data");
+        fs::create_dir_all(&conc_data).unwrap();
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                let d = conc_data.clone();
+                let b = bin_path.clone();
+                let p = path_env.clone();
+                let h = tmp.path().join(format!("conc_home_{i}"));
+                fs::create_dir_all(&h).unwrap();
+                thread::spawn(move || {
+                    let c = load_or_probe_codex_caps(&d, &b, &p, &h);
+                    assert_eq!(c.version_raw, "codex-cli 0.182.0");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let cache = read_codex_caps_cache(&conc_data.join(CODEX_CAPS_CACHE_REL_PATH));
+        assert_eq!(
+            cache.entries.len(),
+            6,
+            "flock-synchronized RMW must retain all 6 concurrent home entries"
+        );
     }
 
     #[cfg(unix)]

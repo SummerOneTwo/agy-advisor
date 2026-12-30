@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
+use globset::GlobSet;
+use serde_json::{Value, json};
+
 use crate::backend::{HostEnv, create_backend};
 use crate::config::{
     Config, Severity, create_private_file, ensure_private_dir, open_private_rw, remove_toml_key,
@@ -28,6 +31,7 @@ use crate::transcript;
 use crate::{ConvTarget, CtlCommand};
 
 const CTL_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const CTL_ON_PRESCAN_MAX_ATTEMPTS: usize = 3;
 
 struct ConvEntry {
     conv_id: String,
@@ -317,62 +321,110 @@ fn cmd_list(data_dir: &Path, limit: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_toggle(data_dir: &Path, target: &ConvTarget, enable: bool) -> Result<(), String> {
-    let (conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
+enum EnableAttemptOutcome {
+    AlreadyOn,
+    Enabled {
+        ws: PathBuf,
+        has_cleanups: bool,
+    },
+    Retry {
+        tr_path_hint: String,
+        two_phase_hint: bool,
+        user_hash_hint: String,
+        reason: &'static str,
+    },
+}
 
-    if enable {
-        // Fast idempotent check under `state.lock`: if conversation is already effectively
-        // enabled, return a pure no-op without waiting on `reviewer.lock` or wiping Finals,
-        // WIP concern charges, immunity, or rotating an active healthy session!
-        let pre_info = {
-            let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
-            match load_state(&conv_dir)? {
-                None => {
-                    let mut st = State {
-                        conv_id: conv_id.clone(),
-                        workspace_root: env::current_dir()
-                            .unwrap_or_else(|_| PathBuf::from("."))
-                            .to_string_lossy()
-                            .to_string(),
-                        enabled_override: Some(true),
-                        ..State::default()
-                    };
-                    persist_state(&conv_dir, &mut st)?;
-                    println!("Advisor turned ON for conversation {conv_id}.");
-                    return Ok(());
-                }
-                Some(st) => {
-                    let ws = current_workspace_for_state(Some(&st));
-                    let cfg = Config::load(data_dir, Some(&ws)).config;
-                    if st.effective_enabled(&cfg) {
-                        println!("Advisor is already ON for conversation {conv_id}.");
-                        return Ok(());
-                    }
-                    (
-                        st.transcript_path.clone(),
-                        st.two_phase_plan_mode,
-                        st.last_user_input_sha256.clone(),
-                    )
-                }
+/// Enable advisor for `conv_id` while guaranteeing `prescan_tail_seed` NEVER executes under
+/// `reviewer.lock` or `state.lock` (MF7):
+/// - Pre-scans outside all locks, refusing to commit unstable (`fingerprint: None`) scans.
+/// - Re-verifies `transcript_path`, `two_phase_plan_mode`, `last_user_input_sha256`, and live
+///   transcript fingerprint under `reviewer.lock -> state.lock`.
+/// - On snapshot mismatch, releases BOTH locks without mutating state and retries outside locks up
+///   to `max_attempts` times, returning a clear error if the transcript never stabilizes.
+///
+/// Returns `Ok(true)` if transitioned OFF -> ON, or `Ok(false)` if already ON (idempotent no-op).
+fn enable_conversation_with_prescan<F>(
+    data_dir: &Path,
+    conv_id: &str,
+    conv_dir: &Path,
+    max_attempts: usize,
+    mut prescan_fn: F,
+) -> Result<bool, String>
+where
+    F: FnMut(&Path, bool, &str) -> Result<Option<transcript::PreScannedTail>, String>,
+{
+    // Fast idempotent check under `state.lock`: if conversation is already effectively
+    // enabled, return a pure no-op without waiting on `reviewer.lock` or wiping Finals,
+    // WIP concern charges, immunity, or rotating an active healthy session!
+    let (mut tr_path_hint, mut two_phase_hint, mut user_hash_hint) = {
+        let _slock = StateLockGuard::acquire(conv_dir, CTL_LOCK_TIMEOUT)?;
+        match load_state(conv_dir)? {
+            None => {
+                let mut st = State {
+                    conv_id: conv_id.to_string(),
+                    workspace_root: env::current_dir()
+                        .unwrap_or_else(|_| PathBuf::from("."))
+                        .to_string_lossy()
+                        .to_string(),
+                    enabled_override: Some(true),
+                    ..State::default()
+                };
+                persist_state(conv_dir, &mut st)?;
+                return Ok(true);
             }
-        };
+            Some(st) => {
+                let ws = current_workspace_for_state(Some(&st));
+                let cfg = Config::load(data_dir, Some(&ws)).config;
+                if st.effective_enabled(&cfg) {
+                    return Ok(false);
+                }
+                (
+                    st.transcript_path.clone(),
+                    st.two_phase_plan_mode,
+                    st.last_user_input_sha256.clone(),
+                )
+            }
+        }
+    };
 
-        // Transitioning disabled -> enabled:
-        // 1. Pre-scan transcript tail OUTSIDE locks first (avoiding holding state.lock on large files).
-        let (tr_path_hint, two_phase_hint, user_hash_hint) = pre_info;
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        // 1. Pre-scan transcript tail strictly OUTSIDE all locks.
         let pre_scanned = if !tr_path_hint.is_empty() {
             let tr = PathBuf::from(&tr_path_hint);
-            transcript::prescan_tail_seed(&tr, two_phase_hint, &user_hash_hint)?
+            prescan_fn(&tr, two_phase_hint, &user_hash_hint)?
         } else {
             None
         };
 
-        // 2. Acquire locks in canonical order `reviewer.lock -> state.lock` (matching `cmd_reset` Phase 2).
-        let rev_lock = ReviewerLockGuard::acquire_blocking(&conv_dir, Duration::from_secs(10))?;
-        let transition_res = (|| -> Result<Option<(PathBuf, bool)>, String> {
-            let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
-            let mut st = load_state(&conv_dir)?.unwrap_or_else(|| State {
-                conv_id: conv_id.clone(),
+        // Refuse to commit an unstable scan whose transcript fingerprint changed mid-scan!
+        if matches!(&pre_scanned, Some(ps) if ps.fingerprint.is_none()) {
+            if attempt + 1 >= attempts {
+                return Err(format!(
+                    "`ctl on` aborted after {attempts} attempt(s): transcript kept changing during tail scan (unstable fingerprint); advisor state left unchanged — retry `ctl on`"
+                ));
+            }
+            let _slock = StateLockGuard::acquire(conv_dir, CTL_LOCK_TIMEOUT)?;
+            if let Some(st) = load_state(conv_dir)? {
+                let ws = current_workspace_for_state(Some(&st));
+                let cfg = Config::load(data_dir, Some(&ws)).config;
+                if st.effective_enabled(&cfg) {
+                    return Ok(false);
+                }
+                tr_path_hint = st.transcript_path;
+                two_phase_hint = st.two_phase_plan_mode;
+                user_hash_hint = st.last_user_input_sha256;
+            }
+            continue;
+        }
+
+        // 2. Acquire locks in canonical order `reviewer.lock -> state.lock` (matching `cmd_reset`).
+        let rev_lock = ReviewerLockGuard::acquire_blocking(conv_dir, Duration::from_secs(10))?;
+        let attempt_res = (|| -> Result<EnableAttemptOutcome, String> {
+            let _slock = StateLockGuard::acquire(conv_dir, CTL_LOCK_TIMEOUT)?;
+            let mut st = load_state(conv_dir)?.unwrap_or_else(|| State {
+                conv_id: conv_id.to_string(),
                 workspace_root: env::current_dir()
                     .unwrap_or_else(|_| PathBuf::from("."))
                     .to_string_lossy()
@@ -383,40 +435,52 @@ fn cmd_toggle(data_dir: &Path, target: &ConvTarget, enable: bool) -> Result<(), 
             let cfg = Config::load(data_dir, Some(&ws)).config;
             if st.effective_enabled(&cfg) {
                 // Another concurrent `ctl on` already enabled it while we waited for reviewer.lock.
-                return Ok(None);
+                return Ok(EnableAttemptOutcome::AlreadyOn);
             }
 
-            let outbox = Outbox::new(&conv_dir);
+            // Re-verify transcript path, plan mode, user input hash, and live file fingerprint
+            // BEFORE mutating state or outbox; NEVER call `prescan_tail_seed` while holding locks!
+            let seed_to_apply = if !st.transcript_path.is_empty() {
+                let tr = PathBuf::from(&st.transcript_path);
+                match transcript::transcript_fingerprint(&tr)? {
+                    None => None,
+                    Some(live_fp) => {
+                        let matched = pre_scanned.and_then(|ps| {
+                            let same_path = st.transcript_path == tr_path_hint;
+                            let same_mode = ps.two_phase_input == st.two_phase_plan_mode;
+                            let same_user_hash = st.last_user_input_sha256 == user_hash_hint;
+                            let same_fp = ps.fingerprint == Some(live_fp);
+                            (same_path && same_mode && same_user_hash && same_fp).then_some(ps)
+                        });
+                        if let Some(ps) = matched {
+                            Some(ps)
+                        } else {
+                            return Ok(EnableAttemptOutcome::Retry {
+                                tr_path_hint: st.transcript_path.clone(),
+                                two_phase_hint: st.two_phase_plan_mode,
+                                user_hash_hint: st.last_user_input_sha256.clone(),
+                                reason: "transcript or state snapshot changed before lock commit",
+                            });
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+
+            let outbox = Outbox::new(conv_dir);
             let empty_report = crate::transcript::SyncReport::default();
             // Propagate reconcile errors cleanly (never swallow!).
             let _ = reconcile_active_attempt(
-                &conv_dir,
+                conv_dir,
                 &mut st,
                 &outbox,
                 &empty_report,
                 ReconcileContext::ControlOn,
             )?;
 
-            // Re-verify transcript len/mtime under lock before applying pre-scanned tail seed;
-            // propagate any read/seed error BEFORE mutating state so state is never half-wiped.
-            if !st.transcript_path.is_empty() {
-                let tr = PathBuf::from(&st.transcript_path);
-                let live_fp = transcript::transcript_fingerprint(&tr)?;
-                let reuse_prescan = pre_scanned.and_then(|ps| {
-                    let same_path = st.transcript_path == tr_path_hint;
-                    let same_mode = ps.two_phase_input == st.two_phase_plan_mode;
-                    let same_fp = ps.fingerprint.is_some() && ps.fingerprint == live_fp;
-                    (same_path && same_mode && same_fp).then_some(ps)
-                });
-                if let Some(scanned) = reuse_prescan {
-                    transcript::apply_prescanned_tail_seed(&mut st, scanned);
-                } else if let Some(rescanned) = transcript::prescan_tail_seed(
-                    &tr,
-                    st.two_phase_plan_mode,
-                    &st.last_user_input_sha256,
-                )? {
-                    transcript::apply_prescanned_tail_seed(&mut st, rescanned);
-                }
+            if let Some(scanned) = seed_to_apply {
+                transcript::apply_prescanned_tail_seed(&mut st, scanned);
             }
 
             // Enqueue any pre-existing backend session for deferred cleanup, bump session_epoch,
@@ -428,19 +492,17 @@ fn cmd_toggle(data_dir: &Path, target: &ConvTarget, enable: bool) -> Result<(), 
             st.enabled_override = Some(true);
             st.needs_context_digest = true;
             let has_cleanups = !st.sessions_to_cleanup.is_empty();
-            persist_state(&conv_dir, &mut st)?;
-            Ok(Some((ws, has_cleanups)))
+            persist_state(conv_dir, &mut st)?;
+            Ok(EnableAttemptOutcome::Enabled { ws, has_cleanups })
         })();
 
         let _ = reviewer::release_reviewer_lock_and_handoff(
-            rev_lock, false, data_dir, &conv_id, &conv_dir, None, None, true,
+            rev_lock, false, data_dir, conv_id, conv_dir, None, None, true,
         );
-        let transitioned = transition_res?;
-        match transitioned {
-            None => {
-                println!("Advisor is already ON for conversation {conv_id}.");
-            }
-            Some((ws, has_cleanups)) => {
+
+        match attempt_res? {
+            EnableAttemptOutcome::AlreadyOn => return Ok(false),
+            EnableAttemptOutcome::Enabled { ws, has_cleanups } => {
                 if has_cleanups {
                     let loaded = Config::load(data_dir, Some(&ws));
                     let host_env = HostEnv {
@@ -448,10 +510,48 @@ fn cmd_toggle(data_dir: &Path, target: &ConvTarget, enable: bool) -> Result<(), 
                         workspace_root: ws,
                         cfg: loaded.config,
                     };
-                    reviewer::drain_session_cleanup_queue(&conv_dir, &host_env);
+                    reviewer::drain_session_cleanup_queue(conv_dir, &host_env);
                 }
-                println!("Advisor turned ON for conversation {conv_id}.");
+                return Ok(true);
             }
+            EnableAttemptOutcome::Retry {
+                tr_path_hint: next_tr,
+                two_phase_hint: next_tp,
+                user_hash_hint: next_hash,
+                reason,
+            } => {
+                tr_path_hint = next_tr;
+                two_phase_hint = next_tp;
+                user_hash_hint = next_hash;
+                if attempt + 1 >= attempts {
+                    return Err(format!(
+                        "`ctl on` aborted after {attempts} attempt(s): {reason}; advisor state left unchanged — retry `ctl on`"
+                    ));
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "`ctl on` aborted after {attempts} attempt(s); advisor state left unchanged — retry `ctl on`"
+    ))
+}
+
+fn cmd_toggle(data_dir: &Path, target: &ConvTarget, enable: bool) -> Result<(), String> {
+    let (conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
+
+    if enable {
+        let transitioned = enable_conversation_with_prescan(
+            data_dir,
+            &conv_id,
+            &conv_dir,
+            CTL_ON_PRESCAN_MAX_ATTEMPTS,
+            transcript::prescan_tail_seed,
+        )?;
+        if transitioned {
+            println!("Advisor turned ON for conversation {conv_id}.");
+        } else {
+            println!("Advisor is already ON for conversation {conv_id}.");
         }
         return Ok(());
     }
@@ -1224,10 +1324,81 @@ fn cmd_dump(
     Ok(())
 }
 
-fn copy_scrubbed(src: &Path, dst: &Path) -> Result<(), String> {
-    if !src.is_file() {
+fn verify_confined_dir(
+    dir: &Path,
+    canon_root: &Path,
+    label: &str,
+) -> Result<Option<PathBuf>, String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing symlink or non-directory {label} in diagnostic export: {}",
+                    dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("stat {}: {e}", dir.display())),
+    }
+    let canon =
+        fs::canonicalize(dir).map_err(|e| format!("canonicalize {}: {e}", dir.display()))?;
+    if !canon.starts_with(canon_root) {
+        return Err(format!(
+            "refusing {label} escaping root in diagnostic export: {}",
+            dir.display()
+        ));
+    }
+    Ok(Some(canon))
+}
+
+fn verify_confined_regular_file(src: &Path, canon_root: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(src) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlink in diagnostic export: {}",
+                    src.display()
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing non-regular file in diagnostic export: {}",
+                    src.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("stat {}: {e}", src.display())),
+    }
+    let canon =
+        fs::canonicalize(src).map_err(|e| format!("canonicalize {}: {e}", src.display()))?;
+    if !canon.starts_with(canon_root) {
+        return Err(format!(
+            "refusing file escaping root in diagnostic export: {}",
+            src.display()
+        ));
+    }
+    Ok(true)
+}
+
+fn refuse_symlink_dst(dst: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dst) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "refusing symlink destination in diagnostic export: {}",
+            dst.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("stat {}: {e}", dst.display())),
+    }
+}
+
+fn copy_scrubbed(src: &Path, dst: &Path, canon_root: &Path) -> Result<(), String> {
+    if !verify_confined_regular_file(src, canon_root)? {
         return Ok(());
     }
+    refuse_symlink_dst(dst)?;
     let raw_bytes = fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
     let raw = String::from_utf8_lossy(&raw_bytes);
     let scrubbed = safety::scrub(&raw);
@@ -1237,12 +1408,151 @@ fn copy_scrubbed(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Filter `global-error.jsonl` to entries with no `conv_id` or matching `conv_id` /
-/// `sanitize_conv_id(conv_id)`, capped to the last 200 entries and scrubbed for secrets.
-fn copy_filtered_global_errors(src: &Path, dst: &Path, conv_id: &str) -> Result<(), String> {
-    if !src.is_file() {
+fn text_matches_sensitive_path(text: &str, redact_globset: &GlobSet) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if safety::is_sensitive_path(trimmed, redact_globset) {
+        return true;
+    }
+    for raw_tok in trimmed.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '<' | '>' | '|'
+            )
+    }) {
+        let tok = raw_tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if safety::is_sensitive_path(tok, redact_globset) {
+            return true;
+        }
+        let no_ellipsis = tok.trim_end_matches("...");
+        if no_ellipsis != tok
+            && !no_ellipsis.is_empty()
+            && safety::is_sensitive_path(no_ellipsis, redact_globset)
+        {
+            return true;
+        }
+        if let Some((_, rhs)) = tok.split_once('=')
+            && !rhs.is_empty()
+            && safety::is_sensitive_path(rhs, redact_globset)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn scrub_json_strings_recursive(val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            *s = safety::scrub(s);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                scrub_json_strings_recursive(item);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                scrub_json_strings_recursive(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Structurally re-scrub an exported `state.json` (SF11) against the current effective
+/// `redact_path_globs`: redacts sensitive `display_path`/`summary` in legacy or current `ToolRef`
+/// entries, drops sensitive `turn_modified_paths`, and scrubs secrets from all JSON strings.
+fn scrub_state_json_for_diag(raw: &str, redact_globset: &GlobSet) -> String {
+    let Ok(mut root) = serde_json::from_str::<Value>(raw) else {
+        return safety::scrub(raw);
+    };
+    if let Some(rc) = root
+        .get_mut("review_cursor")
+        .and_then(|v| v.as_object_mut())
+    {
+        if let Some(pairing) = rc.get_mut("pairing").and_then(|v| v.as_object_mut()) {
+            for (_, tr_val) in pairing.iter_mut() {
+                let Some(tr) = tr_val.as_object_mut() else {
+                    continue;
+                };
+                let existing_sensitive = tr
+                    .get("is_sensitive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let dp_sensitive = tr
+                    .get("display_path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| text_matches_sensitive_path(s, redact_globset));
+                let sum_sensitive = tr
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| text_matches_sensitive_path(s, redact_globset));
+                if existing_sensitive || dp_sensitive || sum_sensitive {
+                    tr.insert("is_sensitive".into(), Value::Bool(true));
+                    tr.insert(
+                        "summary".into(),
+                        Value::String("[redacted: sensitive path]".into()),
+                    );
+                    tr.remove("display_path");
+                    tr.remove("line_range");
+                    tr.remove("is_masking_exempt");
+                }
+            }
+        }
+        if let Some(mod_paths) = rc
+            .get_mut("turn_modified_paths")
+            .and_then(|v| v.as_array_mut())
+        {
+            mod_paths.retain(|item| {
+                !item
+                    .as_str()
+                    .is_some_and(|s| text_matches_sensitive_path(s, redact_globset))
+            });
+        }
+    }
+    scrub_json_strings_recursive(&mut root);
+    let serialized = serde_json::to_string_pretty(&root).unwrap_or_else(|_| raw.to_string());
+    safety::scrub(&serialized)
+}
+
+fn copy_scrubbed_state_json(
+    src: &Path,
+    dst: &Path,
+    canon_root: &Path,
+    redact_globset: &GlobSet,
+) -> Result<(), String> {
+    if !verify_confined_regular_file(src, canon_root)? {
         return Ok(());
     }
+    refuse_symlink_dst(dst)?;
+    let raw_bytes = fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+    let raw = String::from_utf8_lossy(&raw_bytes);
+    let scrubbed = scrub_state_json_for_diag(&raw, redact_globset);
+    let mut f = create_private_file(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+    f.write_all(scrubbed.as_bytes())
+        .map_err(|e| format!("write {}: {e}", dst.display()))?;
+    Ok(())
+}
+
+/// Filter `global-error.jsonl` to entries with no `conv_id` or matching `conv_id` /
+/// `sanitize_conv_id(conv_id)`, capped to the last 200 entries and scrubbed for secrets.
+fn copy_filtered_global_errors(
+    src: &Path,
+    dst: &Path,
+    conv_id: &str,
+    canon_data_dir: &Path,
+) -> Result<(), String> {
+    if !verify_confined_regular_file(src, canon_data_dir)? {
+        return Ok(());
+    }
+    refuse_symlink_dst(dst)?;
     let raw_bytes = fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
     let raw = String::from_utf8_lossy(&raw_bytes);
     let sanitized = sanitize_conv_id(conv_id);
@@ -1251,12 +1561,10 @@ fn copy_filtered_global_errors(src: &Path, dst: &Path, conv_id: &str) -> Result<
         if line.trim().is_empty() {
             continue;
         }
-        let include = match serde_json::from_str::<serde_json::Value>(line) {
+        let include = match serde_json::from_str::<Value>(line) {
             Ok(v) => match v.get("conv_id") {
-                None | Some(serde_json::Value::Null) => true,
-                Some(serde_json::Value::String(s)) => {
-                    s.is_empty() || s == conv_id || s == &sanitized
-                }
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) => s.is_empty() || s == conv_id || s == &sanitized,
                 _ => false,
             },
             Err(_) => true,
@@ -1279,11 +1587,26 @@ fn copy_filtered_global_errors(src: &Path, dst: &Path, conv_id: &str) -> Result<
 
 fn cmd_diag(data_dir: &Path, target: &ConvTarget, out_opt: Option<PathBuf>) -> Result<(), String> {
     let (conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
+
+    // SF11: verify conversation directory & state.json confinement and reject symlinks/non-files
+    // BEFORE reading any file during diagnostic export (Invariant 4).
+    let canon_data_dir = fs::canonicalize(data_dir)
+        .map_err(|e| format!("canonicalize {}: {e}", data_dir.display()))?;
+    let canon_conv_dir = verify_confined_dir(&conv_dir, &canon_data_dir, "conversation directory")?
+        .ok_or_else(|| {
+            format!(
+                "conversation directory does not exist: {}",
+                conv_dir.display()
+            )
+        })?;
+    let _ = verify_confined_regular_file(&conv_dir.join("state.json"), &canon_conv_dir)?;
+
     let out_dir = out_opt.unwrap_or_else(|| {
         data_dir
             .join("diag")
             .join(format!("diag-{}-{}", sanitize_conv_id(&conv_id), now_ms()))
     });
+    refuse_symlink_dst(&out_dir)?;
     ensure_private_dir(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
 
     let st_opt = load_state(&conv_dir)?;
@@ -1292,37 +1615,50 @@ fn cmd_diag(data_dir: &Path, target: &ConvTarget, out_opt: Option<PathBuf>) -> R
     // 1. Doctor report (fast offline checks)
     let doc = collect_doctor_report(None, Some(data_dir), &ws, true);
     let doc_text = safety::scrub(&format_doctor_report(&doc));
-    create_private_file(&out_dir.join("doctor.txt"))
+    let doctor_dst = out_dir.join("doctor.txt");
+    refuse_symlink_dst(&doctor_dst)?;
+    create_private_file(&doctor_dst)
         .and_then(|mut f| f.write_all(doc_text.as_bytes()))
         .map_err(|e| format!("write doctor.txt: {e}"))?;
 
     // 2. Effective merged config summary
     let loaded = Config::load(data_dir, Some(&ws));
+    let redact_globset = loaded.config.build_redact_globset();
     let cfg_toml = toml::to_string_pretty(&loaded.config).unwrap_or_default();
     let cfg_scrubbed = safety::scrub(&cfg_toml);
-    create_private_file(&out_dir.join("effective_config.toml"))
+    let cfg_dst = out_dir.join("effective_config.toml");
+    refuse_symlink_dst(&cfg_dst)?;
+    create_private_file(&cfg_dst)
         .and_then(|mut f| f.write_all(cfg_scrubbed.as_bytes()))
         .map_err(|e| format!("write effective_config.toml: {e}"))?;
 
-    // 3. Scrubbed state, guard, and all 4 JSONL streams (global-error filtered to this conv)
+    // 3. Scrubbed state (structured JSON re-scrub), guard, and all 4 JSONL streams
     copy_filtered_global_errors(
         &data_dir.join("global-error.jsonl"),
         &out_dir.join("global-error.jsonl"),
         &conv_id,
+        &canon_data_dir,
+    )?;
+    copy_scrubbed_state_json(
+        &conv_dir.join("state.json"),
+        &out_dir.join("state.json"),
+        &canon_conv_dir,
+        &redact_globset,
     )?;
     for fname in [
-        "state.json",
         "guard.json",
         "hook.jsonl",
         "reviewer.jsonl",
         "advisor.jsonl",
     ] {
-        copy_scrubbed(&conv_dir.join(fname), &out_dir.join(fname))?;
+        copy_scrubbed(&conv_dir.join(fname), &out_dir.join(fname), &canon_conv_dir)?;
     }
 
-    // 4. Up to 3 latest normal runs + 3 latest fault (.err.) runs, all scrubbed!
+    // 4. Up to 3 latest normal runs + 3 latest fault (.err.) runs, all confined & scrubbed!
     let src_run = conv_dir.join("run");
-    if let Ok(entries) = fs::read_dir(&src_run) {
+    if let Some(canon_run_dir) = verify_confined_dir(&src_run, &canon_conv_dir, "run directory")?
+        && let Ok(entries) = fs::read_dir(&src_run)
+    {
         let mut normal: BTreeMap<(u64, String), Vec<PathBuf>> = BTreeMap::new();
         let mut faults: BTreeMap<(u64, String), Vec<PathBuf>> = BTreeMap::new();
         for e in entries.flatten() {
@@ -1356,7 +1692,7 @@ fn cmd_diag(data_dir: &Path, target: &ConvTarget, out_opt: Option<PathBuf>) -> R
         {
             for p in paths {
                 if let Some(fname) = p.file_name() {
-                    copy_scrubbed(&p, &dst_run.join(fname))?;
+                    copy_scrubbed(&p, &dst_run.join(fname), &canon_run_dir)?;
                 }
             }
         }
@@ -1448,7 +1784,9 @@ fn cmd_reset(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
         if let Some(s) = st.backend_session.take() {
             st.enqueue_session_cleanup(s);
         }
-        let to_clean = st.take_sessions_to_cleanup();
+        // SF4: keep `sessions_to_cleanup` durable in state.json until `end_session_checked`
+        // actually succeeds so crashes or transient delete errors never drop cleanup handles.
+        let to_clean = st.pending_sessions_to_cleanup();
         st.session_epoch = st.session_epoch.saturating_add(1);
         st.health.reset();
         st.consecutive_quarantines = 0;
@@ -1476,10 +1814,47 @@ fn cmd_reset(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
         workspace_root: ws,
         cfg: loaded.config,
     };
+    let mut cleaned: Vec<(String, String)> = Vec::new();
     for sess in sessions_to_clean {
-        if let Ok(be) = create_backend(&sess.backend) {
-            be.end_session(&env_ctx, &sess);
+        let t0 = std::time::Instant::now();
+        let res =
+            create_backend(&sess.backend).and_then(|be| be.end_session_checked(&env_ctx, &sess));
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        match res {
+            Ok(()) => {
+                obs::log_reviewer(
+                    &conv_dir,
+                    "session_cleanup",
+                    "ok",
+                    json!({
+                        "backend": sess.backend,
+                        "elapsed_ms": elapsed_ms,
+                        "source": "ctl_reset"
+                    }),
+                );
+                cleaned.push((sess.backend, sess.session_id));
+            }
+            Err(err) => {
+                obs::log_reviewer(
+                    &conv_dir,
+                    "session_cleanup",
+                    "failed",
+                    json!({
+                        "backend": sess.backend,
+                        "elapsed_ms": elapsed_ms,
+                        "source": "ctl_reset",
+                        "error": safety::truncate_utf8(&safety::scrub(&err), 240)
+                    }),
+                );
+            }
         }
+    }
+    if !cleaned.is_empty()
+        && let Ok(_slock) = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)
+        && let Ok(Some(mut st)) = load_state(&conv_dir)
+        && st.remove_cleaned_sessions(&cleaned)
+    {
+        let _ = persist_state(&conv_dir, &mut st);
     }
 
     println!("Reset backend session, emission guard, and health state for {conv_id}.");
@@ -1764,4 +2139,224 @@ fn cmd_gc(data_dir: &Path, days: u64) -> Result<(), String> {
         stats.removed_convs, stats.removed_diags
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    use tempfile::TempDir;
+
+    fn write_step(path: &Path, step_index: i64, content: &str, append: bool) {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(append)
+            .truncate(!append)
+            .open(path)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"step_index":{step_index},"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n{content}\n</USER_REQUEST>"}}"#
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ctl_on_retries_prescan_outside_locks_on_transcript_and_user_hash_change_and_rejects_unstable_fp()
+     {
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(data.join("advisor.toml"), "backend = \"script\"\n").unwrap();
+
+        let tr = tmp.path().join("transcript.jsonl");
+        write_step(&tr, 0, "Turn 1", false);
+
+        let conv_id = "conv-mf7-retry";
+        let conv_dir = conversation_dir(&data, conv_id);
+        let mut st = State {
+            conv_id: conv_id.into(),
+            workspace_root: ws.to_string_lossy().into_owned(),
+            transcript_path: tr.to_string_lossy().into_owned(),
+            enabled_override: Some(false),
+            last_user_input_sha256: "hash-initial".into(),
+            ..State::default()
+        };
+        persist_state(&conv_dir, &mut st).unwrap();
+
+        // 1. Transcript mutates after prescan #1, AND user hash mutates after prescan #2 ->
+        //    succeeds on attempt #3, verifying NEITHER reviewer.lock NOR state.lock is held during any prescan!
+        let mut calls = 0usize;
+        let transitioned = enable_conversation_with_prescan(
+            &data,
+            conv_id,
+            &conv_dir,
+            CTL_ON_PRESCAN_MAX_ATTEMPTS,
+            |path, two_phase, user_hash| {
+                calls += 1;
+                // Prove neither lock is held while prescan_tail_seed executes!
+                {
+                    let _rev =
+                        ReviewerLockGuard::try_acquire(&conv_dir, 1, Duration::from_millis(1))
+                            .unwrap()
+                            .expect("reviewer.lock MUST NOT be held during prescan_tail_seed");
+                    let _sl = StateLockGuard::acquire(&conv_dir, Duration::from_millis(50))
+                        .expect("state.lock MUST NOT be held during prescan_tail_seed");
+                }
+                let ps = transcript::prescan_tail_seed(path, two_phase, user_hash)?;
+                if calls == 1 {
+                    // Mutate transcript after prescan #1 so lock-time fingerprint check mismatches
+                    write_step(path, 1, "Turn 2 appended mid-flight", true);
+                } else if calls == 2 {
+                    assert_eq!(user_hash, "hash-initial");
+                    // Mutate last_user_input_sha256 in state.json so lock-time user-hash check mismatches
+                    let _sl = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT).unwrap();
+                    let mut cur = load_state(&conv_dir).unwrap().unwrap();
+                    cur.last_user_input_sha256 = "hash-updated".into();
+                    persist_state(&conv_dir, &mut cur).unwrap();
+                } else if calls == 3 {
+                    assert_eq!(user_hash, "hash-updated");
+                }
+                Ok(ps)
+            },
+        )
+        .expect("ctl on should succeed on 3rd attempt after out-of-lock retries");
+        assert!(transitioned);
+        assert_eq!(calls, 3);
+        let after = load_state(&conv_dir).unwrap().unwrap();
+        assert_eq!(after.enabled_override, Some(true));
+        assert!(after.meta.byte_offset >= fs::metadata(&tr).unwrap().len());
+
+        // 2. Unstable `fingerprint: None` scan MUST be refused and NEVER committed!
+        let mut st_off = after;
+        st_off.enabled_override = Some(false);
+        st_off.session_epoch = 7;
+        persist_state(&conv_dir, &mut st_off).unwrap();
+
+        let mut unstable_calls = 0usize;
+        let err_unstable = enable_conversation_with_prescan(
+            &data,
+            conv_id,
+            &conv_dir,
+            CTL_ON_PRESCAN_MAX_ATTEMPTS,
+            |path, two_phase, user_hash| {
+                unstable_calls += 1;
+                let mut ps = transcript::prescan_tail_seed(path, two_phase, user_hash)?.unwrap();
+                ps.fingerprint = None;
+                Ok(Some(ps))
+            },
+        )
+        .expect_err("unstable fingerprint: None scan must fail instead of committing");
+        assert_eq!(unstable_calls, CTL_ON_PRESCAN_MAX_ATTEMPTS);
+        assert!(err_unstable.contains("unstable fingerprint"));
+        let unchanged = load_state(&conv_dir).unwrap().unwrap();
+        assert_eq!(unchanged.enabled_override, Some(false));
+        assert_eq!(unchanged.session_epoch, 7);
+
+        // 3. Exhausting retries when transcript mutates every time fails cleanly & leaves state unchanged!
+        let mut churn_calls = 0usize;
+        let err_churn = enable_conversation_with_prescan(
+            &data,
+            conv_id,
+            &conv_dir,
+            CTL_ON_PRESCAN_MAX_ATTEMPTS,
+            |path, two_phase, user_hash| {
+                churn_calls += 1;
+                let ps = transcript::prescan_tail_seed(path, two_phase, user_hash)?;
+                write_step(path, 10 + churn_calls as i64, "Continuous churn", true);
+                Ok(ps)
+            },
+        )
+        .expect_err("exhausted retries must return error");
+        assert_eq!(churn_calls, CTL_ON_PRESCAN_MAX_ATTEMPTS);
+        assert!(err_churn.contains("aborted after 3 attempt(s)"));
+        let still_off = load_state(&conv_dir).unwrap().unwrap();
+        assert_eq!(still_off.enabled_override, Some(false));
+        assert_eq!(still_off.session_epoch, 7);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctl_reset_keeps_failed_cleanup_sessions_durable_and_removes_only_confirmed_deletes() {
+        use crate::state::SessionHandle;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        let tid_ok = "019b0000-0000-7000-8000-000000000001";
+        let tid_fail = "019b0000-0000-7000-8000-000000000002";
+        let fail_flag = tmp.path().join("fail_second.flag");
+        fs::write(&fail_flag, "1").unwrap();
+
+        let fake_codex = tmp.path().join("fake-codex-reset");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "delete" ]; then
+  if [ "$3" = "{tid_fail}" ] && [ -f "{fail_flag}" ]; then
+    echo "transient sqlite busy error" >&2
+    exit 1
+  fi
+  exit 0
+fi
+exit 0
+"#,
+            fail_flag = fail_flag.display()
+        );
+        fs::write(&fake_codex, script).unwrap();
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            data.join("advisor.toml"),
+            format!(
+                "backend = \"codex\"\n[backends.codex]\nbin = {:?}\n",
+                fake_codex.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let conv_id = "conv-sf4-reset";
+        let conv_dir = conversation_dir(&data, conv_id);
+        let mut st = State {
+            conv_id: conv_id.into(),
+            workspace_root: ws.to_string_lossy().into_owned(),
+            backend_session: Some(SessionHandle {
+                backend: "codex".into(),
+                session_id: tid_fail.into(),
+                ..SessionHandle::default()
+            }),
+            sessions_to_cleanup: vec![SessionHandle {
+                backend: "codex".into(),
+                session_id: tid_ok.into(),
+                ..SessionHandle::default()
+            }],
+            ..State::default()
+        };
+        persist_state(&conv_dir, &mut st).unwrap();
+
+        let target = ConvTarget {
+            conv: Some(conv_id.into()),
+            latest: false,
+            data_dir: Some(data.clone()),
+        };
+
+        // First reset: tid_ok succeeds & is removed; tid_fail fails & stays durable in sessions_to_cleanup!
+        cmd_reset(&data, &target).expect("ctl reset should succeed even when one delete fails");
+        let st1 = load_state(&conv_dir).unwrap().unwrap();
+        assert!(st1.backend_session.is_none());
+        assert_eq!(st1.sessions_to_cleanup.len(), 1);
+        assert_eq!(st1.sessions_to_cleanup[0].session_id, tid_fail);
+
+        // Once transient failure resolves, a subsequent reset deletes tid_fail & empties the queue!
+        fs::remove_file(&fail_flag).unwrap();
+        cmd_reset(&data, &target).expect("second ctl reset should finish cleanup");
+        let st2 = load_state(&conv_dir).unwrap().unwrap();
+        assert!(st2.sessions_to_cleanup.is_empty());
+    }
 }
