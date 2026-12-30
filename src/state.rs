@@ -293,6 +293,10 @@ pub struct StepMeta {
     pub is_priority: bool,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolRef {
@@ -304,6 +308,8 @@ pub struct ToolRef {
     pub display_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_range: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_masking_exempt: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub async_kind: Option<AsyncToolKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2552,9 +2558,11 @@ mod tests {
         let parsed: ToolRef = serde_json::from_str(legacy_ref).unwrap();
         assert_eq!(parsed.display_path, None);
         assert_eq!(parsed.line_range, None);
+        assert!(!parsed.is_masking_exempt);
         let serialized = serde_json::to_string(&parsed).unwrap();
         assert!(!serialized.contains("display_path"));
         assert!(!serialized.contains("line_range"));
+        assert!(!serialized.contains("is_masking_exempt"));
 
         let modern = ToolRef {
             name: "read_file".into(),
@@ -2563,13 +2571,24 @@ mod tests {
             is_daemon: false,
             display_path: Some("src/lib.rs".into()),
             line_range: Some("L1-200".into()),
+            is_masking_exempt: false,
             ..ToolRef::default()
         };
         let encoded = serde_json::to_string(&modern).unwrap();
         assert!(encoded.contains("\"display_path\":\"src/lib.rs\""));
         assert!(encoded.contains("\"line_range\":\"L1-200\""));
+        assert!(!encoded.contains("is_masking_exempt"));
         let decoded: ToolRef = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, modern);
+
+        let exempt = ToolRef {
+            is_masking_exempt: true,
+            ..modern.clone()
+        };
+        let exempt_encoded = serde_json::to_string(&exempt).unwrap();
+        assert!(exempt_encoded.contains("\"is_masking_exempt\":true"));
+        let exempt_decoded: ToolRef = serde_json::from_str(&exempt_encoded).unwrap();
+        assert_eq!(exempt_decoded, exempt);
 
         let legacy_cursor = r#"{"byte_offset":42,"line_no":3,"max_reviewed_step":2}"#;
         let parsed_cur: ReviewCursor = serde_json::from_str(legacy_cursor).unwrap();

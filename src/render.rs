@@ -753,19 +753,54 @@ fn path_str_is_exempt(raw: &str) -> bool {
 }
 
 pub(crate) fn is_exempt_read_file_path(raw: &str, workspace_root: Option<&Path>) -> bool {
-    if path_str_is_exempt(raw) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if path_str_is_exempt(trimmed) {
         return true;
     }
-    let lex = lexically_normalize_slashes(raw);
-    if path_str_is_exempt(&lex) {
+    let lex = lexically_normalize_slashes(trimmed);
+    if !lex.is_empty() && path_str_is_exempt(&lex) {
         return true;
     }
-    if let Some(cand) = host_candidate_path(raw, workspace_root)
-        && let Ok(canon) = fs::canonicalize(&cand)
-    {
-        let clean = strip_windows_verbatim_prefix(&canon);
-        if path_str_is_exempt(&clean.to_string_lossy()) {
-            return true;
+    if let Some(cand) = host_candidate_path(trimmed, workspace_root) {
+        if let Ok(canon) = fs::canonicalize(&cand) {
+            let clean = strip_windows_verbatim_prefix(&canon);
+            if path_str_is_exempt(&clean.to_string_lossy()) {
+                return true;
+            }
+        } else if let Some(parent) = cand.parent()
+            && let Some(fname) = cand.file_name()
+            && let Ok(canon_parent) = fs::canonicalize(parent)
+        {
+            let joined = strip_windows_verbatim_prefix(&canon_parent).join(fname);
+            if path_str_is_exempt(&joined.to_string_lossy()) {
+                return true;
+            }
+        }
+        // Also inspect symlink targets (up to 8 hops) so broken/dangling symlinks to exempt
+        // rule/watchdog/spilled-output paths are recognized before display_path truncation.
+        let mut cur = cand;
+        for _ in 0..8 {
+            match fs::read_link(&cur) {
+                Ok(target) => {
+                    if path_str_is_exempt(&target.to_string_lossy()) {
+                        return true;
+                    }
+                    let next = if target.is_absolute() {
+                        target
+                    } else {
+                        cur.parent().map(|p| p.join(&target)).unwrap_or(target)
+                    };
+                    let next_lex = lexically_normalize_slashes(&next.to_string_lossy());
+                    if !next_lex.is_empty() && path_str_is_exempt(&next_lex) {
+                        return true;
+                    }
+                    cur = next;
+                }
+                Err(_) => break,
+            }
         }
     }
     false
@@ -1995,20 +2030,24 @@ pub fn render_step_with_options(
                 .unwrap_or(step.tool_calls.as_slice());
 
             // Record tool pairings (`s + 1 + i`), checking ALL candidate paths logically and
-            // canonically BEFORE constructing `ToolRef` so sensitive paths are NEVER persisted (M3).
+            // canonically BEFORE constructing `ToolRef` so sensitive paths are NEVER persisted (M3)
+            // and masking exemptions are evaluated BEFORE `display_path` is truncated to 160 B.
             for (i, tc) in effective_calls.iter().enumerate() {
                 let candidates = extract_candidate_paths(tc);
                 let is_sensitive = candidates
                     .iter()
                     .any(|p| is_sensitive_candidate_path(p, opts.workspace_root, redact_globs));
-                let (display_path, line_range) = if is_sensitive {
-                    (None, None)
+                let (display_path, line_range, is_masking_exempt) = if is_sensitive {
+                    (None, None, false)
                 } else {
+                    let is_exempt = candidates
+                        .iter()
+                        .any(|p| is_exempt_read_file_path(p, opts.workspace_root));
                     let dp = candidates.first().and_then(|p| {
                         format_non_sensitive_display_path(p, opts.workspace_root, redact_globs)
                     });
                     let lr = extract_tool_line_range(tc);
-                    (dp, lr)
+                    (dp, lr, is_exempt)
                 };
                 let async_kind = classify_async_tool(&tc.name);
                 let is_daemon = matches!(
@@ -2041,6 +2080,7 @@ pub fn render_step_with_options(
                         is_daemon,
                         display_path,
                         line_range,
+                        is_masking_exempt,
                         async_kind,
                         async_action,
                         async_target,
@@ -2233,6 +2273,7 @@ pub fn render_step_with_options(
             };
             if is_binary_or_media
                 || is_upstream_truncated
+                || tref.is_masking_exempt
                 || is_exempt_read_file_path(display_path, opts.workspace_root)
             {
                 return verbatim(full_rendered, async_events);
@@ -3525,5 +3566,208 @@ mod tests {
         let agents_r = render_mode("AGENTS.md", &rule_mid, ReadFileRenderMode::Compact);
         assert!(!agents_r.masked);
         assert!(agents_r.text.contains("CRITICAL_MID_RULE"));
+    }
+
+    #[test]
+    fn deep_over_160b_exempt_paths_stay_verbatim_and_legacy_tool_ref_deserializes() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let deep_rel_dir = format!(
+            "packages/{}",
+            (0..12)
+                .map(|i| format!("nested_component_{i:02}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        assert!(
+            deep_rel_dir.len() > TOOL_REF_DISPLAY_PATH_MAX_BYTES,
+            "test dir must exceed 160 B: {}",
+            deep_rel_dir.len()
+        );
+        fs::create_dir_all(ws.join(&deep_rel_dir)).unwrap();
+
+        let deep_agents = ws.join(&deep_rel_dir).join("AGENTS.md");
+        fs::write(&deep_agents, "DEEP_AGENTS_DISK_CONTENT").unwrap();
+        let deep_agents_rel = format!("{deep_rel_dir}/AGENTS.md");
+        assert!(deep_agents_rel.len() > TOOL_REF_DISPLAY_PATH_MAX_BYTES);
+
+        let deep_spilled = format!(
+            "/tmp/antigravity/{}/.system_generated/steps/99/output.txt",
+            "conversation_prefix_segment_".repeat(7)
+        );
+        assert!(deep_spilled.len() > TOOL_REF_DISPLAY_PATH_MAX_BYTES);
+
+        let deep_rules = format!("{deep_rel_dir}/.agents/rules/security.md");
+        assert!(deep_rules.len() > TOOL_REF_DISPLAY_PATH_MAX_BYTES);
+
+        #[cfg(unix)]
+        let (symlink_to_deep_agents, deep_dangling_agents_symlink) = {
+            use std::os::unix::fs::symlink;
+            // Short symlink resolving to a >160 B canonical `AGENTS.md` (so canonicalized
+            // `display_path` itself gets truncated to 160 B with "...").
+            let short_link = ws.join("alias_to_deep_agents.txt");
+            symlink(&deep_agents, &short_link).unwrap();
+            // Deep >160 B dangling symlink pointing to `AGENTS.md`.
+            let dangling = ws.join(&deep_rel_dir).join("dangling_alias.txt");
+            symlink("nonexistent_dir/AGENTS.md", &dangling).unwrap();
+            (short_link, dangling)
+        };
+
+        let compact = tmp.path().join("transcript.jsonl");
+        let cfg = Config::default();
+        let globs = cfg.build_redact_globset();
+        let body = format!(
+            "{}\nCRITICAL_DEEP_RULE_AT_MID_OFFSET\n{}",
+            "# Deep Rule Header\n".repeat(75), // ~1,425 B (elided under 1024+600 B Compact, visible under 2048+1024 B Full)
+            "- trailing item\n".repeat(140),
+        );
+        assert!(body.len() > 3500);
+
+        let live_compact = RenderOptions::live(Some(&ws), ReadFileRenderMode::Compact);
+        let live_locator = RenderOptions::live(Some(&ws), ReadFileRenderMode::Locator);
+        let digest_opts = RenderOptions::digest(Some(&ws), ReadFileRenderMode::Locator, None);
+
+        let mut cases: Vec<(&str, String)> = vec![
+            (
+                "deep AGENTS.md (abs)",
+                deep_agents.to_string_lossy().into_owned(),
+            ),
+            ("deep AGENTS.md (rel)", deep_agents_rel),
+            ("deep spilled output.txt", deep_spilled),
+            ("deep .agents/rules", deep_rules),
+        ];
+        #[cfg(unix)]
+        {
+            cases.push((
+                "symlink to deep AGENTS.md",
+                symlink_to_deep_agents.to_string_lossy().into_owned(),
+            ));
+            cases.push((
+                "deep dangling symlink to AGENTS.md",
+                deep_dangling_agents_symlink.to_string_lossy().into_owned(),
+            ));
+        }
+
+        for (label, path) in cases {
+            for opts in [live_compact, live_locator, digest_opts] {
+                let mut pairing = BTreeMap::new();
+                let mut full_reader = FullTranscriptReader::for_compact_path(&compact);
+                let planner = RawStep {
+                    step_index: Some(40),
+                    step_type: "PLANNER_RESPONSE".into(),
+                    status: "DONE".into(),
+                    tool_calls: vec![RawToolCall {
+                        name: "read_file".into(),
+                        args: BTreeMap::from([
+                            (
+                                "Path".into(),
+                                Value::String(serde_json::to_string(&path).unwrap()),
+                            ),
+                            ("StartLine".into(), Value::String("1".into())),
+                            ("EndLine".into(), Value::String("250".into())),
+                        ]),
+                    }],
+                    ..Default::default()
+                };
+                let _ = render_step_with_options(
+                    &planner,
+                    1,
+                    None,
+                    &mut pairing,
+                    &mut full_reader,
+                    &cfg,
+                    &globs,
+                    opts,
+                );
+                let tref = pairing.get(&41).unwrap();
+                let dp = tref.display_path.as_deref().unwrap();
+                assert!(
+                    dp.len() <= TOOL_REF_DISPLAY_PATH_MAX_BYTES && dp.ends_with("..."),
+                    "{label}: expected truncated display_path <= 160 B ending in '...', got {dp:?}"
+                );
+                assert!(
+                    tref.is_masking_exempt,
+                    "{label}: ToolRef.is_masking_exempt must be computed before 160 B truncation"
+                );
+                assert!(
+                    !is_exempt_read_file_path(dp, opts.workspace_root),
+                    "{label}: truncated display_path {dp:?} should no longer match suffix alone"
+                );
+
+                let generic_step = RawStep {
+                    step_index: Some(41),
+                    step_type: "GENERIC".into(),
+                    status: "DONE".into(),
+                    content: body.clone(),
+                    ..Default::default()
+                };
+                let r = render_step_with_options(
+                    &generic_step,
+                    2,
+                    None,
+                    &mut pairing,
+                    &mut full_reader,
+                    &cfg,
+                    &globs,
+                    opts,
+                );
+                assert!(
+                    !r.masked,
+                    "{label} (in_digest={}, mode={:?}) must stay verbatim (unmasked): {}",
+                    opts.in_digest, opts.read_file_render, r.text
+                );
+                assert!(
+                    r.text.contains("CRITICAL_DEEP_RULE_AT_MID_OFFSET"),
+                    "{label} (in_digest={}, mode={:?}) lost mid-file content: {}",
+                    opts.in_digest,
+                    opts.read_file_render,
+                    r.text
+                );
+                assert!(
+                    !r.text.contains("content omitted"),
+                    "{label} (in_digest={}, mode={:?}) must never emit Locator: {}",
+                    opts.in_digest,
+                    opts.read_file_render,
+                    r.text
+                );
+            }
+        }
+
+        // Backwards compatibility: legacy ToolRef JSON without `is_masking_exempt` deserializes
+        // to `false`, and short exempt `display_path` values still stay exempt via fallback check.
+        let legacy_json = r#"{"name":"read_file","summary":"AGENTS.md","is_sensitive":false,"is_daemon":false,"display_path":"AGENTS.md"}"#;
+        let legacy_ref: ToolRef = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy_ref.is_masking_exempt);
+        assert_eq!(legacy_ref.display_path.as_deref(), Some("AGENTS.md"));
+        assert!(
+            !serde_json::to_string(&legacy_ref)
+                .unwrap()
+                .contains("is_masking_exempt")
+        );
+
+        let mut legacy_pairing = BTreeMap::from([(51i64, legacy_ref)]);
+        let mut full_reader = FullTranscriptReader::for_compact_path(&compact);
+        let generic_legacy = RawStep {
+            step_index: Some(51),
+            step_type: "GENERIC".into(),
+            status: "DONE".into(),
+            content: body,
+            ..Default::default()
+        };
+        let gl = render_step_with_options(
+            &generic_legacy,
+            2,
+            None,
+            &mut legacy_pairing,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            digest_opts,
+        );
+        assert!(
+            !gl.masked && gl.text.contains("CRITICAL_DEEP_RULE_AT_MID_OFFSET"),
+            "legacy ToolRef with short AGENTS.md display_path must remain exempt: {}",
+            gl.text
+        );
     }
 }
