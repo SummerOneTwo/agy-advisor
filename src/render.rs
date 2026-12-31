@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -9,12 +10,18 @@ use regex::Regex;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::config::{Config, ReadFileRenderMode, strip_windows_verbatim_prefix};
+use crate::config::{
+    Config, ReadFileRenderMode, compute_privacy_policy_sha256, strip_windows_verbatim_prefix,
+};
 use crate::safety;
 use crate::state::{
     AsyncHandle, AsyncToolKind, TOOL_REF_DISPLAY_PATH_MAX_BYTES, TOOL_REF_LINE_RANGE_MAX_BYTES,
     ToolRef, sha256_hex,
 };
+
+/// Safe upper bound on re-reading a single originating `PLANNER_RESPONSE` JSONL line during
+/// cross-page privacy policy re-evaluation (MF3-2).
+const MAX_TOOL_REF_SOURCE_LINE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub const PRIORITY_ARG_KEYS: &[&str] = &[
     "Path",
@@ -225,8 +232,12 @@ pub fn classify_row_signal(step: &RawStep, in_control_turn: bool) -> RowSignal {
             if step.source == "SYSTEM_SDK" || step.content.contains("<advisor-feedback") {
                 return RowSignal::default();
             }
-            let is_priority = step.content.contains("Task finished with result:")
-                || (step.content.contains("[Message]") && step.content.contains("sender="));
+            let env = parse_background_task_envelope(&step.content);
+            let is_priority = match env.update {
+                BackgroundTaskUpdate::Running => false,
+                BackgroundTaskUpdate::Terminal(_) => true,
+                BackgroundTaskUpdate::Unknown => env.sender.is_some(),
+            };
             RowSignal {
                 substantive_tool_count: 0,
                 is_substantive: is_priority,
@@ -425,104 +436,16 @@ fn host_candidate_path(raw: &str, workspace_root: Option<&Path>) -> Option<PathB
     Some(ws.join(rel))
 }
 
-fn matches_sensitive_or_workspace_relative(
-    path_str: &str,
-    workspace_root: Option<&Path>,
-    redact_globs: &GlobSet,
-) -> bool {
-    if path_str.is_empty() {
-        return false;
-    }
-    if safety::is_sensitive_path(path_str, redact_globs) {
-        return true;
-    }
-    if let Some(ws) = workspace_root
-        && let Some(rel) = relativize_if_confined_dir_or_lexical(path_str, ws)
-        && safety::is_sensitive_path(&rel, redact_globs)
-    {
-        return true;
-    }
-    false
-}
-
 /// Run logical, lexically normalized, workspace-relativized, canonical, and symlink-target
-/// sensitive-path checks (M3 + MF-R4B) so neither `..` obfuscation, symlinks to `.env`/keys,
-/// nor absolute paths matching workspace-relative globs (e.g. `vault/**`) can bypass redaction.
+/// sensitive-path checks via Wave 1's authoritative `safety::is_sensitive_path_in_workspace`
+/// (MF3-4: canonical NEVER overrides logical — reverse symlinks `/ws/vault/link -> /ws/public/ok`
+/// AND forward symlinks `/ws/public/alias -> /ws/vault/secret` both match `vault/**`!).
 pub fn is_sensitive_candidate_path(
     raw: &str,
     workspace_root: Option<&Path>,
     redact_globs: &GlobSet,
 ) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if matches_sensitive_or_workspace_relative(trimmed, workspace_root, redact_globs) {
-        return true;
-    }
-    let lex = lexically_normalize_slashes(trimmed);
-    if !lex.is_empty()
-        && matches_sensitive_or_workspace_relative(&lex, workspace_root, redact_globs)
-    {
-        return true;
-    }
-    if let Some(cand) = host_candidate_path(trimmed, workspace_root) {
-        if let Ok(canon) = fs::canonicalize(&cand) {
-            let clean = strip_windows_verbatim_prefix(&canon);
-            if matches_sensitive_or_workspace_relative(
-                &clean.to_string_lossy(),
-                workspace_root,
-                redact_globs,
-            ) {
-                return true;
-            }
-        } else if let Some(parent) = cand.parent()
-            && let Some(fname) = cand.file_name()
-            && let Ok(canon_parent) = fs::canonicalize(parent)
-        {
-            let joined = strip_windows_verbatim_prefix(&canon_parent).join(fname);
-            if matches_sensitive_or_workspace_relative(
-                &joined.to_string_lossy(),
-                workspace_root,
-                redact_globs,
-            ) {
-                return true;
-            }
-        }
-        // Also inspect symlink targets (up to 8 hops) so broken/dangling symlinks to `.env`
-        // or workspace-relative sensitive paths are still classified as sensitive before any
-        // path string is persisted.
-        let mut cur = cand;
-        for _ in 0..8 {
-            match fs::read_link(&cur) {
-                Ok(target) => {
-                    if matches_sensitive_or_workspace_relative(
-                        &target.to_string_lossy(),
-                        workspace_root,
-                        redact_globs,
-                    ) {
-                        return true;
-                    }
-                    let next = if target.is_absolute() {
-                        target
-                    } else {
-                        cur.parent().map(|p| p.join(&target)).unwrap_or(target)
-                    };
-                    let next_lex = lexically_normalize_slashes(&next.to_string_lossy());
-                    if matches_sensitive_or_workspace_relative(
-                        &next_lex,
-                        workspace_root,
-                        redact_globs,
-                    ) {
-                        return true;
-                    }
-                    cur = next;
-                }
-                Err(_) => break,
-            }
-        }
-    }
-    false
+    safety::is_sensitive_path_in_workspace(raw, workspace_root, redact_globs)
 }
 
 /// Extract ALL candidate decoded paths from a tool call across unified `PATH_ARG_KEYS`
@@ -623,7 +546,11 @@ pub(crate) fn resolve_confined_workspace_file(
     if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
         return None;
     }
-    if safety::is_sensitive_path(&canon_target.to_string_lossy(), redact_globs) {
+    if safety::is_sensitive_path_in_workspace(
+        &canon_target.to_string_lossy(),
+        Some(workspace_root),
+        redact_globs,
+    ) {
         return None;
     }
     let meta = fs::metadata(&canon_target).ok()?;
@@ -746,7 +673,9 @@ fn format_non_sensitive_display_path_checked(
         trimmed.to_string()
     };
     let scrubbed = safety::scrub(&chosen);
-    if scrubbed.is_empty() || safety::is_sensitive_path(&scrubbed, redact_globs) {
+    if scrubbed.is_empty()
+        || safety::is_sensitive_path_in_workspace(&scrubbed, workspace_root, redact_globs)
+    {
         return None;
     }
     let truncated = scrubbed.len() > TOOL_REF_DISPLAY_PATH_MAX_BYTES;
@@ -1257,6 +1186,220 @@ pub enum CommandBodyVerdict {
     ExplicitSuccess,
     Failed { exit_code: Option<i32> },
     Inconclusive,
+}
+
+/// Structured background task update parsed from a `SYSTEM_MESSAGE` envelope (SF3-5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundTaskUpdate {
+    /// Explicit mid-run progress / still-running notification: keeps task `Running` in BOTH the
+    /// digest ledger AND live `ReviewCursor.pending_async` (NEVER emits `CloseBySender`).
+    Running,
+    /// Explicit anchored terminal task completion envelope with the parent task's own verdict
+    /// (parsed strictly from the envelope status line, never overridden by body subprocess codes).
+    Terminal(CommandBodyVerdict),
+    /// Non-terminal, unrecognized, or conflicting envelope evidence. Keeps a `Running` command as
+    /// `Running` in the digest ledger; in live async, closes non-running sender handles (e.g.
+    /// schedule timer wakeups or subagent replies) when a sender is present.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedBackgroundTaskEnvelope {
+    pub sender: Option<String>,
+    pub update: BackgroundTaskUpdate,
+}
+
+fn envelope_status_exit_code_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:command\s+failed\s+with\s+exit\s+(?:code|status)|(?:command\s+|process\s+)?exited\s+with\s+(?:exit\s+)?(?:code|status)|exit\s+(?:code|status)|return\s+code)\s*[:=]?\s*(-?\d+)\b",
+        )
+        .expect("valid envelope status exit code regex")
+    })
+}
+
+fn envelope_status_failure_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:failed|failure|error|panic|panicked|timed\s+out|killed|terminated\s+by\s+signal|aborted|abort|exception)\b",
+        )
+        .expect("valid envelope status failure regex")
+    })
+}
+
+fn strip_ascii_ci_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() < prefix.len() || !s.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    if s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn parse_envelope_status_line(status_line: &str) -> BackgroundTaskUpdate {
+    let trimmed = status_line.trim();
+    if trimmed.is_empty() {
+        return BackgroundTaskUpdate::Terminal(CommandBodyVerdict::Inconclusive);
+    }
+    let mut codes = Vec::new();
+    for caps in envelope_status_exit_code_regex().captures_iter(trimmed) {
+        if let Some(m) = caps.get(1)
+            && let Ok(code) = m.as_str().parse::<i32>()
+        {
+            codes.push(code);
+        }
+    }
+    let has_failure_indicator = signal_or_timeout_regex().is_match(trimmed)
+        || envelope_status_failure_regex().is_match(trimmed);
+    let has_zero = codes.contains(&0);
+    let non_zero: Vec<i32> = codes.iter().copied().filter(|&c| c != 0).collect();
+
+    if has_zero && !non_zero.is_empty() {
+        // Conflicting exit codes on the envelope status line itself -> stay Unknown/Running.
+        return BackgroundTaskUpdate::Unknown;
+    }
+    if has_zero {
+        if has_failure_indicator {
+            // Conflicting failure wording alongside exit 0 on the envelope line -> stay Unknown.
+            return BackgroundTaskUpdate::Unknown;
+        }
+        return BackgroundTaskUpdate::Terminal(CommandBodyVerdict::ExplicitSuccess);
+    }
+    if !non_zero.is_empty() {
+        let unique_code = non_zero
+            .first()
+            .copied()
+            .filter(|&first| non_zero.iter().all(|&c| c == first));
+        return BackgroundTaskUpdate::Terminal(CommandBodyVerdict::Failed {
+            exit_code: unique_code,
+        });
+    }
+    if has_failure_indicator {
+        return BackgroundTaskUpdate::Terminal(CommandBodyVerdict::Failed { exit_code: None });
+    }
+    BackgroundTaskUpdate::Terminal(CommandBodyVerdict::Inconclusive)
+}
+
+/// Shared structured parser for `SYSTEM_MESSAGE` background task envelopes used by BOTH the
+/// digest verification ledger (`transcript.rs`) and live `ReviewCursor.pending_async` (`render.rs`)
+/// (SF3-5).
+///
+/// - Anchors header parsing strictly to the `[Message]` framing line (or first line when
+///   senderless), NEVER matching arbitrary full-body `.contains(...)`.
+/// - Classifies `"still running"` / `"Progress update:"` framing as `BackgroundTaskUpdate::Running`
+///   so live `pending_async` handles are NEVER prematurely closed.
+/// - Determines parent task verdicts strictly from the envelope's own status/exit line, NEVER
+///   allowing a quoted subprocess `exit 0` in the body to override a failed parent task.
+pub fn parse_background_task_envelope(content: &str) -> ParsedBackgroundTaskEnvelope {
+    let trimmed_outer = match content.rsplit_once("<SYSTEM_MESSAGE>") {
+        Some((_, after)) => after.trim_start(),
+        None => content.trim_start(),
+    };
+    let (header_line, body_after_header) = match trimmed_outer.split_once('\n') {
+        Some((h, rest)) => (h, rest),
+        None => (trimmed_outer, ""),
+    };
+
+    let (sender, first_payload_line, remaining_body) = if header_line.starts_with("[Message]")
+        && header_line
+            .as_bytes()
+            .get("[Message]".len())
+            .is_none_or(|b| b.is_ascii_whitespace())
+    {
+        let (meta_part, payload_first) = match header_line.find("content=") {
+            Some(pos) => (&header_line[..pos], &header_line[pos + "content=".len()..]),
+            None => (header_line, ""),
+        };
+        let sender = meta_part.find("sender=").and_then(|pos| {
+            let after = &meta_part[pos + "sender=".len()..];
+            let token: String = after
+                .chars()
+                .take_while(|c| {
+                    !c.is_whitespace() && *c != '"' && *c != '\'' && *c != ',' && *c != ']'
+                })
+                .collect();
+            (!token.is_empty()).then_some(token)
+        });
+        (sender, payload_first, body_after_header)
+    } else {
+        (None, header_line, body_after_header)
+    };
+
+    let first_trimmed = first_payload_line.trim();
+    let first_low = first_trimmed.to_ascii_lowercase();
+
+    // 1. Explicit still-running / progress notification on the envelope header line.
+    if first_low.contains("still running")
+        || first_low.starts_with("progress update:")
+        || first_low.starts_with("task progress:")
+    {
+        return ParsedBackgroundTaskEnvelope {
+            sender,
+            update: BackgroundTaskUpdate::Running,
+        };
+    }
+
+    // 2. Anchored wrapper terminal task headers (`Task finished with result:`, `Task finished:`,
+    //    `Command finished`). Inspect ONLY the header's own status tail (or the immediate first
+    //    non-empty line if the wrapper ended with a bare colon), NEVER arbitrary body lines!
+    let wrapper_tail = strip_ascii_ci_prefix(first_trimmed, "task finished with result:")
+        .or_else(|| strip_ascii_ci_prefix(first_trimmed, "task finished:"))
+        .or_else(|| {
+            strip_ascii_ci_prefix(first_trimmed, "command finished")
+                .filter(|rest| rest.is_empty() || rest.starts_with([':', ' ', '\t', '(', ',', '.']))
+        });
+    if let Some(raw_tail) = wrapper_tail {
+        let cleaned_tail = raw_tail.trim_start_matches([':', ' ', '\t']);
+        let status_line = if !cleaned_tail.is_empty() {
+            cleaned_tail
+        } else {
+            remaining_body
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("")
+        };
+        return ParsedBackgroundTaskEnvelope {
+            sender,
+            update: parse_envelope_status_line(status_line),
+        };
+    }
+
+    // 3. Direct anchored exit/signal/timeout status line at the start of the envelope payload.
+    const DIRECT_TERMINAL_PREFIXES: &[&str] = &[
+        "command failed with exit",
+        "command exited with",
+        "process exited with",
+        "exited with exit ",
+        "exited with code",
+        "exited with status",
+        "exit code",
+        "exit status",
+        "command timed out",
+        "task timed out",
+        "command killed by signal",
+        "command terminated by signal",
+        "process killed by signal",
+        "process terminated by signal",
+    ];
+    if DIRECT_TERMINAL_PREFIXES
+        .iter()
+        .any(|p| first_low.starts_with(p))
+    {
+        return ParsedBackgroundTaskEnvelope {
+            sender,
+            update: parse_envelope_status_line(first_trimmed),
+        };
+    }
+
+    ParsedBackgroundTaskEnvelope {
+        sender,
+        update: BackgroundTaskUpdate::Unknown,
+    }
 }
 
 fn line_exit_code_regex() -> &'static Regex {
@@ -1810,6 +1953,13 @@ pub struct RenderOptions<'a> {
     pub thinking_max_bytes: usize,
     pub modified_paths: Option<&'a BTreeSet<String>>,
     pub modified_paths_overflowed: bool,
+    /// Compact `transcript.jsonl` path used to re-read originating `PLANNER_RESPONSE` lines on
+    /// cross-page privacy policy changes (MF3-2).
+    pub transcript_path: Option<&'a Path>,
+    /// Exact `(byte_offset, byte_len)` of the current JSONL line in `transcript.jsonl` (MF3-2).
+    pub source_line_locator: Option<(u64, u64)>,
+    /// Precomputed `compute_privacy_policy_sha256(cfg)` for this batch/digest render (MF3-2).
+    pub privacy_policy_sha256: Option<&'a str>,
 }
 
 impl<'a> RenderOptions<'a> {
@@ -1821,6 +1971,9 @@ impl<'a> RenderOptions<'a> {
             thinking_max_bytes: 2048,
             modified_paths: None,
             modified_paths_overflowed: false,
+            transcript_path: None,
+            source_line_locator: None,
+            privacy_policy_sha256: None,
         }
     }
 
@@ -1836,6 +1989,9 @@ impl<'a> RenderOptions<'a> {
             thinking_max_bytes: 512,
             modified_paths,
             modified_paths_overflowed: false,
+            transcript_path: None,
+            source_line_locator: None,
+            privacy_policy_sha256: None,
         }
     }
 
@@ -1848,6 +2004,129 @@ impl<'a> RenderOptions<'a> {
         self.modified_paths_overflowed = overflowed;
         self
     }
+
+    pub fn with_transcript_path(mut self, transcript_path: Option<&'a Path>) -> Self {
+        self.transcript_path = transcript_path;
+        self
+    }
+
+    pub fn with_source_line_locator(mut self, locator: Option<(u64, u64)>) -> Self {
+        self.source_line_locator = locator;
+        self
+    }
+
+    pub fn with_privacy_policy_sha256(mut self, sha: Option<&'a str>) -> Self {
+        self.privacy_policy_sha256 = sha;
+        self
+    }
+}
+
+/// Re-read the bounded originating `PLANNER_RESPONSE` line from `transcript_path` at
+/// `(source_byte_offset, source_byte_len)` (refusing symlinks and non-regular files), verify the
+/// paired tool call matches `(generic_step_idx, tool_ref.name)`, and re-evaluate ALL candidate
+/// paths against `safety::is_sensitive_path_in_workspace` (MF3-2).
+///
+/// Fails closed (`true` = sensitive -> emit redaction placeholder) if ANY candidate path is now
+/// sensitive OR if the source line cannot be opened, verified, parsed, or had truncated
+/// `tool_calls`.
+fn reverify_tool_ref_sensitive_from_source(
+    transcript_path: Option<&Path>,
+    tool_ref: &ToolRef,
+    generic_step_idx: i64,
+    workspace_root: Option<&Path>,
+    redact_globs: &GlobSet,
+) -> bool {
+    let Some(path) = transcript_path else {
+        return true;
+    };
+    let (Some(off), Some(len)) = (tool_ref.source_byte_offset, tool_ref.source_byte_len) else {
+        return true;
+    };
+    if len == 0 || len > MAX_TOOL_REF_SOURCE_LINE_BYTES {
+        return true;
+    }
+
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut oo = OpenOptions::new();
+        oo.read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        match oo.open(path) {
+            Ok(f) => f,
+            Err(_) => return true,
+        }
+    };
+    #[cfg(not(unix))]
+    let mut file = {
+        match fs::symlink_metadata(path) {
+            Ok(lm) if !lm.file_type().is_symlink() && lm.file_type().is_file() => {}
+            _ => return true,
+        }
+        match File::open(path) {
+            Ok(f) => f,
+            Err(_) => return true,
+        }
+    };
+
+    let Ok(meta) = file.metadata() else {
+        return true;
+    };
+    if !meta.is_file() {
+        return true;
+    }
+    let Some(end) = off.checked_add(len) else {
+        return true;
+    };
+    if end > meta.len() {
+        return true;
+    }
+    if file.seek(SeekFrom::Start(off)).is_err() {
+        return true;
+    }
+    let mut buf = vec![0u8; len as usize];
+    if file.read_exact(&mut buf).is_err() {
+        return true;
+    }
+    let Ok(line_str) = std::str::from_utf8(&buf) else {
+        return true;
+    };
+    let Ok(parsed) = serde_json::from_str::<RawStep>(line_str) else {
+        return true;
+    };
+    if parsed.step_type != "PLANNER_RESPONSE" {
+        return true;
+    }
+    let Some(p_idx) = parsed.valid_step_index() else {
+        return true;
+    };
+    let Some(diff) = generic_step_idx
+        .checked_sub(p_idx)
+        .and_then(|d| d.checked_sub(1))
+    else {
+        return true;
+    };
+    let Ok(tc_idx) = usize::try_from(diff) else {
+        return true;
+    };
+    let Some(tc) = parsed.tool_calls.get(tc_idx) else {
+        return true;
+    };
+    if tc.name != tool_ref.name {
+        return true;
+    }
+    if extract_candidate_paths(tc)
+        .iter()
+        .any(|p| safety::is_sensitive_path_in_workspace(p, workspace_root, redact_globs))
+    {
+        return true;
+    }
+    // If compact `tool_calls` were truncated upstream, we cannot prove all untruncated path
+    // arguments are non-sensitive from this line alone -> fail closed.
+    if parsed.truncated_fields.iter().any(|f| f == "tool_calls") {
+        return true;
+    }
+    false
 }
 
 fn format_read_file_meta(line_range: Option<&str>, observed_bytes: usize) -> String {
@@ -1945,18 +2224,6 @@ fn extract_sent_message_recipient(content: &str) -> Option<String> {
     let end = rest.find('"')?;
     let id = rest[..end].trim();
     (!id.is_empty()).then(|| id.to_string())
-}
-
-pub(crate) fn extract_message_sender(content: &str) -> Option<String> {
-    let msg_pos = content.find("[Message]")?;
-    let rest = &content[msg_pos..];
-    let sender_pos = rest.find("sender=")?;
-    let after = &rest[sender_pos + "sender=".len()..];
-    let token: String = after
-        .chars()
-        .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != ',' && *c != ']')
-        .collect();
-    (!token.is_empty()).then_some(token)
 }
 
 fn step_result_succeeded(step: &RawStep) -> bool {
@@ -2207,8 +2474,18 @@ pub fn render_step_with_options(
                 .unwrap_or(step.tool_calls.as_slice());
 
             // Record tool pairings (`s + 1 + i`), checking ALL candidate paths logically and
-            // canonically BEFORE constructing `ToolRef` so sensitive paths are NEVER persisted (M3)
-            // and masking exemptions are evaluated BEFORE `display_path` is truncated to 160 B.
+            // canonically BEFORE constructing `ToolRef` so sensitive paths are NEVER persisted (M3),
+            // masking exemptions are evaluated BEFORE `display_path` is truncated to 160 B, and
+            // exact source line locator + `privacy_policy_sha256` are stamped for cross-page
+            // re-evaluation on policy tightening (MF3-2).
+            let policy_sha: Cow<'_, str> = match opts.privacy_policy_sha256 {
+                Some(s) => Cow::Borrowed(s),
+                None => Cow::Owned(compute_privacy_policy_sha256(cfg)),
+            };
+            let (source_byte_offset, source_byte_len) = match opts.source_line_locator {
+                Some((off, len)) => (Some(off), Some(len)),
+                None => (None, None),
+            };
             for (i, tc) in effective_calls.iter().enumerate() {
                 let candidates = extract_candidate_paths(tc);
                 let is_sensitive = candidates
@@ -2272,6 +2549,9 @@ pub fn render_step_with_options(
                         async_action,
                         async_target,
                         async_targets,
+                        source_byte_offset,
+                        source_byte_len,
+                        privacy_policy_sha256: Some(policy_sha.as_ref().to_string()),
                     },
                 );
             }
@@ -2342,9 +2622,11 @@ pub fn render_step_with_options(
             }
         }
         "GENERIC" => {
-            let tool_ref = pairing.get(&step_idx);
-            let tool_name = tool_ref.map(|t| t.name.as_str()).unwrap_or("tool");
-            if is_render_meta_tool(tool_name) {
+            let tool_name_owned = pairing
+                .get(&step_idx)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| "tool".to_string());
+            if is_render_meta_tool(&tool_name_owned) {
                 return RenderedStep {
                     text: String::new(),
                     meaningful: false,
@@ -2356,14 +2638,53 @@ pub fn render_step_with_options(
                 };
             }
             // Funnel Step 1: Preserve existing async lifecycle event extraction verbatim.
-            let async_events = extract_generic_async_events(step, step_idx, tool_ref);
+            let async_events = extract_generic_async_events(step, step_idx, pairing.get(&step_idx));
 
-            // Funnel Step 2: Sensitive path redaction (including defense-in-depth recheck on
-            // `display_path` in case config globs or symlinks changed after PLANNER_RESPONSE).
-            let path_now_sensitive = tool_ref
-                .and_then(|t| t.display_path.as_deref())
-                .is_some_and(|p| is_sensitive_candidate_path(p, opts.workspace_root, redact_globs));
-            if tool_ref.is_some_and(|t| t.is_sensitive) || path_now_sensitive {
+            // Funnel Step 2: Sensitive path redaction + MF3-2 cross-page privacy policy tightening
+            // re-evaluation. When `ToolRef.privacy_policy_sha256` differs from the current policy
+            // (or is `None` / legacy while `redact_path_globs` is non-empty), re-read the bounded
+            // originating `PLANNER_RESPONSE` line from `transcript_path` and check ALL candidate
+            // paths (including multi-path calls & >160 B raw paths), failing closed if unreadable!
+            let has_redact_globs = cfg.redact_path_globs.iter().any(|g| !g.trim().is_empty());
+            let current_policy_sha: Cow<'_, str> = match opts.privacy_policy_sha256 {
+                Some(s) => Cow::Borrowed(s),
+                None => Cow::Owned(compute_privacy_policy_sha256(cfg)),
+            };
+            let mut is_sensitive_now = pairing.get(&step_idx).is_some_and(|t| t.is_sensitive);
+            if !is_sensitive_now && let Some(tref) = pairing.get(&step_idx) {
+                let display_now_sensitive = tref.display_path.as_deref().is_some_and(|p| {
+                    is_sensitive_candidate_path(p, opts.workspace_root, redact_globs)
+                });
+                let policy_mismatch_or_legacy = has_redact_globs
+                    && tref.privacy_policy_sha256.as_deref() != Some(current_policy_sha.as_ref());
+                if display_now_sensitive {
+                    is_sensitive_now = true;
+                } else if policy_mismatch_or_legacy {
+                    is_sensitive_now = reverify_tool_ref_sensitive_from_source(
+                        opts.transcript_path,
+                        tref,
+                        step_idx,
+                        opts.workspace_root,
+                        redact_globs,
+                    );
+                }
+                if is_sensitive_now {
+                    if let Some(tmut) = pairing.get_mut(&step_idx) {
+                        tmut.is_sensitive = true;
+                        tmut.summary = "[redacted: sensitive path]".to_string();
+                        tmut.display_path = None;
+                        tmut.display_path_truncated = false;
+                        tmut.line_range = None;
+                        tmut.is_masking_exempt = false;
+                        tmut.privacy_policy_sha256 = Some(current_policy_sha.into_owned());
+                    }
+                } else if policy_mismatch_or_legacy && let Some(tmut) = pairing.get_mut(&step_idx) {
+                    tmut.privacy_policy_sha256 = Some(current_policy_sha.into_owned());
+                }
+            }
+            let tool_ref = pairing.get(&step_idx);
+            let tool_name = tool_name_owned.as_str();
+            if is_sensitive_now {
                 return RenderedStep {
                     text: format!(
                         "[step {step_idx}] ← {tool_name} [{}]: [redacted: sensitive path]\n",
@@ -2575,10 +2896,24 @@ pub fn render_step_with_options(
                 };
             }
             let mut async_events = Vec::new();
-            if let Some(sender) = extract_message_sender(&step.content) {
-                async_events.push(AsyncStepEvent::CloseBySender(sender));
-            } else if step.content.contains("Task finished with result:") {
-                async_events.push(AsyncStepEvent::CloseOldestTask);
+            let env = parse_background_task_envelope(&step.content);
+            match env.update {
+                BackgroundTaskUpdate::Running => {
+                    // SF3-5: Explicit "still running" / progress update MUST NOT emit
+                    // `CloseBySender` (preserves live `pending_async` handle!).
+                }
+                BackgroundTaskUpdate::Terminal(_) => {
+                    if let Some(sender) = env.sender {
+                        async_events.push(AsyncStepEvent::CloseBySender(sender));
+                    } else {
+                        async_events.push(AsyncStepEvent::CloseOldestTask);
+                    }
+                }
+                BackgroundTaskUpdate::Unknown => {
+                    if let Some(sender) = env.sender {
+                        async_events.push(AsyncStepEvent::CloseBySender(sender));
+                    }
+                }
             }
             if step.source == "SYSTEM_SDK" {
                 let first_line = step
@@ -3322,8 +3657,9 @@ mod tests {
         assert!(t2.display_path.as_ref().unwrap().len() <= TOOL_REF_DISPLAY_PATH_MAX_BYTES);
         assert!(t2.line_range.as_ref().unwrap().len() <= TOOL_REF_LINE_RANGE_MAX_BYTES);
 
-        // 5. Legacy ToolRef missing display_path NEVER guesses from truncated summary
-        let mut legacy_pairing = BTreeMap::from([(
+        // 5a. Modern policy-matched ToolRef missing display_path NEVER guesses from truncated summary
+        let policy_sha = compute_privacy_policy_sha256(&cfg);
+        let mut no_display_pairing = BTreeMap::from([(
             301i64,
             ToolRef {
                 name: "read_file".into(),
@@ -3332,6 +3668,7 @@ mod tests {
                 is_daemon: false,
                 display_path: None,
                 line_range: None,
+                privacy_policy_sha256: Some(policy_sha),
                 ..ToolRef::default()
             },
         )]);
@@ -3346,7 +3683,7 @@ mod tests {
             &gen_legacy,
             2,
             None,
-            &mut legacy_pairing,
+            &mut no_display_pairing,
             &mut full_reader,
             &cfg,
             &globs,
@@ -3354,10 +3691,42 @@ mod tests {
         );
         assert!(
             !gl.masked,
-            "legacy ToolRef missing display_path must stay verbatim"
+            "ToolRef missing display_path must stay verbatim without guessing from summary"
         );
         assert!(!gl.text.contains("src/normal.rs"));
         assert!(gl.text.contains(&"L".repeat(2000)));
+
+        // 5b. MF3-2: Legacy ToolRef with `privacy_policy_sha256: None` and no source locator
+        //     MUST fail closed with `[redacted: sensitive path]` when redact_path_globs is non-empty!
+        let mut legacy_pairing = BTreeMap::from([(
+            301i64,
+            ToolRef {
+                name: "read_file".into(),
+                summary: "src/normal.rs".into(),
+                is_sensitive: false,
+                is_daemon: false,
+                display_path: None,
+                line_range: None,
+                privacy_policy_sha256: None,
+                ..ToolRef::default()
+            },
+        )]);
+        let gl_legacy = render_step_with_options(
+            &gen_legacy,
+            2,
+            None,
+            &mut legacy_pairing,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            RenderOptions::digest(Some(&ws), ReadFileRenderMode::Locator, None),
+        );
+        assert!(
+            gl_legacy.text.contains("[redacted: sensitive path]"),
+            "MF3-2: legacy ToolRef without policy hash or source locator must fail closed:\n{}",
+            gl_legacy.text
+        );
+        assert!(!gl_legacy.text.contains(&"L".repeat(100)));
     }
 
     #[test]
@@ -3949,19 +4318,22 @@ mod tests {
         }
 
         // Backwards compatibility: legacy ToolRef JSON without `is_masking_exempt` deserializes
-        // to `false`, and short exempt `display_path` values still stay exempt via fallback check.
+        // to `false` (and `privacy_policy_sha256` to `None`).
+        // - Under MF3-2, when `redact_path_globs` is non-empty and `privacy_policy_sha256` is
+        //   `None` without a verifiable source locator, rendering MUST fail closed!
+        // - When policy matches (or globs are empty), short exempt `display_path` values still
+        //   remain exempt from masking via the fallback check!
         let legacy_json = r#"{"name":"read_file","summary":"AGENTS.md","is_sensitive":false,"is_daemon":false,"display_path":"AGENTS.md"}"#;
         let legacy_ref: ToolRef = serde_json::from_str(legacy_json).unwrap();
         assert!(!legacy_ref.is_masking_exempt);
         assert_eq!(legacy_ref.display_path.as_deref(), Some("AGENTS.md"));
+        assert!(legacy_ref.privacy_policy_sha256.is_none());
         assert!(
             !serde_json::to_string(&legacy_ref)
                 .unwrap()
                 .contains("is_masking_exempt")
         );
 
-        let mut legacy_pairing = BTreeMap::from([(51i64, legacy_ref)]);
-        let mut full_reader = FullTranscriptReader::for_compact_path(&compact);
         let generic_legacy = RawStep {
             step_index: Some(51),
             step_type: "GENERIC".into(),
@@ -3969,11 +4341,32 @@ mod tests {
             content: body,
             ..Default::default()
         };
+        let mut legacy_pairing_fail_closed = BTreeMap::from([(51i64, legacy_ref.clone())]);
+        let mut full_reader = FullTranscriptReader::for_compact_path(&compact);
+        let gl_closed = render_step_with_options(
+            &generic_legacy,
+            2,
+            None,
+            &mut legacy_pairing_fail_closed,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            digest_opts,
+        );
+        assert!(
+            gl_closed.text.contains("[redacted: sensitive path]"),
+            "MF3-2: legacy ToolRef lacking privacy_policy_sha256 + source locator must fail closed: {}",
+            gl_closed.text
+        );
+
+        let mut policy_matched_ref = legacy_ref;
+        policy_matched_ref.privacy_policy_sha256 = Some(compute_privacy_policy_sha256(&cfg));
+        let mut matched_pairing = BTreeMap::from([(51i64, policy_matched_ref)]);
         let gl = render_step_with_options(
             &generic_legacy,
             2,
             None,
-            &mut legacy_pairing,
+            &mut matched_pairing,
             &mut full_reader,
             &cfg,
             &globs,
@@ -3981,7 +4374,7 @@ mod tests {
         );
         assert!(
             !gl.masked && gl.text.contains("CRITICAL_DEEP_RULE_AT_MID_OFFSET"),
-            "legacy ToolRef with short AGENTS.md display_path must remain exempt: {}",
+            "policy-matched ToolRef with short AGENTS.md display_path must remain exempt: {}",
             gl.text
         );
     }
@@ -4084,8 +4477,9 @@ mod tests {
             "new non-exempt truncated path falls back to Compact"
         );
 
-        // 2. Legacy pre-upgrade ToolRef with truncated display_path ("...") and display_path_truncated=false:
-        //    NEVER falsely assumes exempt=false; falls back conservatively to verbatim!
+        // 2a. MF3-2: Legacy pre-upgrade ToolRef with truncated display_path ("..."),
+        //     `display_path_truncated=false`, and `privacy_policy_sha256=None` (no source locator)
+        //     MUST fail closed with `[redacted: sensitive path]` when `redact_path_globs` is non-empty!
         let legacy_trunc_json = format!(
             r#"{{"name":"read_file","summary":"packages/...","is_sensitive":false,"is_daemon":false,"display_path":{}}}"#,
             serde_json::to_string(&tref_dp).unwrap()
@@ -4093,7 +4487,35 @@ mod tests {
         let legacy_trunc_ref: ToolRef = serde_json::from_str(&legacy_trunc_json).unwrap();
         assert!(!legacy_trunc_ref.display_path_truncated);
         assert!(!legacy_trunc_ref.is_masking_exempt);
-        let mut legacy_pairing = BTreeMap::from([(71i64, legacy_trunc_ref)]);
+        assert!(legacy_trunc_ref.privacy_policy_sha256.is_none());
+        let mut legacy_pairing_closed = BTreeMap::from([(71i64, legacy_trunc_ref.clone())]);
+        let r_legacy_closed = render_step_with_options(
+            &RawStep {
+                step_index: Some(71),
+                step_type: "GENERIC".into(),
+                status: "DONE".into(),
+                content: body.clone(),
+                ..Default::default()
+            },
+            2,
+            None,
+            &mut legacy_pairing_closed,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            loc_opts,
+        );
+        assert!(
+            r_legacy_closed.text.contains("[redacted: sensitive path]"),
+            "MF3-2: legacy truncated ToolRef without policy/locator must fail closed: {}",
+            r_legacy_closed.text
+        );
+
+        // 2b. When policy matches (or globs are empty), `display_path_truncated=false` + `"..."`
+        //     still refuses masking and falls back conservatively to verbatim!
+        let mut policy_matched_trunc = legacy_trunc_ref;
+        policy_matched_trunc.privacy_policy_sha256 = Some(compute_privacy_policy_sha256(&cfg));
+        let mut legacy_pairing = BTreeMap::from([(71i64, policy_matched_trunc)]);
         let r_legacy = render_step_with_options(
             &RawStep {
                 step_index: Some(71),
@@ -4112,7 +4534,7 @@ mod tests {
         );
         assert!(
             !r_legacy.masked && r_legacy.text.contains("MID_CONTENT_MARKER_FOR_SF7"),
-            "legacy pre-upgrade truncated ToolRef must stay verbatim: {}",
+            "policy-matched truncated ToolRef without display_path_truncated flag must stay verbatim: {}",
             r_legacy.text
         );
 
@@ -4450,6 +4872,161 @@ mod tests {
                 "[Message] sender=conv/task-4 content=Task finished with result: Command exited with code 1"
             ),
             CommandBodyVerdict::Failed { exit_code: Some(1) }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mf3_4_reverse_symlink_vault_link_to_public_matches_vault_glob_and_redacts_in_render() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("vault")).unwrap();
+        fs::create_dir_all(ws.join("public")).unwrap();
+        let public_ok = ws.join("public/ok.txt");
+        fs::write(&public_ok, "PUBLIC_OK_THROUGH_VAULT_LINK_SENTINEL").unwrap();
+        let reverse_link = ws.join("vault/link");
+        symlink(&public_ok, &reverse_link).unwrap();
+
+        let vault_secret = ws.join("vault/secret.txt");
+        fs::write(&vault_secret, "VAULT_SECRET_SENTINEL").unwrap();
+        let forward_link = ws.join("public/alias");
+        symlink(&vault_secret, &forward_link).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.redact_path_globs.push("vault/**".into());
+        let globs = cfg.build_redact_globset();
+
+        // Both reverse symlink (/ws/vault/link -> /ws/public/ok.txt) AND forward symlink
+        // (/ws/public/alias -> /ws/vault/secret.txt) MUST match `vault/**`!
+        assert!(is_sensitive_candidate_path(
+            &reverse_link.to_string_lossy(),
+            Some(&ws),
+            &globs
+        ));
+        assert!(is_sensitive_candidate_path(
+            &forward_link.to_string_lossy(),
+            Some(&ws),
+            &globs
+        ));
+        assert!(!is_sensitive_candidate_path(
+            &public_ok.to_string_lossy(),
+            Some(&ws),
+            &globs
+        ));
+
+        let compact = tmp.path().join("transcript.jsonl");
+        let step_call = RawStep {
+            step_index: Some(10),
+            step_type: "PLANNER_RESPONSE".into(),
+            status: "DONE".into(),
+            tool_calls: vec![RawToolCall {
+                name: "read_file".into(),
+                args: BTreeMap::from([(
+                    "Path".into(),
+                    Value::String(serde_json::to_string(&reverse_link.to_string_lossy()).unwrap()),
+                )]),
+            }],
+            ..RawStep::default()
+        };
+        let step_res = RawStep {
+            step_index: Some(11),
+            step_type: "GENERIC".into(),
+            status: "DONE".into(),
+            content: "PUBLIC_OK_THROUGH_VAULT_LINK_SENTINEL".into(),
+            ..RawStep::default()
+        };
+        let mut pairing = BTreeMap::new();
+        let mut full_reader = FullTranscriptReader::for_compact_path(&compact);
+        let opts = RenderOptions::live(Some(&ws), cfg.read_file_render);
+        let r_call = render_step_with_options(
+            &step_call,
+            1,
+            None,
+            &mut pairing,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            opts,
+        );
+        assert!(r_call.text.contains("[redacted: sensitive path]"));
+        assert!(!r_call.text.contains("vault/link"));
+        assert!(pairing.get(&11).unwrap().is_sensitive);
+        assert!(pairing.get(&11).unwrap().display_path.is_none());
+
+        let r_res = render_step_with_options(
+            &step_res,
+            2,
+            None,
+            &mut pairing,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            opts,
+        );
+        assert!(r_res.text.contains("[redacted: sensitive path]"));
+        assert!(!r_res.text.contains("PUBLIC_OK_THROUGH_VAULT_LINK_SENTINEL"));
+    }
+
+    #[test]
+    fn sf3_5_structured_background_task_envelope_prevents_subprocess_override_and_live_premature_close()
+     {
+        // 1. Parent failed with exit code 1 while body quotes subprocess `Command exited with code 0`
+        //    and `Exit code: 0` -> MUST stay Failed(Some(1)), NEVER overridden to ExplicitSuccess!
+        let parent_fail_child_ok = "[Message] sender=conv/task-2 content=Task finished with result: Command failed with exit code 1\nsubprocess output:\nCommand exited with code 0\nExit code: 0";
+        let env1 = parse_background_task_envelope(parent_fail_child_ok);
+        assert_eq!(env1.sender.as_deref(), Some("conv/task-2"));
+        assert_eq!(
+            env1.update,
+            BackgroundTaskUpdate::Terminal(CommandBodyVerdict::Failed { exit_code: Some(1) })
+        );
+
+        // 2. Conflicting evidence on the envelope header itself (`failed` + `exit code 0`) -> Unknown
+        let conflict = "[Message] sender=conv/task-2 content=Task finished with result: Command failed (exit code 0)";
+        let env_conflict = parse_background_task_envelope(conflict);
+        assert_eq!(env_conflict.update, BackgroundTaskUpdate::Unknown);
+
+        // 3. Body quoting `Task finished with result: Exit code: 0` on line 2+ (non-anchored!) -> Unknown
+        let quoted_body = "[Message] sender=conv/task-2 content=Worker log line:\nTask finished with result: Exit code: 0";
+        let env_body = parse_background_task_envelope(quoted_body);
+        assert_eq!(env_body.update, BackgroundTaskUpdate::Unknown);
+
+        // 4. Explicit `"still running"` with sender -> Running AND live `render_step_with_options`
+        //    emits ZERO `CloseBySender` events!
+        let still_running = "[Message] sender=conv/task-2 content=Background command is still running after 30s\nExit code: 0";
+        let env_run = parse_background_task_envelope(still_running);
+        assert_eq!(env_run.sender.as_deref(), Some("conv/task-2"));
+        assert_eq!(env_run.update, BackgroundTaskUpdate::Running);
+
+        let tmp = TempDir::new().unwrap();
+        let compact = tmp.path().join("transcript.jsonl");
+        let cfg = Config::default();
+        let globs = cfg.build_redact_globset();
+        let mut pairing = BTreeMap::new();
+        let mut full_reader = FullTranscriptReader::for_compact_path(&compact);
+        let step_running = RawStep {
+            step_index: Some(10),
+            step_type: "SYSTEM_MESSAGE".into(),
+            source: "SYSTEM".into(),
+            status: "DONE".into(),
+            content: still_running.into(),
+            ..RawStep::default()
+        };
+        let r_run = render_step_with_options(
+            &step_running,
+            1,
+            None,
+            &mut pairing,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            RenderOptions::live(None, cfg.read_file_render),
+        );
+        assert!(
+            r_run.async_events.is_empty(),
+            "SF3-5: `still running` SYSTEM_MESSAGE with sender MUST NOT emit CloseBySender: {:?}",
+            r_run.async_events
         );
     }
 }

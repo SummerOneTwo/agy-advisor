@@ -176,8 +176,10 @@ pub fn render_system_prompt(
     )
 }
 
-/// Capture bounded `git --no-optional-locks status --porcelain` with a strict 1.5s timeout and
-/// `AGY_ADVISOR_CHILD=1`. Applies `redact_globs` to reported paths before scrubbing.
+/// Capture bounded `git --no-optional-locks status --porcelain=v1 -z` with a strict 1.5s timeout
+/// and `AGY_ADVISOR_CHILD=1`. Applies workspace-aware `safety::is_sensitive_path_in_workspace`
+/// across ALL reported paths (including both origin and destination paths on renames/copies)
+/// without trimming leading status spaces or panicking on non-ASCII filenames (MF3-4).
 /// Drains stdout concurrently on a background thread (retaining up to 16 KiB while draining the
 /// rest) so large dirty workspaces NEVER deadlock the OS pipe buffer.
 pub fn capture_bounded_git_status(workspace_root: &Path, redact_globs: &GlobSet) -> Option<String> {
@@ -185,7 +187,7 @@ pub fn capture_bounded_git_status(workspace_root: &Path, redact_globs: &GlobSet)
         return None;
     }
     let mut cmd = Command::new("git");
-    cmd.args(["--no-optional-locks", "status", "--porcelain"])
+    cmd.args(["--no-optional-locks", "status", "--porcelain=v1", "-z"])
         .current_dir(workspace_root)
         .env("AGY_ADVISOR_CHILD", "1")
         .stdin(Stdio::null())
@@ -243,27 +245,88 @@ pub fn capture_bounded_git_status(workspace_root: &Path, redact_globs: &GlobSet)
     if !exited_ok {
         return None;
     }
-    let text = String::from_utf8_lossy(&bytes);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
+    parse_and_redact_git_status_z(&bytes, workspace_root, redact_globs)
+}
+
+fn sanitize_git_status_display_path(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if matches!(c, '\n' | '\r') { '?' } else { c })
+        .collect()
+}
+
+/// Parse NUL-separated `git status --porcelain=v1 -z` bytes without losing leading status spaces
+/// or slicing UTF-8 strings by byte offsets, checking every path (and both destination + origin
+/// paths for `R`/`C` renames/copies) via `safety::is_sensitive_path_in_workspace` (MF3-4).
+pub(crate) fn parse_and_redact_git_status_z(
+    bytes: &[u8],
+    workspace_root: &Path,
+    redact_globs: &GlobSet,
+) -> Option<String> {
+    if bytes.is_empty() {
         return None;
     }
-    let filtered: Vec<String> = trimmed
-        .lines()
-        .map(|line| {
-            if line.len() >= 4 {
-                let status_prefix = &line[..3];
-                let raw_path = line[3..].trim().trim_matches('"');
-                if raw_path
-                    .split(" -> ")
-                    .any(|p| safety::is_sensitive_path(p.trim().trim_matches('"'), redact_globs))
-                {
-                    return format!("{status_prefix}[redacted: sensitive path]");
-                }
+    // Only consume complete NUL-terminated fields so truncation at `GIT_STATUS_CAPTURE_CAP`
+    // can never emit a half-truncated sensitive path that escapes glob matching.
+    let last_nul = bytes.iter().rposition(|&b| b == 0)?;
+    let complete = &bytes[..last_nul];
+    let fields: Vec<&[u8]> = complete.split(|&b| b == 0).collect();
+
+    let mut filtered = Vec::new();
+    let mut i = 0usize;
+    while i < fields.len() {
+        let entry = fields[i];
+        i += 1;
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        let status_prefix = String::from_utf8_lossy(&entry[..3]);
+        let path1 = String::from_utf8_lossy(&entry[3..]);
+        let is_rename_or_copy = matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C');
+
+        if is_rename_or_copy {
+            // In `--porcelain=v1 -z`, `R`/`C` emits `XY <dest>\0<orig>\0`. If the second field
+            // was clipped by the capture cap, drop this incomplete entry rather than risking
+            // an unverified path.
+            let Some(orig_bytes) = fields.get(i).copied() else {
+                break;
+            };
+            i += 1;
+            let orig_path = String::from_utf8_lossy(orig_bytes);
+            let sensitive =
+                safety::is_sensitive_path_in_workspace(&path1, Some(workspace_root), redact_globs)
+                    || safety::is_sensitive_path_in_workspace(
+                        &orig_path,
+                        Some(workspace_root),
+                        redact_globs,
+                    );
+            if sensitive {
+                filtered.push(format!("{status_prefix}[redacted: sensitive path]"));
+            } else {
+                filtered.push(format!(
+                    "{status_prefix}{} -> {}",
+                    sanitize_git_status_display_path(&orig_path),
+                    sanitize_git_status_display_path(&path1)
+                ));
             }
-            line.to_string()
-        })
-        .collect();
+        } else {
+            let sensitive =
+                safety::is_sensitive_path_in_workspace(&path1, Some(workspace_root), redact_globs);
+            if sensitive {
+                filtered.push(format!("{status_prefix}[redacted: sensitive path]"));
+            } else {
+                filtered.push(format!(
+                    "{status_prefix}{}",
+                    sanitize_git_status_display_path(&path1)
+                ));
+            }
+        }
+    }
+
+    if filtered.is_empty() {
+        return None;
+    }
     let scrubbed = safety::scrub(&filtered.join("\n"));
     Some(safety::truncate_utf8(&scrubbed, 2048).to_string())
 }
@@ -990,5 +1053,173 @@ mod tests {
             "{out_default}"
         );
         assert!(!out_default.contains("99"), "{out_default}");
+    }
+
+    #[test]
+    fn mf3_4_git_status_porcelain_z_preserves_line1_space_handles_non_ascii_renames_and_matches_render_context()
+     {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(ws.join("vault")).unwrap();
+        fs::create_dir_all(ws.join("public")).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(ws.join("vault/secret.txt"), "TOP_SECRET_VAULT_BODY").unwrap();
+        fs::write(ws.join("public/ok.txt"), "PUBLIC_OK_BODY").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.redact_path_globs.push("vault/**".into());
+        let globs = cfg.build_redact_globset();
+
+        // 1. Line 1 starts with leading space `" M .env\0"` -> MUST keep `" M "` and redact `.env`
+        //    (old `.trim()` turned it into `"M .env"` -> `"env"`, bypassing `.env*`!).
+        let z_line1 = b" M .env\0 M src/lib.rs\0";
+        let out1 = parse_and_redact_git_status_z(z_line1, &ws, &globs).unwrap();
+        assert_eq!(out1, " M [redacted: sensitive path]\n M src/lib.rs");
+        assert!(!out1.contains(".env"));
+        assert!(!out1.contains("env\n"));
+
+        // 2. Non-ASCII filenames (including multibyte UTF-8 right after status column) -> zero panic!
+        let z_utf8 = " M 日本語/安全.txt\0?? 日本語/.env\0".as_bytes();
+        let out_utf8 = parse_and_redact_git_status_z(z_utf8, &ws, &globs).unwrap();
+        assert!(out_utf8.contains(" M 日本語/安全.txt"), "{out_utf8}");
+        assert!(
+            out_utf8.contains("?? [redacted: sensitive path]"),
+            "{out_utf8}"
+        );
+        assert!(!out_utf8.contains(".env"), "{out_utf8}");
+
+        // 3. Renames and copies (`R` / `C`): porcelain -z emits `XY <dest>\0<orig>\0`;
+        //    BOTH destination AND origin paths MUST be checked!
+        let z_renames = b"R  public/moved.txt\0vault/secret.txt\0R  vault/moved.txt\0public/ok.txt\0C  public/copy.txt\0public/ok.txt\0";
+        let out_ren = parse_and_redact_git_status_z(z_renames, &ws, &globs).unwrap();
+        assert_eq!(
+            out_ren,
+            "R  [redacted: sensitive path]\nR  [redacted: sensitive path]\nC  public/ok.txt -> public/copy.txt"
+        );
+        assert!(!out_ren.contains("vault/secret.txt"));
+        assert!(!out_ren.contains("vault/moved.txt"));
+        assert!(!out_ren.contains("public/moved.txt"));
+
+        // 4. Truncated trailing record (no final NUL) or truncated rename origin is dropped safely
+        let z_trunc = b" M src/safe.rs\0R  public/dest.txt\0vault/sec";
+        let out_trunc = parse_and_redact_git_status_z(z_trunc, &ws, &globs).unwrap();
+        assert_eq!(out_trunc, " M src/safe.rs");
+        assert!(!out_trunc.contains("vault"));
+
+        // 5. Real git repo + cross-module contract check (`render`, `context`, `prompt`) on
+        //    `vault/**` + reverse symlink (`/ws/vault/link -> /ws/public/ok.txt`) + forward symlink
+        //    (`/ws/public/alias -> /ws/vault/secret.txt`) AND modified tracked `.env` on line 1!
+        let init_ok = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ws)
+            .status()
+            .is_ok_and(|s| s.success());
+        if init_ok {
+            let _ = Command::new("git")
+                .args(["config", "user.email", "test@example.com"])
+                .current_dir(&ws)
+                .status();
+            let _ = Command::new("git")
+                .args(["config", "user.name", "Test"])
+                .current_dir(&ws)
+                .status();
+            fs::write(ws.join(".env"), "KEY=1\n").unwrap();
+            fs::write(ws.join("public/ok.txt"), "PUBLIC_OK_INITIAL\n").unwrap();
+            fs::write(ws.join("vault/keep.txt"), "base\n").unwrap();
+            let _ = Command::new("git")
+                .args(["add", ".env", "public/ok.txt", "vault/keep.txt"])
+                .current_dir(&ws)
+                .status();
+            let _ = Command::new("git")
+                .args(["commit", "-q", "-m", "init"])
+                .current_dir(&ws)
+                .status();
+            // Modify tracked `.env` (line 1 -> ` M .env`) and tracked `public/ok.txt`!
+            fs::write(ws.join(".env"), "KEY=2\n").unwrap();
+            fs::write(ws.join("public/ok.txt"), "PUBLIC_OK_BODY").unwrap();
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+                let rev_link = ws.join("vault/link");
+                let fwd_link = ws.join("public/alias");
+                symlink(ws.join("public/ok.txt"), &rev_link).unwrap();
+                symlink(ws.join("vault/secret.txt"), &fwd_link).unwrap();
+
+                // Contract check 1: `render::is_sensitive_candidate_path`
+                assert!(crate::render::is_sensitive_candidate_path(
+                    &rev_link.to_string_lossy(),
+                    Some(&ws),
+                    &globs
+                ));
+                assert!(crate::render::is_sensitive_candidate_path(
+                    &fwd_link.to_string_lossy(),
+                    Some(&ws),
+                    &globs
+                ));
+                assert!(!crate::render::is_sensitive_candidate_path(
+                    &ws.join("public/ok.txt").to_string_lossy(),
+                    Some(&ws),
+                    &globs
+                ));
+
+                // Contract check 2: `context::load_context` (`WATCHDOG.md` `@import`)
+                fs::write(
+                    ws.join("WATCHDOG.md"),
+                    "@vault/link\n@public/alias\n@public/ok.txt\n",
+                )
+                .unwrap();
+                let loaded_ctx = crate::context::load_context(&data, &ws, &globs);
+                assert!(
+                    !loaded_ctx.watchdog.contains("TOP_SECRET_VAULT_BODY"),
+                    "context must redact @public/alias -> vault/secret.txt:\n{}",
+                    loaded_ctx.watchdog
+                );
+                assert!(
+                    loaded_ctx
+                        .watchdog
+                        .contains("<!-- skipped @vault/link (sensitive path) -->"),
+                    "context must block reverse symlink @vault/link as sensitive path:\n{}",
+                    loaded_ctx.watchdog
+                );
+                assert!(
+                    loaded_ctx
+                        .watchdog
+                        .contains("<!-- skipped @public/alias (sensitive path) -->"),
+                    "context must block forward symlink @public/alias as sensitive path:\n{}",
+                    loaded_ctx.watchdog
+                );
+                // Safe `@public/ok.txt` expands normally while `@vault/link` is blocked!
+                assert_eq!(loaded_ctx.watchdog.matches("PUBLIC_OK_BODY").count(), 1);
+            }
+
+            // Contract check 3: `prompt::capture_bounded_git_status`
+            let git_out = capture_bounded_git_status(&ws, &globs).unwrap();
+            assert!(
+                !git_out.contains(".env"),
+                "line-1 ` M .env` must be redacted:\n{git_out}"
+            );
+            assert!(
+                !git_out.contains("vault/secret.txt"),
+                "vault/secret.txt must be redacted:\n{git_out}"
+            );
+            assert!(
+                !git_out.contains("vault/link"),
+                "reverse symlink vault/link must be redacted:\n{git_out}"
+            );
+            assert!(
+                !git_out.contains("public/alias"),
+                "forward symlink public/alias must be redacted:\n{git_out}"
+            );
+            assert!(
+                git_out.contains(" M [redacted: sensitive path]"),
+                "expected preserved ` M ` prefix on redacted line-1 `.env`:\n{git_out}"
+            );
+            assert!(
+                git_out.contains("public/ok.txt"),
+                "safe public/ok.txt should remain visible:\n{git_out}"
+            );
+        }
     }
 }

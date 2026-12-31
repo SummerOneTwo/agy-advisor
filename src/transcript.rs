@@ -3,18 +3,18 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::config::{Config, Severity};
+use crate::config::{Config, Severity, compute_privacy_policy_sha256};
 use crate::outbox::{Outbox, SelectedNote};
 use crate::render::{
-    self, AsyncStepEvent, CommandBodyVerdict, FullTranscriptReader, LocatorFallback, RawStep,
-    RenderOptions, classify_row_signal, extract_user_request, is_control_command,
-    is_explicit_edit_tool, is_render_meta_tool, render_step_with_options,
+    self, AsyncStepEvent, BackgroundTaskUpdate, CommandBodyVerdict, FullTranscriptReader,
+    LocatorFallback, RawStep, RenderOptions, classify_row_signal, extract_user_request,
+    is_control_command, is_explicit_edit_tool, is_render_meta_tool, render_step_with_options,
 };
 use crate::safety;
 pub use crate::state::DIGEST_HISTORY_WINDOW_BYTES;
 use crate::state::{
-    AwaitingHostStop, ByteCursor, ByteRange, FlushKind, MAX_TURN_MODIFIED_PATHS, ReviewCursor,
-    ReviewSignals, Rewind, State, StepMeta, ToolRef, sha256_hex,
+    AwaitingHostStop, ByteCursor, ByteRange, ControlTurnState, FlushKind, MAX_TURN_MODIFIED_PATHS,
+    ReviewCursor, ReviewSignals, Rewind, SessionHandle, State, StepMeta, ToolRef, sha256_hex,
 };
 
 const TAIL_SEED_WINDOWS: &[u64] = &[320 * 1024, 512 * 1024, 1024 * 1024];
@@ -78,6 +78,9 @@ pub struct SyncReport {
     /// Pending outbox files invalidated by rewinds; caller MUST unlink these ONLY AFTER
     /// `persist_state(&state)` succeeds (Invariant 5: persist before mutating outbox).
     pub invalidated_pending: Vec<SelectedNote>,
+    /// Superseded session handles evicted from `sessions_to_cleanup` at queue capacity during
+    /// large rewinds so callers can log `evicted_queue_cap` cleanly without silent drops (SF3-8).
+    pub evicted_session_cleanups: Vec<(SessionHandle, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -435,12 +438,15 @@ pub struct PreScannedTail {
     in_plan: bool,
     two_phase: bool,
     in_ctrl: bool,
+    ctrl_verified: bool,
+    pre_trailing_user_ctrl: (bool, bool),
     last_user_hash: String,
     trailing_open_user_turn: Option<(i64, u64, u64)>,
     awaiting_host_stop_step: Option<(i64, u64)>,
     step_offsets: std::collections::BTreeMap<i64, u64>,
     step_meta: std::collections::BTreeMap<i64, StepMeta>,
     user_turn_steps: Vec<i64>,
+    control_turn_steps: Vec<i64>,
     dead_ranges: Vec<ByteRange>,
     turn_substantive_tools: u32,
     turn_has_mutations: bool,
@@ -468,12 +474,15 @@ pub fn prescan_tail_seed(
         in_plan: bool,
         two_phase: bool,
         in_ctrl: bool,
+        ctrl_verified: bool,
+        pre_trailing_user_ctrl: (bool, bool),
         last_user_hash: String,
         trailing_open_user_turn: Option<(i64, u64, u64)>,
         awaiting_host_stop_step: Option<(i64, u64)>,
         step_offsets: std::collections::BTreeMap<i64, u64>,
         step_meta: std::collections::BTreeMap<i64, StepMeta>,
         user_turn_steps: Vec<i64>,
+        control_turn_steps: Vec<i64>,
         dead_ranges: Vec<ByteRange>,
         turn_substantive_tools: u32,
         turn_has_mutations: bool,
@@ -514,12 +523,15 @@ pub fn prescan_tail_seed(
             in_plan: false,
             two_phase: two_phase_plan_mode,
             in_ctrl: false,
+            ctrl_verified: chosen_start == 0,
+            pre_trailing_user_ctrl: (false, chosen_start == 0),
             last_user_hash: last_user_input_sha256.to_string(),
             trailing_open_user_turn: None,
             awaiting_host_stop_step: None,
             step_offsets: Default::default(),
             step_meta: Default::default(),
             user_turn_steps: Vec::new(),
+            control_turn_steps: Vec::new(),
             dead_ranges: Vec::new(),
             turn_substantive_tools: 0,
             turn_has_mutations: false,
@@ -630,6 +642,7 @@ pub fn prescan_tail_seed(
 
                     if step.step_type == "USER_INPUT" {
                         let req = extract_user_request(&step.content);
+                        let prev_ctrl_pair = (res.in_ctrl, ctrl_verified);
                         ctrl_verified = true;
                         if is_control_command(&req) {
                             res.in_ctrl = true;
@@ -637,6 +650,7 @@ pub fn prescan_tail_seed(
                             res.trailing_open_user_turn = None;
                         } else {
                             res.in_ctrl = false;
+                            res.pre_trailing_user_ctrl = prev_ctrl_pair;
                             seen_user_turns.push((idx, false));
                             if res.two_phase {
                                 res.in_plan = true;
@@ -745,6 +759,13 @@ pub fn prescan_tail_seed(
             }
         }
 
+        res.ctrl_verified = ctrl_verified;
+        res.control_turn_steps = seen_user_turns
+            .iter()
+            .filter(|&&(_, is_ctrl)| is_ctrl)
+            .map(|&(s, _)| s)
+            .collect();
+
         let cursor_candidate = res
             .trailing_open_user_turn
             .map(|(_, u_off, _)| u_off)
@@ -772,12 +793,15 @@ pub fn prescan_tail_seed(
         in_plan: res.in_plan,
         two_phase: res.two_phase,
         in_ctrl: res.in_ctrl,
+        ctrl_verified: res.ctrl_verified,
+        pre_trailing_user_ctrl: res.pre_trailing_user_ctrl,
         last_user_hash: res.last_user_hash,
         trailing_open_user_turn: res.trailing_open_user_turn,
         awaiting_host_stop_step: res.awaiting_host_stop_step,
         step_offsets: res.step_offsets,
         step_meta: res.step_meta,
         user_turn_steps: res.user_turn_steps,
+        control_turn_steps: res.control_turn_steps,
         dead_ranges: res.dead_ranges,
         turn_substantive_tools: res.turn_substantive_tools,
         turn_has_mutations: res.turn_has_mutations,
@@ -795,6 +819,7 @@ pub fn apply_prescanned_tail_seed(state: &mut State, res: PreScannedTail) {
     state.step_meta_truncated = false;
     state.step_offsets_floor_step = 0;
     state.user_turn_steps.clear();
+    state.control_turn_steps.clear();
     state.dead_ranges.clear();
     state.turn_substantive_tools = 0;
     state.turn_has_mutations = false;
@@ -820,6 +845,7 @@ pub fn apply_prescanned_tail_seed(state: &mut State, res: PreScannedTail) {
         state.record_step_meta(k, m);
     }
     state.user_turn_steps = res.user_turn_steps;
+    state.control_turn_steps = res.control_turn_steps;
     state.dead_ranges = res.dead_ranges;
     state.trusted_dead_range_floor_offset = chosen_start;
     state.trusted_floor_initialized = true;
@@ -834,6 +860,7 @@ pub fn apply_prescanned_tail_seed(state: &mut State, res: PreScannedTail) {
     state.in_plan_mode = res.in_plan;
     state.two_phase_plan_mode = res.two_phase;
     state.in_control_turn = res.in_ctrl;
+    state.ctrl_verified = res.ctrl_verified;
     state.last_user_input_sha256 = res.last_user_hash;
     state.turn_substantive_tools = res.turn_substantive_tools;
     state.turn_has_mutations = res.turn_has_mutations;
@@ -843,13 +870,15 @@ pub fn apply_prescanned_tail_seed(state: &mut State, res: PreScannedTail) {
     let next_cursor_version = state.review_cursor.cursor_version.saturating_add(1);
     state.host_async_signal = None;
     if let Some((u_idx, u_off, u_line)) = res.trailing_open_user_turn {
+        let (pre_in_ctrl, pre_ctrl_verified) = res.pre_trailing_user_ctrl;
         state.human_turn_seq = state.human_turn_seq.max(1);
         state.awaiting_host_stop = None;
         state.review_cursor = ReviewCursor {
             byte_offset: u_off,
             line_no: u_line,
             max_reviewed_step: u_idx.saturating_sub(1),
-            in_control_turn: false,
+            in_control_turn: pre_in_ctrl,
+            ctrl_verified: pre_ctrl_verified,
             pairing: Default::default(),
             cursor_version: next_cursor_version,
             current_turn_seq: state.human_turn_seq.saturating_sub(1),
@@ -874,6 +903,7 @@ pub fn apply_prescanned_tail_seed(state: &mut State, res: PreScannedTail) {
             line_no: res.line_count,
             max_reviewed_step: res.branch_max,
             in_control_turn: res.in_ctrl,
+            ctrl_verified: res.ctrl_verified,
             pairing: Default::default(),
             cursor_version: next_cursor_version,
             current_turn_seq: state.human_turn_seq,
@@ -1027,7 +1057,9 @@ pub fn build_tail_digest_from(
             &mut full_reader,
             cfg,
             &redact_globs,
-            RenderOptions::digest(None, cfg.read_file_render, None),
+            RenderOptions::digest(None, cfg.read_file_render, None)
+                .with_transcript_path(Some(transcript_path))
+                .with_source_line_locator(Some((line_offset, line_len))),
         );
         if !r.text.is_empty() {
             rendered_chunks.push(r.text);
@@ -1265,74 +1297,6 @@ struct CommandLedgerEntry {
     task_id: Option<String>,
 }
 
-fn is_still_running_system_msg(content: &str) -> bool {
-    content.to_ascii_lowercase().contains("still running")
-}
-
-/// True ONLY when a `SYSTEM_MESSAGE` carries an explicit host terminal task envelope (rather than
-/// a mid-run progress update that merely quotes a subprocess `exit 0` — SF-R8).
-fn has_terminal_task_envelope(content: &str) -> bool {
-    if is_still_running_system_msg(content) {
-        return false;
-    }
-    let low = content.to_ascii_lowercase();
-    if low.contains("task finished with result:")
-        || low.contains("task finished:")
-        || low.contains("command finished")
-    {
-        return true;
-    }
-    if let Some(pos) = low.find("content=") {
-        let after = low[pos + "content=".len()..].trim_start();
-        for prefix in [
-            "command failed with exit",
-            "command exited with",
-            "process exited with",
-            "exited with exit ",
-            "exited with code",
-            "exited with status",
-            "exit code",
-            "exit status",
-            "command timed out",
-            "task timed out",
-            "command killed by signal",
-            "command terminated by signal",
-            "process killed by signal",
-            "process terminated by signal",
-        ] {
-            if after.starts_with(prefix) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// True ONLY for explicit structured host task-completion headers (never bare `"completed"` or
-/// `"exited"` in arbitrary progress output) without failure/error indicators (MF6).
-/// Used solely to transition a matched `Running` background task to `Unknown` (finished with
-/// unverified exit code) rather than falsely promoting `Inconclusive` to `Succeeded`.
-fn has_structured_completion_without_errors(content: &str) -> bool {
-    if is_still_running_system_msg(content) {
-        return false;
-    }
-    let low = content.to_ascii_lowercase();
-    let has_structured_header = low.contains("task finished with result:")
-        || low.contains("command finished")
-        || low.contains("task finished:");
-    if !has_structured_header {
-        return false;
-    }
-    let has_error_indicator = low.contains("failed")
-        || low.contains("error")
-        || low.contains("panic")
-        || low.contains("timed out")
-        || low.contains("killed")
-        || low.contains("exception")
-        || low.contains("abort");
-    !has_error_indicator
-}
-
 fn sender_matches_task_id(sender: &str, task_id: &str) -> bool {
     let s = sender.trim();
     let t = task_id.trim();
@@ -1494,6 +1458,7 @@ pub fn build_structured_digest_with_live_edits(
 
             struct ParsedDigestRow {
                 line_offset: u64,
+                line_len: u64,
                 physical_line_no: u64,
                 step_idx: i64,
                 step: RawStep,
@@ -1509,7 +1474,8 @@ pub fn build_structured_digest_with_live_edits(
                     break;
                 }
                 let line_offset = parse_offset;
-                parse_offset += line_bytes.len() as u64;
+                let line_len = line_bytes.len() as u64;
+                parse_offset += line_len;
 
                 let physical_line_no = next_line_no.unwrap_or(0);
                 if let Some(ref mut ln) = next_line_no {
@@ -1537,6 +1503,7 @@ pub fn build_structured_digest_with_live_edits(
                 };
                 parsed_rows.push(ParsedDigestRow {
                     line_offset,
+                    line_len,
                     physical_line_no,
                     step_idx,
                     step,
@@ -1547,18 +1514,51 @@ pub fn build_structured_digest_with_live_edits(
             let slice_has_user_input = parsed_rows
                 .iter()
                 .any(|row| row.step.step_type == "USER_INPUT");
-            // SF6: When a single non-control turn exceeds 256 KiB and the digest window starts
-            // mid-turn without a USER_INPUT inside the slice, prove non-control state via:
-            //  (a) single-turn continuity when slice has no USER_INPUT and state/cursor proves
-            //      `!in_control_turn` at `target.before_offset` with non-empty `user_turn_steps`, or
+            // SF6 + MF3-3: When a single non-control turn exceeds 256 KiB and the digest window
+            // starts mid-turn without a USER_INPUT inside the slice, prove non-control state via:
+            //  (a) single-turn continuity ONLY when a trusted non-control `USER_INPUT` anchor
+            //      exists strictly BEFORE `target.before_offset` (not trailing after it!), no
+            //      later `/advisor` control anchor precedes `target.before_offset`, AND the
+            //      corresponding state/cursor is `VerifiedNonControl` (`!in_control_turn &&
+            //      ctrl_verified`), or
             //  (b) exact per-row `(step_idx, start_offset == line_offset)` membership in
-            //      `state.step_meta` (which strictly excludes `/advisor` control turns).
+            //      `state.step_meta` with `ctrl_verified == true`.
             // Unpaired boundary `GENERIC` rows remain safely redacted via `window_clipped`.
+            let step_is_strictly_before = |s: i64| -> bool {
+                match state.step_offsets.get(&s) {
+                    Some(&off) => off < target.before_offset,
+                    None => {
+                        state.trusted_dead_range_floor_offset == 0
+                            && !state.step_offsets.is_empty()
+                            && s < state.step_offsets_floor_step
+                    }
+                }
+            };
+            let last_user_before = state
+                .user_turn_steps
+                .iter()
+                .copied()
+                .filter(|&s| step_is_strictly_before(s))
+                .max();
+            let last_ctrl_before = state
+                .control_turn_steps
+                .iter()
+                .copied()
+                .filter(|&s| step_is_strictly_before(s))
+                .max();
+            let has_verified_non_ctrl_anchor_before = match (last_user_before, last_ctrl_before) {
+                (Some(u), Some(c)) => u > c,
+                (Some(_), None) => true,
+                _ => false,
+            };
             let single_turn_non_ctrl_proven = !slice_has_user_input
-                && !state.user_turn_steps.is_empty()
-                && ((target.before_offset == state.meta.byte_offset && !state.in_control_turn)
+                && has_verified_non_ctrl_anchor_before
+                && ((target.before_offset == state.meta.byte_offset
+                    && !state.in_control_turn
+                    && state.ctrl_verified)
                     || (target.before_offset == state.review_cursor.byte_offset
                         && !state.review_cursor.in_control_turn
+                        && state.review_cursor.ctrl_verified
                         && state.review_cursor.current_turn_seq > 0));
             let row_proven_non_control = |step_idx: i64, line_offset: u64| -> bool {
                 state
@@ -1578,6 +1578,7 @@ pub fn build_structured_digest_with_live_edits(
                 reader_budget.max_line_bytes,
             );
             let redact_globs = cfg.build_redact_globset();
+            let policy_sha = compute_privacy_policy_sha256(cfg);
 
             // Pass 1 (in-memory over parsed_rows): pre-collect non-sensitive edited paths across
             // verified live rows (plus current-turn modified paths from cursor and the prepared
@@ -1652,6 +1653,7 @@ pub fn build_structured_digest_with_live_edits(
             // Pass 2 (in-memory over parsed_rows): build [User Goal], Ledger, and [Recent Steps].
             for row in parsed_rows {
                 let line_offset = row.line_offset;
+                let line_len = row.line_len;
                 let physical_line_no = row.physical_line_no;
                 let step_idx = row.step_idx;
                 let step = row.step;
@@ -1682,7 +1684,10 @@ pub fn build_structured_digest_with_live_edits(
                         cfg,
                         &redact_globs,
                         RenderOptions::digest(ws_opt, cfg.read_file_render, Some(&modified_paths))
-                            .with_modified_paths_overflowed(modified_paths_overflowed),
+                            .with_modified_paths_overflowed(modified_paths_overflowed)
+                            .with_transcript_path(Some(transcript_path))
+                            .with_source_line_locator(Some((line_offset, line_len)))
+                            .with_privacy_policy_sha256(Some(&policy_sha)),
                     );
                     if !r.text.is_empty() {
                         recent_chunks.push(DigestChunk {
@@ -1858,7 +1863,10 @@ pub fn build_structured_digest_with_live_edits(
                                 cfg.read_file_render,
                                 Some(&modified_paths),
                             )
-                            .with_modified_paths_overflowed(modified_paths_overflowed),
+                            .with_modified_paths_overflowed(modified_paths_overflowed)
+                            .with_transcript_path(Some(transcript_path))
+                            .with_source_line_locator(Some((line_offset, line_len)))
+                            .with_privacy_policy_sha256(Some(&policy_sha)),
                         );
                         if r.pairing_evicted {
                             pairing_evicted = true;
@@ -1993,7 +2001,10 @@ pub fn build_structured_digest_with_live_edits(
                                 cfg.read_file_render,
                                 Some(&modified_paths),
                             )
-                            .with_modified_paths_overflowed(modified_paths_overflowed),
+                            .with_modified_paths_overflowed(modified_paths_overflowed)
+                            .with_transcript_path(Some(transcript_path))
+                            .with_source_line_locator(Some((line_offset, line_len)))
+                            .with_privacy_policy_sha256(Some(&policy_sha)),
                         );
                         if !r.text.is_empty() {
                             recent_chunks.push(DigestChunk {
@@ -2007,58 +2018,52 @@ pub fn build_structured_digest_with_live_edits(
                             continue;
                         }
                         if step.source != "SYSTEM_SDK" {
-                            // MF6: Strictly require a sender/task-id match; never blindly match a
-                            // senderless `Task finished with result:` to the first Running command.
-                            let matched_idx = render::extract_message_sender(&step.content)
-                                .and_then(|sender| {
-                                    cmd_entries.iter().position(|c| {
-                                        c.outcome == CmdOutcome::Running
-                                            && c.task_id.as_deref().is_some_and(|tid| {
-                                                sender_matches_task_id(&sender, tid)
-                                            })
-                                    })
-                                });
+                            // MF6 + SF3-5: Use shared structured background task envelope parser;
+                            // require an explicit sender match AND an anchored terminal envelope
+                            // whose parent verdict is never overridden by body subprocess codes.
+                            let env = render::parse_background_task_envelope(&step.content);
+                            let matched_idx = env.sender.as_deref().and_then(|sender| {
+                                cmd_entries.iter().position(|c| {
+                                    c.outcome == CmdOutcome::Running
+                                        && c.task_id
+                                            .as_deref()
+                                            .is_some_and(|tid| sender_matches_task_id(sender, tid))
+                                })
+                            });
                             if let Some(cidx) = matched_idx {
                                 let entry = &mut cmd_entries[cidx];
-                                // SF-R8: Check `is_still_running_system_msg` and explicit terminal
-                                // task envelope BEFORE `detect_command_body_verdict` so progress
-                                // updates mentioning a subprocess `exit 0` never prematurely close
-                                // the parent `Running` task as `Succeeded`.
-                                if is_still_running_system_msg(&step.content) {
-                                    // NotificationTimeoutSeconds progress update: task is still running.
-                                    entry.outcome = CmdOutcome::Running;
-                                } else if has_terminal_task_envelope(&step.content) {
-                                    match render::detect_command_body_verdict(&step.content) {
-                                        CommandBodyVerdict::Failed { exit_code } => {
-                                            entry.outcome = CmdOutcome::Failed;
-                                            entry.exit_code = exit_code;
-                                            if !entry.is_sensitive {
-                                                entry.error_snippet =
-                                                    render::extract_scrubbed_error_snippet(
-                                                        &step.content,
-                                                        140,
-                                                    );
-                                            }
+                                match env.update {
+                                    BackgroundTaskUpdate::Running
+                                    | BackgroundTaskUpdate::Unknown => {
+                                        // Progress, non-terminal, or conflicting evidence: keep Running.
+                                    }
+                                    BackgroundTaskUpdate::Terminal(
+                                        CommandBodyVerdict::Failed { exit_code },
+                                    ) => {
+                                        entry.outcome = CmdOutcome::Failed;
+                                        entry.exit_code = exit_code;
+                                        if !entry.is_sensitive {
+                                            entry.error_snippet =
+                                                render::extract_scrubbed_error_snippet(
+                                                    &step.content,
+                                                    140,
+                                                );
                                         }
-                                        CommandBodyVerdict::ExplicitSuccess => {
-                                            entry.outcome = CmdOutcome::Succeeded;
-                                            entry.exit_code = None;
-                                            entry.error_snippet = None;
-                                        }
-                                        CommandBodyVerdict::Inconclusive => {
-                                            // MF6: Never promote Inconclusive to Succeeded; only
-                                            // transition from Running -> Unknown when an explicit
-                                            // structured host completion header is present without
-                                            // error indicators (generic "completed"/"exited" stays
-                                            // Running).
-                                            if has_structured_completion_without_errors(
-                                                &step.content,
-                                            ) {
-                                                entry.outcome = CmdOutcome::Unknown;
-                                                entry.exit_code = None;
-                                                entry.error_snippet = None;
-                                            }
-                                        }
+                                    }
+                                    BackgroundTaskUpdate::Terminal(
+                                        CommandBodyVerdict::ExplicitSuccess,
+                                    ) => {
+                                        entry.outcome = CmdOutcome::Succeeded;
+                                        entry.exit_code = None;
+                                        entry.error_snippet = None;
+                                    }
+                                    BackgroundTaskUpdate::Terminal(
+                                        CommandBodyVerdict::Inconclusive,
+                                    ) => {
+                                        // Clean structured terminal completion without exit code -> Unknown.
+                                        entry.outcome = CmdOutcome::Unknown;
+                                        entry.exit_code = None;
+                                        entry.error_snippet = None;
                                     }
                                 }
                             }
@@ -2076,7 +2081,10 @@ pub fn build_structured_digest_with_live_edits(
                                 cfg.read_file_render,
                                 Some(&modified_paths),
                             )
-                            .with_modified_paths_overflowed(modified_paths_overflowed),
+                            .with_modified_paths_overflowed(modified_paths_overflowed)
+                            .with_transcript_path(Some(transcript_path))
+                            .with_source_line_locator(Some((line_offset, line_len)))
+                            .with_privacy_policy_sha256(Some(&policy_sha)),
                         );
                         if !r.text.is_empty() {
                             recent_chunks.push(DigestChunk {
@@ -2099,7 +2107,10 @@ pub fn build_structured_digest_with_live_edits(
                                 cfg.read_file_render,
                                 Some(&modified_paths),
                             )
-                            .with_modified_paths_overflowed(modified_paths_overflowed),
+                            .with_modified_paths_overflowed(modified_paths_overflowed)
+                            .with_transcript_path(Some(transcript_path))
+                            .with_source_line_locator(Some((line_offset, line_len)))
+                            .with_privacy_policy_sha256(Some(&policy_sha)),
                         );
                         if !r.text.is_empty() {
                             recent_chunks.push(DigestChunk {
@@ -2460,8 +2471,6 @@ pub fn sync_transcript(
             state.branch_epoch = state.branch_epoch.saturating_add(1);
             // Every rewind (including intra-loop regeneration) clears settlement & stale stop waits.
             state.turn_settled = false;
-            state.in_control_turn = false;
-            state.review_cursor.in_control_turn = false;
             state.in_plan_mode = state.two_phase_plan_mode;
             state.awaiting_host_stop = None;
             state.clear_immunity();
@@ -2485,6 +2494,7 @@ pub fn sync_transcript(
 
             let before_turns = state.user_turn_steps.len();
             state.user_turn_steps.retain(|&s| s < idx);
+            state.control_turn_steps.retain(|&s| s < idx);
             let popped_turns = before_turns - state.user_turn_steps.len();
             state.human_turn_seq = state.human_turn_seq.saturating_sub(popped_turns as u64);
 
@@ -2531,6 +2541,74 @@ pub fn sync_transcript(
             state.review_cursor.cursor_version =
                 state.review_cursor.cursor_version.saturating_add(1);
 
+            // MF3-3: Restore the last surviving control anchor for BOTH `state` (`meta`) and
+            // `state.review_cursor` (instead of unconditionally resetting to VerifiedNonControl!).
+            let meta_ctrl_state = match (
+                state.user_turn_steps.last().copied(),
+                state.control_turn_steps.last().copied(),
+            ) {
+                (Some(u), Some(c)) => {
+                    if c > u {
+                        ControlTurnState::Control
+                    } else {
+                        ControlTurnState::VerifiedNonControl
+                    }
+                }
+                (None, Some(_)) => ControlTurnState::Control,
+                (Some(_), None) => ControlTurnState::VerifiedNonControl,
+                (None, None) => {
+                    if state.trusted_dead_range_floor_offset == 0 {
+                        ControlTurnState::VerifiedNonControl
+                    } else {
+                        ControlTurnState::Unknown
+                    }
+                }
+            };
+            state.set_control_state(meta_ctrl_state);
+
+            let cursor_off = state.review_cursor.byte_offset;
+            let anchor_before_cursor = |s: i64| -> bool {
+                match state.step_offsets.get(&s) {
+                    Some(&off) => off < cursor_off,
+                    None => {
+                        state.trusted_dead_range_floor_offset == 0
+                            && !state.step_offsets.is_empty()
+                            && s < state.step_offsets_floor_step
+                    }
+                }
+            };
+            let cursor_last_user = state
+                .user_turn_steps
+                .iter()
+                .copied()
+                .filter(|&s| anchor_before_cursor(s))
+                .max();
+            let cursor_last_ctrl = state
+                .control_turn_steps
+                .iter()
+                .copied()
+                .filter(|&s| anchor_before_cursor(s))
+                .max();
+            let cursor_ctrl_state = match (cursor_last_user, cursor_last_ctrl) {
+                (Some(u), Some(c)) => {
+                    if c > u {
+                        ControlTurnState::Control
+                    } else {
+                        ControlTurnState::VerifiedNonControl
+                    }
+                }
+                (None, Some(_)) => ControlTurnState::Control,
+                (Some(_), None) => ControlTurnState::VerifiedNonControl,
+                (None, None) => {
+                    if cursor_off == 0 || state.trusted_dead_range_floor_offset == 0 {
+                        ControlTurnState::VerifiedNonControl
+                    } else {
+                        ControlTurnState::Unknown
+                    }
+                }
+            };
+            state.review_cursor.set_control_state(cursor_ctrl_state);
+
             // Restore review_cursor.current_turn_seq strictly from cursor's PHYSICAL byte position
             // so a lagging cursor reading a surviving USER_INPUT later never double-counts turns!
             let latest_scanned_turn = if state.pre_counted_user_hash.is_some() {
@@ -2572,7 +2650,8 @@ pub fn sync_transcript(
                     // backend session while preserving source_step < idx Guard history!
                     state.session_epoch = state.session_epoch.saturating_add(1);
                     if let Some(old) = state.backend_session.take() {
-                        state.enqueue_session_cleanup(old);
+                        let evicted = state.enqueue_session_cleanup_returning_evicted(old);
+                        report.evicted_session_cleanups.extend(evicted);
                     }
                     state.needs_context_digest = true;
                     state.rewind = None;
@@ -2598,14 +2677,17 @@ pub fn sync_transcript(
         state.record_step_offset(idx, line_byte_offset);
         state.branch_max_step = state.branch_max_step.max(idx);
 
-        // 2. Identify and skip /advisor control turn ranges
+        // 2. Identify and skip /advisor control turn ranges (and unverified mid-file steps — MF3-3)
         if step.step_type == "USER_INPUT" {
             let req = extract_user_request(&step.content);
             if is_control_command(&req) {
-                state.in_control_turn = true;
+                state.set_control_state(ControlTurnState::Control);
+                if state.control_turn_steps.last().copied() != Some(idx) {
+                    state.control_turn_steps.push(idx);
+                }
                 continue;
             } else {
-                state.in_control_turn = false;
+                state.set_control_state(ControlTurnState::VerifiedNonControl);
                 if state.two_phase_plan_mode {
                     state.in_plan_mode = true;
                 }
@@ -2622,6 +2704,26 @@ pub fn sync_transcript(
                     is_control_turn: true,
                 });
             }
+            continue;
+        }
+        if !state.ctrl_verified {
+            // MF3-3: Mid-file tail-seeded state with 0 observed `USER_INPUT`s has Unknown control
+            // state. Never treat appended steps as verified non-control steps until a fresh
+            // `USER_INPUT` establishes Control vs VerifiedNonControl!
+            state.record_step_meta(
+                idx,
+                StepMeta {
+                    start_offset: line_byte_offset,
+                    end_offset: cur_offset,
+                    human_turn_seq: state.human_turn_seq,
+                    substantive_tool_count: 0,
+                    is_substantive: false,
+                    is_non_read_only: false,
+                    is_edit: false,
+                    is_priority: false,
+                    ctrl_verified: false,
+                },
+            );
             continue;
         }
 
@@ -2674,8 +2776,7 @@ pub fn sync_transcript(
             });
         }
 
-        let sync_ctrl_verified =
-            state.trusted_dead_range_floor_offset == 0 || !state.user_turn_steps.is_empty();
+        let sync_ctrl_verified = state.ctrl_verified && !state.in_control_turn;
 
         if step.step_type == "PLANNER_RESPONSE" && step.status == "DONE" {
             for (i, tc) in step.tool_calls.iter().enumerate() {
@@ -2971,6 +3072,21 @@ pub fn read_batch_with_ceiling_in_workspace(
     let mut reader = BufReader::new(file);
     let mut full_reader = FullTranscriptReader::for_compact_path(transcript_path);
     let redact_globs = cfg.build_redact_globset();
+    let policy_sha = compute_privacy_policy_sha256(cfg);
+
+    // MF3-2 defense-in-depth: if privacy policy tightened across pages, purge any newly sensitive
+    // path from `next_cursor.turn_modified_paths` and mark overflowed so Locator masking stays safe
+    // and newly sensitive paths are scrubbed from persisted state on the next cursor commit.
+    if !next_cursor.turn_modified_paths.is_empty() {
+        let before_len = next_cursor.turn_modified_paths.len();
+        next_cursor
+            .turn_modified_paths
+            .retain(|p| !safety::is_sensitive_path_in_workspace(p, workspace_root, &redact_globs));
+        if next_cursor.turn_modified_paths.len() < before_len {
+            next_cursor.turn_modified_paths_overflowed = true;
+            batch.batch_modified_paths_overflowed = true;
+        }
+    }
 
     struct BatchChunk {
         text: String,
@@ -3045,6 +3161,7 @@ pub fn read_batch_with_ceiling_in_workspace(
 
         if step.step_type == "USER_INPUT" {
             let req = extract_user_request(&step.content);
+            next_cursor.ctrl_verified = true;
             if is_control_command(&req) {
                 next_cursor.in_control_turn = true;
                 batch.skipped_control_or_meta_steps += 1;
@@ -3062,7 +3179,7 @@ pub fn read_batch_with_ceiling_in_workspace(
                 );
             }
         }
-        if next_cursor.in_control_turn {
+        if next_cursor.in_control_turn || !next_cursor.ctrl_verified {
             batch.skipped_control_or_meta_steps += 1;
             continue;
         }
@@ -3156,7 +3273,10 @@ pub fn read_batch_with_ceiling_in_workspace(
 
         let render_opts = RenderOptions::live(workspace_root, cfg.read_file_render)
             .with_modified_paths(Some(&next_cursor.turn_modified_paths))
-            .with_modified_paths_overflowed(next_cursor.turn_modified_paths_overflowed);
+            .with_modified_paths_overflowed(next_cursor.turn_modified_paths_overflowed)
+            .with_transcript_path(Some(transcript_path))
+            .with_source_line_locator(Some((line_byte_offset, n as u64)))
+            .with_privacy_policy_sha256(Some(&policy_sha));
         let rendered = render_step_with_options(
             &step,
             cur_line_no,
@@ -5490,5 +5610,294 @@ mod tests {
             "subsequent real terminal failure MUST record [failed (exit 1)] accurately:\n{}",
             d_end.text
         );
+    }
+
+    #[test]
+    fn mf3_3_clipped_control_turn_with_trailing_open_user_and_zero_user_tail_seed_and_rewind_restore()
+     {
+        let tmp = TempDir::new().unwrap();
+        let conv_dir = tmp.path().join("conv-mf3-3");
+        let ob = Outbox::new(&conv_dir);
+        ob.ensure_dirs().unwrap();
+        let cfg = Config::default();
+
+        // Scenario 1 (Bypass 1): Clipped `/advisor` control turn (>350 KiB) + trailing open
+        // normal `USER_INPUT` (no planner yet!) + existing non-zero `human_turn_seq = 5`!
+        let tr1 = tmp.path().join("tr1.jsonl");
+        let mut lines1 = vec![
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n/advisor status\n</USER_REQUEST>"}"#.to_string(),
+        ];
+        let pad_4k = "z".repeat(4000);
+        let mut s1 = 1i64;
+        for _ in 0..95 {
+            lines1.push(format!(
+                r#"{{"step_index":{s1},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"BYPASS1_CTRL_SECRET {pad_4k}","tool_calls":[{{"name":"run_command","args":{{"CommandLine":"\"agy-advisor ctl status\""}}}}]}}"#
+            ));
+            lines1.push(format!(
+                r#"{{"step_index":{},"source":"MODEL","type":"GENERIC","status":"DONE","content":"BYPASS1_CTRL_GENERIC"}}"#,
+                s1 + 1
+            ));
+            s1 += 2;
+        }
+        let trailing_user_step = s1;
+        lines1.push(format!(
+            r#"{{"step_index":{trailing_user_step},"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nTrailing open real user prompt\n</USER_REQUEST>"}}"#
+        ));
+        let body1 = format!("{}\n", lines1.join("\n"));
+        fs::write(&tr1, &body1).unwrap();
+
+        let scanned1 = prescan_tail_seed(&tr1, false, "").unwrap().unwrap();
+        assert!(scanned1.chosen_start > 0);
+        let mut st1 = State {
+            conv_id: "conv-mf3-3-b1".into(),
+            transcript_path: tr1.to_string_lossy().into_owned(),
+            human_turn_seq: 5, // existing conversation with non-zero human_turn_seq!
+            ..State::default()
+        };
+        apply_prescanned_tail_seed(&mut st1, scanned1);
+        assert_eq!(st1.review_cursor.current_turn_seq, 4);
+        assert_eq!(
+            st1.review_cursor.control_state(),
+            ControlTurnState::Unknown,
+            "cursor before trailing open USER_INPUT after clipped window MUST be Unknown"
+        );
+        // Digest at `review_cursor.byte_offset` (right before trailing open USER_INPUT) MUST NOT
+        // trigger `single_turn_non_ctrl_proven` or leak clipped control-turn secrets!
+        let d1 = build_structured_digest(
+            &tr1,
+            &st1,
+            DigestTarget {
+                target_turn_seq: 4,
+                before_offset: st1.review_cursor.byte_offset,
+                batch_first_step: Some(trailing_user_step),
+                batch_contains_user_input: true,
+                is_historical_final: false,
+            },
+            &[],
+            DIGEST_MAX_BYTES,
+            &cfg,
+        );
+        assert!(
+            !d1.text.contains("BYPASS1_CTRL_SECRET")
+                && !d1.text.contains("BYPASS1_CTRL_GENERIC")
+                && !d1.text.contains("agy-advisor ctl status"),
+            "MF3-3 bypass 1: trailing open USER_INPUT MUST NOT prove clipped control prefix:\n{}",
+            d1.text
+        );
+
+        // Scenario 2 (Bypass 2): Huge clipped `/advisor` turn (>1.1 MiB) with ZERO `USER_INPUT`s
+        // in any tail window -> persist + reload -> append more control steps -> sync_transcript,
+        // live `read_batch`, AND rotation digest MUST leak ZERO control steps, until a fresh real
+        // `USER_INPUT` arrives!
+        let tr2 = tmp.path().join("tr2.jsonl");
+        let mut lines2 = vec![
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n/advisor diag\n</USER_REQUEST>"}"#.to_string(),
+        ];
+        let pad_8k = "q".repeat(8000);
+        let mut s2 = 1i64;
+        for _ in 0..150 {
+            lines2.push(format!(
+                r#"{{"step_index":{s2},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"BYPASS2_PRE_SEED {pad_8k}"}}"#
+            ));
+            s2 += 1;
+        }
+        let body2_pre = format!("{}\n", lines2.join("\n"));
+        fs::write(&tr2, &body2_pre).unwrap();
+
+        let scanned2 = prescan_tail_seed(&tr2, false, "").unwrap().unwrap();
+        let mut st2 = State {
+            conv_id: "conv-mf3-3-b2".into(),
+            transcript_path: tr2.to_string_lossy().into_owned(),
+            ..State::default()
+        };
+        apply_prescanned_tail_seed(&mut st2, scanned2);
+        assert_eq!(st2.control_state(), ControlTurnState::Unknown);
+        assert_eq!(st2.review_cursor.control_state(), ControlTurnState::Unknown);
+
+        // Persist and reload from disk to verify `ctrl_verified = false` survives serde roundtrip!
+        crate::state::persist_state(&conv_dir, &mut st2).unwrap();
+        let mut st2 = crate::state::load_state(&conv_dir).unwrap().unwrap();
+        assert_eq!(st2.control_state(), ControlTurnState::Unknown);
+        assert_eq!(st2.review_cursor.control_state(), ControlTurnState::Unknown);
+
+        // Append more `/advisor` control steps BEFORE any new USER_INPUT
+        let appended_ctrl = format!(
+            "{{\"step_index\":{s2},\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"BYPASS2_APPENDED_CTRL_SECRET\"}}\n\
+             {{\"step_index\":{},\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"BYPASS2_APPENDED_CTRL_BODY\"}}\n",
+            s2 + 1
+        );
+        fs::write(&tr2, format!("{body2_pre}{appended_ctrl}")).unwrap();
+
+        sync_transcript(&mut st2, &ob, &tr2).unwrap();
+        assert_eq!(st2.control_state(), ControlTurnState::Unknown);
+        assert!(!st2.step_meta.get(&s2).unwrap().ctrl_verified);
+
+        let live_b = read_batch(&st2.review_cursor, &st2.dead_ranges, &tr2, &cfg).unwrap();
+        assert_eq!(live_b.meaningful_steps, 0);
+        assert!(
+            !live_b
+                .rendered_text
+                .contains("BYPASS2_APPENDED_CTRL_SECRET")
+        );
+        assert!(!live_b.rendered_text.contains("BYPASS2_APPENDED_CTRL_BODY"));
+        assert_eq!(
+            live_b.next_cursor.control_state(),
+            ControlTurnState::Unknown
+        );
+
+        let d2 = build_structured_digest(
+            &tr2,
+            &st2,
+            DigestTarget {
+                target_turn_seq: 0,
+                before_offset: st2.meta.byte_offset,
+                batch_first_step: Some(s2 + 2),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            &[],
+            DIGEST_MAX_BYTES,
+            &cfg,
+        );
+        assert!(!d2.text.contains("BYPASS2_PRE_SEED"));
+        assert!(!d2.text.contains("BYPASS2_APPENDED_CTRL_SECRET"));
+        assert!(!d2.text.contains("BYPASS2_APPENDED_CTRL_BODY"));
+
+        // Now append a fresh real USER_INPUT + step -> live batch flips to VerifiedNonControl!
+        let fresh_real = format!(
+            "{{\"step_index\":{},\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"<USER_REQUEST>\\nFresh real task\\n</USER_REQUEST>\"}}\n\
+             {{\"step_index\":{},\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"FRESH_REAL_REPLY\"}}\n",
+            s2 + 2,
+            s2 + 3
+        );
+        fs::write(&tr2, format!("{body2_pre}{appended_ctrl}{fresh_real}")).unwrap();
+        let live_after = read_batch(&live_b.next_cursor, &st2.dead_ranges, &tr2, &cfg).unwrap();
+        assert_eq!(
+            live_after.next_cursor.control_state(),
+            ControlTurnState::VerifiedNonControl
+        );
+        assert!(live_after.rendered_text.contains("FRESH_REAL_REPLY"));
+        assert!(
+            !live_after
+                .rendered_text
+                .contains("BYPASS2_APPENDED_CTRL_SECRET")
+        );
+
+        // Scenario 3: Rewind inside a `/advisor` control turn MUST restore `Control` (not reset to
+        // `VerifiedNonControl`)!
+        let tr3 = tmp.path().join("tr3.jsonl");
+        let base3 = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nNormal task\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Normal reply"}"#,
+            r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n/advisor status\n</USER_REQUEST>"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"CTRL_BEFORE_REWIND"}"#,
+            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"CTRL_STEP_4"}"#,
+        ];
+        fs::write(&tr3, format!("{}\n", base3.join("\n"))).unwrap();
+        let mut st3 = State::default();
+        sync_transcript(&mut st3, &ob, &tr3).unwrap();
+        assert_eq!(st3.control_state(), ControlTurnState::Control);
+        // Simulate review_cursor having advanced past step 2 into the control turn
+        let b3 = read_batch(&st3.review_cursor, &st3.dead_ranges, &tr3, &cfg).unwrap();
+        st3.review_cursor = b3.next_cursor;
+        assert_eq!(st3.review_cursor.control_state(), ControlTurnState::Control);
+
+        // Rewind to step 4 (still inside `/advisor status` started at step 2!)
+        let rw_line = r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"CTRL_REGENERATED_4"}"#;
+        fs::write(&tr3, format!("{}\n{rw_line}\n", base3.join("\n"))).unwrap();
+        sync_transcript(&mut st3, &ob, &tr3).unwrap();
+        assert_eq!(
+            st3.control_state(),
+            ControlTurnState::Control,
+            "rewind inside surviving /advisor control turn must stay in Control state"
+        );
+        assert_eq!(
+            st3.review_cursor.control_state(),
+            ControlTurnState::Control,
+            "review_cursor after rewind inside surviving /advisor control turn must stay Control"
+        );
+        let b3_after = read_batch(&st3.review_cursor, &st3.dead_ranges, &tr3, &cfg).unwrap();
+        assert!(!b3_after.rendered_text.contains("CTRL_REGENERATED_4"));
+    }
+
+    #[test]
+    fn sf3_5_conflicting_parent_failed_child_exit_zero_and_live_pending_async_still_running() {
+        use crate::prompt::{AuthoritativeMode, BatchBoundary, classify_batch_boundary};
+
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript_sf3_5.jsonl");
+        let cfg = Config::default();
+
+        // Background task starts RUNNING, receives `"still running"` progress notification WITH
+        // sender (and quoted exit 0!), then receives terminal failure whose body quotes a child
+        // subprocess `Command exited with code 0` / `Exit code: 0`!
+        let step0_to_3 = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nRun background build\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"./build_all.sh\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: conv/task-2"}"#,
+            r#"{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=conv/task-2 content=Background command is still running after 30s\nCommand exited with code 0"}"#,
+            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Still waiting on background build..."}"#,
+        ];
+        let mid_text = format!("{}\n", step0_to_3.join("\n"));
+        fs::write(&tr, &mid_text).unwrap();
+
+        // Live async check: `"still running"` with sender MUST NOT close `pending_async`!
+        let live_mid = read_batch(&ReviewCursor::default(), &[], &tr, &cfg).unwrap();
+        assert!(
+            live_mid.next_cursor.has_open_async(),
+            "SF3-5: `still running` with sender MUST preserve task in pending_async"
+        );
+        assert_eq!(
+            classify_batch_boundary(
+                &live_mid,
+                AuthoritativeMode::OfflineReplay,
+                None,
+                None,
+                0,
+                0
+            ),
+            BatchBoundary::PausedAwaitingAsync { active_count: 1 }
+        );
+
+        // Now append terminal failure whose body quotes a child subprocess exiting 0!
+        let step5 = r#"{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=conv/task-2 content=Task finished with result: Command failed with exit code 1\nsubprocess output:\nCommand exited with code 0\nExit code: 0"}"#;
+        let full_text = format!("{mid_text}{step5}\n");
+        fs::write(&tr, &full_text).unwrap();
+
+        // Live async check: terminal envelope closes `pending_async` cleanly!
+        let live_end = read_batch(&live_mid.next_cursor, &[], &tr, &cfg).unwrap();
+        assert!(!live_end.next_cursor.has_open_async());
+
+        // Digest ledger check: parent failure (exit 1) MUST NOT be overridden by child `Exit code: 0`!
+        let st_end = State {
+            human_turn_seq: 1,
+            user_turn_steps: vec![0],
+            review_cursor: ReviewCursor {
+                byte_offset: full_text.len() as u64,
+                line_no: 6,
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+        let digest = build_structured_digest(
+            &tr,
+            &st_end,
+            DigestTarget {
+                target_turn_seq: 1,
+                before_offset: full_text.len() as u64,
+                batch_first_step: Some(6),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            &[],
+            DIGEST_MAX_BYTES,
+            &cfg,
+        );
+        assert!(
+            digest.text.contains("`./build_all.sh` [failed (exit 1):"),
+            "SF3-5: quoted child `Exit code: 0` in body MUST NOT override parent exit 1:\n{}",
+            digest.text
+        );
+        assert!(!digest.text.contains("`./build_all.sh` [succeeded]"));
     }
 }

@@ -5889,3 +5889,452 @@ fn sf_r6_rotation_digest_downgrades_history_read_edited_in_live_batch() {
         "SF-R6 E2E: downgraded Compact rendering must keep historical read excerpt:\n{prompt}"
     );
 }
+
+#[test]
+fn mf3_2_cross_page_privacy_tightening_redacts_multipath_and_over_160b_tool_results() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws.join("vault")).unwrap();
+
+    // Build a >160 B path whose sensitive leaf falls AFTER byte 160 so truncated `display_path`
+    // alone could NEVER match `**/secret_leaf_after_160_bytes.txt`!
+    let deep_dir = ws.join(
+        "nested_level_01/nested_level_02/nested_level_03/nested_level_04/nested_level_05/nested_level_06/nested_level_07/nested_level_08/nested_level_09/nested_level_10",
+    );
+    fs::create_dir_all(&deep_dir).unwrap();
+    let deep_secret = deep_dir.join("secret_leaf_after_160_bytes.txt");
+    assert!(
+        deep_secret.to_string_lossy().len() > 160,
+        "path must exceed TOOL_REF_DISPLAY_PATH_MAX_BYTES"
+    );
+    fs::write(&deep_secret, "DEEP_LEAF_SECRET_BODY_999").unwrap();
+    fs::write(ws.join("src/safe.rs"), "fn safe() {}\n").unwrap();
+    fs::write(ws.join("vault/hidden_second.rs"), "HIDDEN_SECOND_BODY_888").unwrap();
+
+    let conv_id = "conv-mf3-2-cross-page";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    ob.ensure_dirs().unwrap();
+    let tr = tmp.path().join("transcript.jsonl");
+
+    // Page 1: PLANNER_RESPONSE contains BOTH:
+    //  (a) multi-path `apply_patch` (`src/safe.rs` + `vault/hidden_second.rs`), where only the
+    //      first path (`src/safe.rs`) is persisted in `ToolRef.display_path`!
+    //  (b) >160 B `read_file` targeting `deep_secret`, where `ToolRef.display_path` is truncated
+    //      before `secret_leaf_after_160_bytes.txt`!
+    let patch_text = "*** Begin Patch\n*** Update File: src/safe.rs\n@@\n-old\n+new\n*** Update File: vault/hidden_second.rs\n@@\n-a\n+b\n*** End Patch\n";
+    let page1_lines = [
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nUpdate files and inspect deep path\n</USER_REQUEST>"}"#.to_string(),
+        format!(
+            r#"{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{{"name":"apply_patch","args":{{"patch":{}}}}},{{"name":"read_file","args":{{"Path":{}}}}}]}}"#,
+            serde_json::to_string(&serde_json::to_string(patch_text).unwrap()).unwrap(),
+            serde_json::to_string(&serde_json::to_string(&deep_secret.to_string_lossy()).unwrap())
+                .unwrap(),
+        ),
+    ];
+    let page1_text = format!("{}\n", page1_lines.join("\n"));
+    fs::write(&tr, &page1_text).unwrap();
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        serde_json::to_vec(&json!({
+            "responses": [
+                { "retract_ids": [], "notes": [] },
+                { "retract_ids": [], "notes": [] }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let global_cfg = data.join("advisor.toml");
+    // Page 1 policy: NO `vault/**` or `**/secret_leaf_after_160_bytes.txt` globs yet!
+    fs::write(
+        &global_cfg,
+        format!(
+            "backend = \"script\"\nmin_batch_steps = 1\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let mut st = agy_advisor::state::State {
+        conv_id: conv_id.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        transcript_path: tr.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    agy_advisor::transcript::sync_transcript(&mut st, &ob, &tr).unwrap();
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    // Commit Page 1!
+    let audit1 = agy_advisor::reviewer::run_on_demand_review(&data, conv_id, None).unwrap();
+    assert_eq!(audit1.outcome, "succeeded");
+    let st_after_p1 = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert_eq!(
+        st_after_p1.review_cursor.byte_offset,
+        page1_text.len() as u64
+    );
+    // Verify Page 1 persisted `ToolRef` locators + `privacy_policy_sha256` WITHOUT persisting the
+    // sensitive second path or untruncated >160 B leaf!
+    let tref_patch = st_after_p1.review_cursor.pairing.get(&2).unwrap();
+    let tref_read = st_after_p1.review_cursor.pairing.get(&3).unwrap();
+    assert!(!tref_patch.is_sensitive);
+    assert!(!tref_read.is_sensitive);
+    assert!(tref_patch.source_byte_offset.is_some());
+    assert!(tref_patch.source_byte_len.is_some());
+    assert!(tref_patch.privacy_policy_sha256.is_some());
+    assert!(tref_read.display_path_truncated);
+    // Neither `ToolRef` persisted the second path or the untruncated >160 B leaf!
+    let tref_patch_json = serde_json::to_string(tref_patch).unwrap();
+    let tref_read_json = serde_json::to_string(tref_read).unwrap();
+    assert!(!tref_patch_json.contains("vault/hidden_second.rs"));
+    assert!(!tref_read_json.contains("secret_leaf_after_160_bytes.txt"));
+
+    // Tighten privacy policy BEFORE Page 2's GENERIC results arrive!
+    fs::write(
+        &global_cfg,
+        format!(
+            "backend = \"script\"\nmin_batch_steps = 1\nredact_path_globs = [\".env*\", \"vault/**\", \"**/secret_leaf_after_160_bytes.txt\"]\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    // Append Page 2's GENERIC results for BOTH step 2 (multi-path apply_patch) and step 3 (>160 B read_file)!
+    let page2_lines = [
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"PATCH_OUTPUT_LEAK_HIDDEN_SECOND_BODY_888"}"#,
+        r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","content":"DEEP_LEAF_SECRET_BODY_999"}"#,
+    ];
+    fs::write(&tr, format!("{page1_text}{}\n", page2_lines.join("\n"))).unwrap();
+
+    let audit2 = agy_advisor::reviewer::run_on_demand_review(&data, conv_id, None).unwrap();
+    assert_eq!(audit2.outcome, "succeeded");
+
+    let prompt2 = fs::read_dir(conv_dir.join("run"))
+        .unwrap()
+        .flatten()
+        .find_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            (n.starts_with("000002-") && n.ends_with(".prompt.md"))
+                .then(|| fs::read_to_string(e.path()).unwrap())
+        })
+        .expect("missing 000002 prompt");
+
+    assert!(
+        !prompt2.contains("PATCH_OUTPUT_LEAK_HIDDEN_SECOND_BODY_888"),
+        "MF3-2: cross-page privacy tightening MUST redact multi-path apply_patch GENERIC output:\n{prompt2}"
+    );
+    assert!(
+        !prompt2.contains("DEEP_LEAF_SECRET_BODY_999"),
+        "MF3-2: cross-page privacy tightening MUST redact >160 B read_file GENERIC output:\n{prompt2}"
+    );
+    assert_eq!(
+        prompt2.matches("[redacted: sensitive path]").count(),
+        2,
+        "MF3-2: both cross-page GENERIC results must emit redaction placeholders:\n{prompt2}"
+    );
+    // Page 2 commit also purges both newly sensitive paths from persisted `state.json`!
+    let state_json_after_p2 = fs::read_to_string(conv_dir.join("state.json")).unwrap();
+    assert!(
+        !state_json_after_p2.contains("vault/hidden_second.rs"),
+        "Page 2 state.json must purge newly sensitive path:\n{state_json_after_p2}"
+    );
+    assert!(
+        !state_json_after_p2.contains("secret_leaf_after_160_bytes.txt"),
+        "Page 2 state.json must contain zero trace of >160 B sensitive leaf:\n{state_json_after_p2}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mf3_6_persistent_guard_save_failure_prevents_warm_session_double_billing_and_stale_guard_suppression()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    let codex_home = tmp.path().join("codex-home");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+
+    let conv_id = "conv-mf3-6-e2e";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    ob.ensure_dirs().unwrap();
+    let tr = tmp.path().join("transcript.jsonl");
+    let turn1_lines = [
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nFix auth bug\n</USER_REQUEST>"}"#,
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Edited auth.rs"}"#,
+    ];
+    let turn1_text = format!("{}\n", turn1_lines.join("\n"));
+    fs::write(&tr, &turn1_text).unwrap();
+
+    let resume_log = tmp.path().join("resume_invocations.log");
+    let call_counter = tmp.path().join("call_count");
+    let fake_codex = tmp.path().join("fake-codex-mf3-6.sh");
+    let stale_finding = "src/auth.rs:10 bypasses signature check on expired tokens.";
+    let script = format!(
+        r#"#!/bin/sh
+RESUME_LOG="{}"
+COUNT_FILE="{}"
+case "$1" in
+  --version)
+    echo "codex-cli 0.180.0"
+    exit 0
+    ;;
+  features)
+    echo "memories stable true"
+    echo "multi_agent_v2 stable true"
+    exit 0
+    ;;
+  debug)
+    echo '{{"models":[{{"slug":"acme/model-x","display_name":"Model X","supported_reasoning_levels":["low","high"]}}]}}'
+    exit 0
+    ;;
+  delete)
+    exit 0
+    ;;
+  exec)
+    OUT=""
+    RESUME_ID=""
+    PREV=""
+    for a in "$@"; do
+      if [ "$PREV" = "resume" ]; then RESUME_ID="$a"; fi
+      if [ "$PREV" = "-o" ]; then OUT="$a"; fi
+      PREV="$a"
+    done
+    if [ "$RESUME_ID" = "019b1111-2222-7333-8444-555566667777" ]; then
+      echo "Error: thread/resume: no rollout found for thread id $RESUME_ID" >&2
+      exit 1
+    fi
+    cat >/dev/null
+    N=0
+    if [ -f "$COUNT_FILE" ]; then N=$(cat "$COUNT_FILE"); fi
+    N=$((N + 1))
+    echo "$N" > "$COUNT_FILE"
+    if [ -n "$RESUME_ID" ]; then
+      echo "RESUMED:$RESUME_ID" >> "$RESUME_LOG"
+      # Simulate cumulative usage growing from old 100k watermark if erroneously resumed!
+      CUM=$((100000 + N * 20000))
+      TID="$RESUME_ID"
+    else
+      echo "COLD:$N" >> "$RESUME_LOG"
+      CUM=20000
+      TID="019b1111-2222-7333-8444-55556666000$N"
+    fi
+    if [ -n "$OUT" ]; then
+      printf '{{"retract_ids":[],"notes":[{{"severity":"blocker","note":"%s"}}]}}\n' "{}" > "$OUT"
+    fi
+    printf '{{"type":"thread.started","thread_id":"%s"}}\n' "$TID"
+    printf '{{"type":"turn.completed","usage":{{"input_tokens":%d,"cached_input_tokens":0,"output_tokens":500}}}}\n' "$CUM"
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+        resume_log.display(),
+        call_counter.display(),
+        stale_finding,
+    );
+    fs::write(&fake_codex, script).unwrap();
+    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"codex\"\nmin_batch_steps = 1\n[backends.codex]\nbin = {:?}\nsession_mode = \"persistent\"\n",
+            fake_codex.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    // Part A: Real Codex subprocess E2E across 2 consecutive `ctl ask` turns with persistent
+    // `guard.save` failure (non-empty dir at `guard.json`) + warm persistent session (100k watermark):
+    // proves ZERO `codex exec resume` calls, ZERO double-billing (`40_000` not `60_000`), and
+    // `backend_session == None` + `needs_guard_reset == true` across both turns!
+    fs::create_dir_all(conv_dir.join("guard.json").join("obstacle")).unwrap();
+
+    let old_uuid = "019b1111-2222-7333-8444-555566669999";
+    let mut st = agy_advisor::state::State {
+        conv_id: conv_id.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        transcript_path: tr.to_string_lossy().into_owned(),
+        needs_guard_reset: true,
+        backend_session: Some(agy_advisor::state::SessionHandle {
+            backend: "codex".into(),
+            session_id: old_uuid.into(),
+            model: Some("acme/model-x".into()),
+            effort: Some("high".into()),
+            reviews: 2,
+            last_input_tokens: 100_000,
+            raw_cum_input_tokens: 100_000,
+            raw_cum_cached_tokens: 0,
+            raw_cum_output_tokens: 1_000,
+            prompt_version: agy_advisor::prompt::PROMPT_PROTOCOL_VERSION,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    agy_advisor::transcript::sync_transcript(&mut st, &ob, &tr).unwrap();
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    let ask1 = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("CODEX_HOME", &codex_home)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        ask1.status.success(),
+        "turn 1 ctl ask failed: {}",
+        String::from_utf8_lossy(&ask1.stderr)
+    );
+    let st1 = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert!(st1.needs_guard_reset);
+    assert!(
+        st1.backend_session.is_none(),
+        "MF3-6: warm session must be hard-invalidated and never kept active while needs_guard_reset persists"
+    );
+    assert_eq!(st1.usage.input_tokens, 20_000);
+
+    // Append Turn 2 steps and run a second consecutive `ctl ask` while guard.save STILL fails!
+    let turn2_line = r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Follow-up edit in auth.rs"}"#;
+    fs::write(&tr, format!("{turn1_text}{turn2_line}\n")).unwrap();
+    let ask2 = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("CODEX_HOME", &codex_home)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        ask2.status.success(),
+        "turn 2 ctl ask failed: {}",
+        String::from_utf8_lossy(&ask2.stderr)
+    );
+    let st2 = agy_advisor::state::load_state(&conv_dir).unwrap().unwrap();
+    assert!(st2.needs_guard_reset);
+    assert!(st2.backend_session.is_none());
+    // Exact 20k + 20k = 40k (NEVER 20k + 40k = 60k double-billing from stale 100k watermark!)
+    assert_eq!(
+        st2.usage.input_tokens, 40_000,
+        "MF3-6: two consecutive cold turns must bill exactly 40k total, never double-bill"
+    );
+    let inv_log = fs::read_to_string(&resume_log).unwrap();
+    assert!(
+        !inv_log.contains("RESUMED:"),
+        "MF3-6: MUST NEVER resume an unadopted session while needs_guard_reset persists:\n{inv_log}"
+    );
+    assert!(
+        inv_log.contains("COLD:1") && inv_log.contains("COLD:2"),
+        "{inv_log}"
+    );
+
+    // Part B: Readable stale `guard.json` on disk (containing `stale_finding` as ConfirmedDelivered)
+    // + persistent `guard.save` failure (directory obstacle at `guard.json.tmp.<pid>`) with
+    // in-process `ScriptBackend`: proves stale `guard.json` is NEVER consulted for admission!
+    let data_b = tmp.path().join("data_b");
+    fs::create_dir_all(&data_b).unwrap();
+    let conv_b_id = "conv-mf3-6-stale-guard";
+    let conv_b_dir = agy_advisor::state::conversation_dir(&data_b, conv_b_id);
+    let ob_b = agy_advisor::outbox::Outbox::new(&conv_b_dir);
+    ob_b.ensure_dirs().unwrap();
+    let spec_b = tmp.path().join("spec_b.json");
+    fs::write(
+        &spec_b,
+        serde_json::to_vec(&json!({
+            "responses": [
+                {
+                    "input_tokens": 15000,
+                    "output_tokens": 300,
+                    "retract_ids": [],
+                    "notes": [{ "severity": "blocker", "note": stale_finding }]
+                },
+                {
+                    "input_tokens": 15000,
+                    "output_tokens": 300,
+                    "retract_ids": [],
+                    "notes": []
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        data_b.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nmin_batch_steps = 1\n[backends.script]\nspec_path = {:?}\n",
+            spec_b.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    // Write REAL readable stale `guard.json` with `stale_finding`, then block `guard.save`!
+    let mut stale_guard = agy_advisor::guard::AdvisorEmissionGuard::default();
+    stale_guard.record_confirmed_delivered(
+        "n_stale_rewound".into(),
+        agy_advisor::config::Severity::Blocker,
+        1,
+        stale_finding,
+    );
+    stale_guard.save(&conv_b_dir).unwrap();
+    let guard_tmp_obstacle = conv_b_dir.join(format!("guard.json.tmp.{}", std::process::id()));
+    fs::create_dir_all(&guard_tmp_obstacle).unwrap();
+
+    let tr_b = tmp.path().join("tr_b.jsonl");
+    fs::write(&tr_b, &turn1_text).unwrap();
+    let mut st_b = agy_advisor::state::State {
+        conv_id: conv_b_id.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        transcript_path: tr_b.to_string_lossy().into_owned(),
+        needs_guard_reset: true,
+        backend_session: Some(agy_advisor::state::SessionHandle {
+            backend: "script".into(),
+            session_id: "warm-script-session-1".into(),
+            model: Some("script/mock-v1".into()),
+            effort: Some("high".into()),
+            reviews: 1,
+            prompt_version: agy_advisor::prompt::PROMPT_PROTOCOL_VERSION,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    agy_advisor::transcript::sync_transcript(&mut st_b, &ob_b, &tr_b).unwrap();
+    agy_advisor::state::persist_state(&conv_b_dir, &mut st_b).unwrap();
+
+    let audit_b = agy_advisor::reviewer::run_on_demand_review(&data_b, conv_b_id, None).unwrap();
+    assert_eq!(audit_b.outcome, "succeeded");
+    let st_b_after = agy_advisor::state::load_state(&conv_b_dir)
+        .unwrap()
+        .unwrap();
+    assert!(st_b_after.needs_guard_reset);
+    assert!(st_b_after.backend_session.is_none());
+    let cards_b = ob_b.list_cards();
+    assert_eq!(
+        cards_b.len(),
+        1,
+        "MF3-6: stale on-disk guard.json MUST NOT suppress valid finding while needs_guard_reset is true; audit={audit_b:?}"
+    );
+    assert!(cards_b[0].note.note.contains("bypasses signature check"));
+    fs::remove_dir_all(&guard_tmp_obstacle).unwrap();
+}

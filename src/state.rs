@@ -304,6 +304,22 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+/// Three-state control-turn tracking for `ReviewCursor` and `State` (MF3-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlTurnState {
+    Unknown,
+    Control,
+    VerifiedNonControl,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolRef {
@@ -327,6 +343,17 @@ pub struct ToolRef {
     pub async_target: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub async_targets: Vec<String>,
+    /// Exact byte offset of the originating `PLANNER_RESPONSE` line in `transcript.jsonl`
+    /// so cross-page privacy policy tightening can re-verify all candidate paths without
+    /// persisting any raw or sensitive paths in `state.json` (MF3-2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_byte_offset: Option<u64>,
+    /// Exact byte length of the originating `PLANNER_RESPONSE` JSONL line (MF3-2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_byte_len: Option<u64>,
+    /// Canonical `privacy_policy_sha256` active when this `ToolRef` was created (MF3-2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_policy_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +363,14 @@ pub struct ReviewCursor {
     pub line_no: u64,
     pub max_reviewed_step: i64,
     pub in_control_turn: bool,
+    /// Three-state control-turn verification bit (MF3-3):
+    /// - `in_control_turn == true` -> `Control`
+    /// - `in_control_turn == false && ctrl_verified == true` -> `VerifiedNonControl`
+    /// - `in_control_turn == false && ctrl_verified == false` -> `Unknown`
+    ///
+    /// Fresh cursors at byte_offset 0 start with `ctrl_verified = true`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub ctrl_verified: bool,
     pub pairing: BTreeMap<i64, ToolRef>,
     /// Monotonically incremented on any cursor reset/rewind so stale reviewer writebacks can
     /// never overwrite a rewound or re-seeded cursor.
@@ -364,6 +399,7 @@ impl Default for ReviewCursor {
             line_no: 0,
             max_reviewed_step: -1,
             in_control_turn: false,
+            ctrl_verified: true,
             pairing: BTreeMap::new(),
             cursor_version: 0,
             current_turn_seq: 0,
@@ -376,6 +412,32 @@ impl Default for ReviewCursor {
 }
 
 impl ReviewCursor {
+    pub fn control_state(&self) -> ControlTurnState {
+        if self.in_control_turn {
+            ControlTurnState::Control
+        } else if self.ctrl_verified {
+            ControlTurnState::VerifiedNonControl
+        } else {
+            ControlTurnState::Unknown
+        }
+    }
+
+    pub fn set_control_state(&mut self, st: ControlTurnState) {
+        match st {
+            ControlTurnState::Control => {
+                self.in_control_turn = true;
+                self.ctrl_verified = true;
+            }
+            ControlTurnState::VerifiedNonControl => {
+                self.in_control_turn = false;
+                self.ctrl_verified = true;
+            }
+            ControlTurnState::Unknown => {
+                self.in_control_turn = false;
+                self.ctrl_verified = false;
+            }
+        }
+    }
     pub fn record_turn_modified_path(&mut self, path: String) {
         if path.is_empty() {
             return;
@@ -546,6 +608,30 @@ pub struct SessionSelectionIntent {
     pub model_was_fallback: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub effort_was_clamped: bool,
+}
+
+/// Persistent last catalog-verified effective model/effort selection decoupled from
+/// `backend_session` lifecycle (SF3-3). Survives cold-start failures and post-review
+/// `token_budget`/`max_reviews` rotations during catalog outages until either a fresh trusted
+/// catalog resolves or the user/config explicitly changes the requested model/effort/backend.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrustedSelection {
+    pub backend: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub requested_allow_unlisted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub model_was_fallback: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub effort_was_clamped: bool,
 }
@@ -824,8 +910,16 @@ pub struct State {
     pub digest_window_bytes: u64,
     pub dead_ranges: Vec<ByteRange>,
     pub user_turn_steps: Vec<i64>,
+    /// Step indices of observed `/advisor` control `USER_INPUT` anchors, retained alongside
+    /// `user_turn_steps` so rewinds can accurately restore the last surviving control anchor (MF3-3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_turn_steps: Vec<i64>,
     pub pre_counted_user_hash: Option<String>,
     pub in_control_turn: bool,
+    /// Three-state control-turn verification bit for `meta` (MF3-3): false only when tail-seeded
+    /// mid-file before seeing any `USER_INPUT` anchor.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub ctrl_verified: bool,
     pub in_plan_mode: bool,
     pub two_phase_plan_mode: bool,
     pub turn_substantive_tools: u32,
@@ -845,6 +939,11 @@ pub struct State {
     pub rewind: Option<Rewind>,
     pub needs_context_digest: bool,
     pub needs_guard_reset: bool,
+    /// Durable queue of outbox files (`"pending/<name>"` or `"cards/<name>"`) invalidated by a
+    /// rewind whose filesystem unlink is pending or recovering from a crash between state persist
+    /// and unlink (MF3-5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_rewind_invalidated_files: Vec<String>,
     /// Monotonically incremented when large rewinds or resets invalidate any in-flight backend
     /// session independently of `guard.json` history preservation.
     #[serde(default)]
@@ -899,6 +998,8 @@ pub struct State {
     pub backend_session: Option<SessionHandle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_selection_intent: Option<SessionSelectionIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_trusted_selection: Option<TrustedSelection>,
     #[serde(
         default,
         alias = "session_to_cleanup",
@@ -943,8 +1044,10 @@ impl Default for State {
             digest_window_bytes: DIGEST_HISTORY_WINDOW_BYTES,
             dead_ranges: Vec::new(),
             user_turn_steps: Vec::new(),
+            control_turn_steps: Vec::new(),
             pre_counted_user_hash: None,
             in_control_turn: false,
+            ctrl_verified: true,
             in_plan_mode: false,
             two_phase_plan_mode: false,
             turn_substantive_tools: 0,
@@ -958,6 +1061,7 @@ impl Default for State {
             rewind: None,
             needs_context_digest: false,
             needs_guard_reset: false,
+            pending_rewind_invalidated_files: Vec::new(),
             session_epoch: 0,
             human_turn_seq: 0,
             loop_seq: 0,
@@ -993,6 +1097,7 @@ impl Default for State {
             review_cursor: ReviewCursor::default(),
             backend_session: None,
             session_selection_intent: None,
+            last_trusted_selection: None,
             sessions_to_cleanup: Vec::new(),
             session_cleanup_attempts: BTreeMap::new(),
             reconcile_note: None,
@@ -1095,9 +1200,61 @@ impl State {
         // Normalize cleanup queue (dedup by (backend, session_id) and never include active session)
         let existing = std::mem::take(&mut self.sessions_to_cleanup);
         for handle in existing {
-            self.enqueue_session_cleanup(handle);
+            let _ = self.enqueue_session_cleanup_returning_evicted(handle);
         }
         self.prune_stale_cleanup_attempts();
+
+        // MF3-3: Conservative legacy upgrade when mid-file tail-seeded state predates `ctrl_verified`
+        // and never observed any `USER_INPUT` anchor.
+        if self.trusted_dead_range_floor_offset > 0
+            && self.user_turn_steps.is_empty()
+            && self.control_turn_steps.is_empty()
+        {
+            if !self.in_control_turn {
+                self.ctrl_verified = false;
+            }
+            if !self.review_cursor.in_control_turn && self.review_cursor.byte_offset > 0 {
+                self.review_cursor.ctrl_verified = false;
+            }
+        }
+    }
+
+    pub fn control_state(&self) -> ControlTurnState {
+        if self.in_control_turn {
+            ControlTurnState::Control
+        } else if self.ctrl_verified {
+            ControlTurnState::VerifiedNonControl
+        } else {
+            ControlTurnState::Unknown
+        }
+    }
+
+    pub fn set_control_state(&mut self, st: ControlTurnState) {
+        match st {
+            ControlTurnState::Control => {
+                self.in_control_turn = true;
+                self.ctrl_verified = true;
+            }
+            ControlTurnState::VerifiedNonControl => {
+                self.in_control_turn = false;
+                self.ctrl_verified = true;
+            }
+            ControlTurnState::Unknown => {
+                self.in_control_turn = false;
+                self.ctrl_verified = false;
+            }
+        }
+    }
+
+    /// Record a rewind-invalidated outbox note's confined relative path (`"pending/<file>"` or
+    /// `"cards/<file>"`) into `pending_rewind_invalidated_files`, deduplicating cleanly (MF3-5).
+    pub fn record_pending_rewind_invalidated_file(&mut self, rel: String) {
+        if rel.is_empty() {
+            return;
+        }
+        if !self.pending_rewind_invalidated_files.contains(&rel) {
+            self.pending_rewind_invalidated_files.push(rel);
+        }
     }
 
     fn prune_stale_cleanup_attempts(&mut self) {
@@ -1113,17 +1270,11 @@ impl State {
             .retain(|k, _| valid_keys.contains(k));
     }
 
-    /// Enqueue a superseded backend session handle for deferred best-effort cleanup.
-    /// Deduplicates by `(backend, session_id)`, never enqueues the active `backend_session`,
-    /// and bounds the queue to `MAX_SESSIONS_TO_CLEANUP_QUEUE`, preferring to evict the
-    /// highest-attempt-count handle first (tie-breaking oldest) rather than blindly dropping
-    /// index 0 (SF-R7).
-    pub fn enqueue_session_cleanup(&mut self, handle: SessionHandle) {
-        let _ = self.enqueue_session_cleanup_returning_evicted(handle);
-    }
-
-    /// Like `enqueue_session_cleanup`, returning any `(evicted_handle, attempt_count)` entries
-    /// evicted at `MAX_SESSIONS_TO_CLEANUP_QUEUE` so callers can log cap evictions cleanly.
+    /// Enqueue a superseded backend session handle for deferred best-effort cleanup, returning any
+    /// `(evicted_handle, attempt_count)` entries evicted at `MAX_SESSIONS_TO_CLEANUP_QUEUE` so
+    /// callers can never silently drop evicted handles (SF-R7 / SF3-8).
+    /// Deduplicates by `(backend, session_id)`, never enqueues the active `backend_session`, and
+    /// prefers to evict the highest-attempt-count handle first (tie-breaking oldest).
     pub fn enqueue_session_cleanup_returning_evicted(
         &mut self,
         handle: SessionHandle,
@@ -2704,11 +2855,11 @@ mod tests {
             backend_session: Some(h_active.clone()),
             ..State::default()
         };
-        st.enqueue_session_cleanup(h_active.clone());
-        st.enqueue_session_cleanup(h_old_1.clone());
-        st.enqueue_session_cleanup(h_old_1.clone());
-        st.enqueue_session_cleanup(h_old_2.clone());
-        st.enqueue_session_cleanup(SessionHandle {
+        let _ = st.enqueue_session_cleanup_returning_evicted(h_active.clone());
+        let _ = st.enqueue_session_cleanup_returning_evicted(h_old_1.clone());
+        let _ = st.enqueue_session_cleanup_returning_evicted(h_old_1.clone());
+        let _ = st.enqueue_session_cleanup_returning_evicted(h_old_2.clone());
+        let _ = st.enqueue_session_cleanup_returning_evicted(SessionHandle {
             backend: "codex".into(),
             session_id: "   ".into(),
             ..SessionHandle::default()
@@ -2905,12 +3056,12 @@ mod tests {
 
         // 3. SF4: record_failed_session_cleanups retains below max_attempts and drops at cap
         let mut st_clean = State::default();
-        st_clean.enqueue_session_cleanup(SessionHandle {
+        let _ = st_clean.enqueue_session_cleanup_returning_evicted(SessionHandle {
             backend: "codex".into(),
             session_id: "019b0000-0000-7000-8000-0000000000a1".into(),
             ..SessionHandle::default()
         });
-        st_clean.enqueue_session_cleanup(SessionHandle {
+        let _ = st_clean.enqueue_session_cleanup_returning_evicted(SessionHandle {
             backend: "codex".into(),
             session_id: "019b0000-0000-7000-8000-0000000000a2".into(),
             ..SessionHandle::default()
@@ -2977,7 +3128,7 @@ mod tests {
     fn sf_r7_cleanup_queue_cap_evicts_highest_attempt_handle_first_and_preserves_attempt_counts() {
         let mut st = State::default();
         for i in 0..MAX_SESSIONS_TO_CLEANUP_QUEUE {
-            st.enqueue_session_cleanup(SessionHandle {
+            let _ = st.enqueue_session_cleanup_returning_evicted(SessionHandle {
                 backend: "codex".into(),
                 session_id: format!("sess-{i:02}"),
                 ..SessionHandle::default()

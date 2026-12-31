@@ -185,6 +185,8 @@ pub enum ReviewOutcome {
         run_id: String,
         killed_mid_flight: bool,
         elapsed_ms: u64,
+        metrology: Option<ReviewMetrology>,
+        session_watermark: Option<SessionWatermarkUpdate>,
     },
     Failed(ReviewError),
 }

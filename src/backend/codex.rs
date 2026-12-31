@@ -2704,6 +2704,8 @@ impl AdvisorBackend for CodexBackend {
                 run_id: run_prefix,
                 killed_mid_flight: false,
                 elapsed_ms: t0.elapsed().as_millis() as u64,
+                metrology: None,
+                session_watermark: None,
             };
         }
 
@@ -2919,11 +2921,21 @@ impl AdvisorBackend for CodexBackend {
                         .is_some_and(|g| g > req.expected_generation)
                     {
                         tree_guard.terminate_and_wait(&mut child, proc_ref);
+                        // SF3-4: parse stdout BEFORE `mark_run_as_fault` renames it so any
+                        // already-emitted `turn.completed` usage or activity gap is preserved.
+                        let (metrology, session_watermark) = parse_preempted_stream_telemetry(
+                            &stdout_path,
+                            session_mode,
+                            req.session.as_ref(),
+                            resume_uuid,
+                        );
                         obs::mark_run_as_fault(&run_dir, &run_prefix);
                         return ReviewOutcome::Preempted {
                             run_id: run_prefix,
                             killed_mid_flight: true,
                             elapsed_ms: t0.elapsed().as_millis() as u64,
+                            metrology,
+                            session_watermark,
                         };
                     }
                     if Instant::now() >= deadline {
@@ -2981,12 +2993,21 @@ impl AdvisorBackend for CodexBackend {
         if !status.success() {
             obs::mark_run_as_fault(&run_dir, &run_prefix);
             // If generation was bumped concurrently (e.g. `ctl off` killed our child via SIGTERM),
-            // classify as Preempted rather than Failed so health circuit breaker isn't damaged!
+            // classify as Preempted rather than Failed so health circuit breaker isn't damaged,
+            // while still settling any provable telemetry observed before termination (SF3-4).
             if read_generation_file(req.conv_dir).is_some_and(|g| g > req.expected_generation) {
+                let (metrology, session_watermark) = build_failed_stream_telemetry(
+                    session_mode,
+                    req.session.as_ref(),
+                    resume_uuid,
+                    &stream,
+                );
                 return ReviewOutcome::Preempted {
                     run_id: run_prefix,
                     killed_mid_flight: true,
                     elapsed_ms,
+                    metrology,
+                    session_watermark,
                 };
             }
             // Scrub BEFORE truncating so mid-token truncation cannot leak secrets!

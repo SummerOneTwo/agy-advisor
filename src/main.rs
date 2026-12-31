@@ -5,9 +5,8 @@ use std::process::ExitCode;
 use std::sync::{Mutex, OnceLock};
 
 use clap::Parser;
-use serde_json::json;
 
-use agy_advisor::{config, obs, state};
+use agy_advisor::{config, obs};
 
 static LAST_PANIC: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
@@ -100,13 +99,8 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 if review_mode && let Some(cid) = conv_id_arg.as_deref() {
-                    let conv_dir = state::conversation_dir(&data_dir, cid);
-                    obs::log_reviewer(
-                        &conv_dir,
-                        "reviewer_error",
-                        "fatal_error",
-                        json!({ "error": agy_advisor::safety::scrub(&err) }),
-                    );
+                    // SF3-8: Keep `reviewer.jsonl` strictly single-writer under `reviewer.lock`;
+                    // out-of-lock fatal errors go exclusively to `global-error.jsonl`.
                     obs::log_global_error(
                         &data_dir,
                         "review",
@@ -127,6 +121,8 @@ fn main() -> ExitCode {
                 .get()
                 .and_then(|m| m.lock().ok().and_then(|mut g| g.take()))
                 .unwrap_or_else(|| "unknown panic".to_string());
+            // SF3-8: Keep `reviewer.jsonl` strictly single-writer under `reviewer.lock`;
+            // unhandled panics outside lock are recorded exclusively in `global-error.jsonl`.
             obs::log_global_error(
                 &data_dir,
                 &subcmd_label,
@@ -135,15 +131,6 @@ fn main() -> ExitCode {
                 &msg,
                 Vec::new(),
             );
-            if review_mode && let Some(cid) = conv_id_arg.as_deref() {
-                let conv_dir = state::conversation_dir(&data_dir, cid);
-                obs::log_reviewer(
-                    &conv_dir,
-                    "panic_caught",
-                    "unhandled_panic",
-                    json!({ "error": agy_advisor::safety::scrub(&msg) }),
-                );
-            }
             if hook_mode {
                 println!("{{}}");
                 ExitCode::SUCCESS

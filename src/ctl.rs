@@ -2898,7 +2898,7 @@ exit 0
         // Fill cleanup queue to MAX_SESSIONS_TO_CLEANUP_QUEUE (32) and give sess-05 2 failed
         // attempts so the 33rd enqueue during `ctl reset` evicts it deterministically!
         for i in 0..MAX_SESSIONS_TO_CLEANUP_QUEUE {
-            st.enqueue_session_cleanup(SessionHandle {
+            let _ = st.enqueue_session_cleanup_returning_evicted(SessionHandle {
                 backend: "codex".into(),
                 session_id: format!("019b0000-0000-7000-8000-0000000000{i:02}"),
                 ..SessionHandle::default()
@@ -2987,7 +2987,7 @@ exit 0
             ..State::default()
         };
         for i in 0..MAX_SESSIONS_TO_CLEANUP_QUEUE {
-            st.enqueue_session_cleanup(SessionHandle {
+            let _ = st.enqueue_session_cleanup_returning_evicted(SessionHandle {
                 backend: "script".into(),
                 session_id: format!("sess-queued-{i:02}"),
                 ..SessionHandle::default()

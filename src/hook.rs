@@ -188,6 +188,113 @@ fn push_rewind_logs(
             }),
         );
     }
+    for (dropped, attempts) in &report.evicted_session_cleanups {
+        push_log(
+            logs,
+            state,
+            "session_cleanup",
+            "evicted_queue_cap",
+            json!({
+                "backend": dropped.backend,
+                "attempts": attempts,
+                "queue_cap": crate::state::MAX_SESSIONS_TO_CLEANUP_QUEUE
+            }),
+        );
+    }
+}
+
+fn confined_outbox_rel_for_note(item: &SelectedNote) -> Option<String> {
+    let fname = item.path.file_name().and_then(|s| s.to_str())?;
+    if fname.is_empty()
+        || fname == "."
+        || fname == ".."
+        || fname.contains('/')
+        || fname.contains('\\')
+        || fname.contains('\0')
+    {
+        return None;
+    }
+    let dir_name = item
+        .path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .filter(|d| matches!(*d, "pending" | "cards"))
+        .unwrap_or(if item.note.is_card {
+            "cards"
+        } else {
+            "pending"
+        });
+    Some(format!("{dir_name}/{fname}"))
+}
+
+/// Safely unlink any rewind-invalidated outbox files durably queued in
+/// `state.pending_rewind_invalidated_files` (confined strictly inside `outbox/pending/` and
+/// `outbox/cards/`, refusing symlinks/non-regular files), removing successfully unlinked (or
+/// already missing) entries and persisting the updated queue (MF3-5).
+pub fn drain_pending_rewind_invalidated_files(conv_dir: &Path, state: &mut State, outbox: &Outbox) {
+    if state.pending_rewind_invalidated_files.is_empty() {
+        return;
+    }
+    let items = std::mem::take(&mut state.pending_rewind_invalidated_files);
+    let mut remaining = Vec::new();
+    let mut changed = false;
+    for entry in items {
+        let candidates: Vec<PathBuf> = if let Some((dir, fname)) = entry.split_once('/') {
+            if matches!(dir, "pending" | "cards")
+                && !fname.is_empty()
+                && fname != "."
+                && fname != ".."
+                && !fname.contains('/')
+                && !fname.contains('\\')
+                && !fname.contains('\0')
+            {
+                vec![conv_dir.join("outbox").join(dir).join(fname)]
+            } else {
+                changed = true;
+                continue;
+            }
+        } else if !entry.is_empty()
+            && entry != "."
+            && entry != ".."
+            && !entry.contains('\\')
+            && !entry.contains('\0')
+        {
+            vec![
+                conv_dir.join("outbox").join("pending").join(&entry),
+                conv_dir.join("outbox").join("cards").join(&entry),
+            ]
+        } else {
+            changed = true;
+            continue;
+        };
+
+        let mut all_ok = true;
+        for p in candidates {
+            if outbox.remove_note_file_checked(&p).is_err() {
+                all_ok = false;
+            }
+        }
+        if all_ok {
+            changed = true;
+        } else {
+            remaining.push(entry);
+        }
+    }
+    state.pending_rewind_invalidated_files = remaining;
+    if changed {
+        let _ = persist_state(conv_dir, state);
+    }
+}
+
+fn drop_files_and_drain_rewind_queue(
+    conv_dir: &Path,
+    state: &mut State,
+    outbox: &Outbox,
+    items: &[SelectedNote],
+) {
+    outbox.drop_files(items);
+    drain_pending_rewind_invalidated_files(conv_dir, state, outbox);
 }
 
 /// Flush buffered `hook.jsonl` entries strictly AFTER `state.lock` has been released (docs/lifecycle.md).
@@ -751,17 +858,14 @@ fn finish_rolling_back_attempt(
     Ok(requeue_turn_cards)
 }
 
-fn mark_rewind_guard_reset_needed(
+fn record_rewind_guard_reset_needed(
     conv_dir: &Path,
     state: &mut State,
     min_rw: i64,
     dropped: usize,
     err: &str,
-) -> Result<(), String> {
+) {
     state.needs_guard_reset = true;
-    // MF-R5: persist `needs_guard_reset = true` immediately under `state.lock` so rewound
-    // `ConfirmedDelivered` advice can NEVER re-enter future digests even if a caller exits early.
-    let persist_res = persist_state(conv_dir, state);
     obs::log_hook(
         conv_dir,
         &HookEvent {
@@ -781,50 +885,51 @@ fn mark_rewind_guard_reset_needed(
             }),
         },
     );
-    persist_res
 }
 
-fn invalidate_guard_on_rewind(
-    conv_dir: &Path,
-    state: &mut State,
-    report: &SyncReport,
-) -> Result<(), String> {
+/// Attempt to invalidate `guard.json` entries `>= min_rw` without prematurely persisting `State`.
+/// Returns `true` if `guard.json` read/parse/save failed and `state.needs_guard_reset = true`
+/// was armed (caller persists the complete rewind transaction ONCE atomically — MF3-5).
+fn invalidate_guard_on_rewind(conv_dir: &Path, state: &mut State, report: &SyncReport) -> bool {
     let Some(min_rw) = report.rewinds.iter().map(|r| r.to_step).min() else {
-        return Ok(());
+        return false;
     };
     let guard_path = conv_dir.join("guard.json");
     let raw = match std::fs::read_to_string(&guard_path) {
         Ok(raw) => raw,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
         Err(e) => {
-            return mark_rewind_guard_reset_needed(
+            record_rewind_guard_reset_needed(
                 conv_dir,
                 state,
                 min_rw,
                 0,
                 &format!("read guard.json: {e}"),
             );
+            return true;
         }
     };
     let mut guard: AdvisorEmissionGuard = match serde_json::from_str(&raw) {
         Ok(g) => g,
         Err(e) => {
-            return mark_rewind_guard_reset_needed(
+            record_rewind_guard_reset_needed(
                 conv_dir,
                 state,
                 min_rw,
                 0,
                 &format!("parse guard.json: {e}"),
             );
+            return true;
         }
     };
     let dropped = guard.invalidate_from_step(min_rw);
     if dropped > 0
         && let Err(e) = guard.save(conv_dir)
     {
-        return mark_rewind_guard_reset_needed(conv_dir, state, min_rw, dropped, &e);
+        record_rewind_guard_reset_needed(conv_dir, state, min_rw, dropped, &e);
+        return true;
     }
-    Ok(())
+    false
 }
 
 /// Unified, crash-recoverable delivery attempt reconciler (Invariant 5: persist_state BEFORE file moves).
@@ -836,20 +941,35 @@ pub fn reconcile_active_attempt(
     report: &SyncReport,
     ctx: ReconcileContext<'_>,
 ) -> Result<ReconcileOutcome, String> {
-    invalidate_guard_on_rewind(conv_dir, state, report)?;
-    let Some(mut attempt) = state.active_attempt.clone() else {
-        return Ok(ReconcileOutcome::NoAttempt);
-    };
-
-    // Mark any inflight items whose source_step falls on a rewound dead branch
-    if let Some(min_rw) = report.rewinds.iter().map(|r| r.to_step).min() {
+    // MF3-5: Record ALL rewind-invalidated pending/card filenames into `state` AND mark matching
+    // `active_attempt` items `invalidated_by_rewind = true` BEFORE ANY `persist_state` occurs, so
+    // a `guard.save` failure or crash between persist and unlink can NEVER commit rewound `meta`
+    // without also durably recording attempt invalidations and pending file deletions!
+    for inv in &report.invalidated_pending {
+        if let Some(rel) = confined_outbox_rel_for_note(inv) {
+            state.record_pending_rewind_invalidated_file(rel);
+        }
+    }
+    if let Some(min_rw) = report.rewinds.iter().map(|r| r.to_step).min()
+        && let Some(ref mut attempt) = state.active_attempt
+    {
         for item in &mut attempt.items {
             if item.source_step >= min_rw {
                 item.invalidated_by_rewind = true;
             }
         }
-        state.active_attempt = Some(attempt.clone());
     }
+    let guard_save_failed = invalidate_guard_on_rewind(conv_dir, state, report);
+    if guard_save_failed {
+        // Persist the COMPLETE rewind transaction (rewound meta + `needs_guard_reset = true` +
+        // `active_attempt` rewind invalidations + `pending_rewind_invalidated_files`) ONCE
+        // atomically before proceeding with attempt reconciliation or early return!
+        persist_state(conv_dir, state)?;
+    }
+
+    let Some(attempt) = state.active_attempt.clone() else {
+        return Ok(ReconcileOutcome::NoAttempt);
+    };
 
     match attempt.phase {
         AttemptPhase::Staging => {
@@ -1035,7 +1155,7 @@ fn stage_delivery_attempt(
     // Phase 1: persist Staging intent BEFORE any outbox mutation (Invariant 5)
     state.active_attempt = Some(attempt);
     persist_state(conv_dir, state)?;
-    outbox.drop_files(invalidated_pending);
+    drop_files_and_drain_rewind_queue(conv_dir, state, outbox, invalidated_pending);
 
     // Phase 2: move files into inflight/
     if let Err(e) = outbox.stage_attempt_to_inflight(&items) {
@@ -1142,7 +1262,7 @@ fn execute_state_first_stop_continue(
     if let Err(e) = persist_state(conv_dir, state) {
         return recover_pre_commit(state, format!("step2 persist staging failed: {e}"));
     }
-    outbox.drop_files(invalidated_pending);
+    drop_files_and_drain_rewind_queue(conv_dir, state, outbox, invalidated_pending);
 
     // Step 3: Strictly move selected -> inflight/ and hold_for_cards -> cards/
     if let Err(e) = outbox
@@ -1207,6 +1327,7 @@ fn handle_pre_invocation(
         let _slock = StateLockGuard::acquire(conv_dir, PRE_INV_LOCK_TIMEOUT)?;
         let mut state = load_or_init_state(input, conv_dir, ws_root, transcript_path, &mut logs)?;
         sync_generation_file_if_stale(conv_dir, state.generation);
+        drain_pending_rewind_invalidated_files(conv_dir, &mut state, &outbox);
 
         if state.is_subagent == Some(true) && !cfg.subagents {
             persist_state(conv_dir, &mut state)?;
@@ -1273,7 +1394,12 @@ fn handle_pre_invocation(
 
             if rec == ReconcileOutcome::RetrySameInvocation {
                 persist_state(conv_dir, &mut state)?;
-                outbox.drop_files(&report.invalidated_pending);
+                drop_files_and_drain_rewind_queue(
+                    conv_dir,
+                    &mut state,
+                    &outbox,
+                    &report.invalidated_pending,
+                );
                 push_log(
                     &mut logs,
                     &state,
@@ -1346,7 +1472,12 @@ fn handle_pre_invocation(
 
                 if state.active_attempt.is_some() {
                     persist_state(conv_dir, &mut state)?;
-                    outbox.drop_files(&report.invalidated_pending);
+                    drop_files_and_drain_rewind_queue(
+                        conv_dir,
+                        &mut state,
+                        &outbox,
+                        &report.invalidated_pending,
+                    );
                     push_log(
                         &mut logs,
                         &state,
@@ -1464,14 +1595,21 @@ fn handle_pre_invocation(
                                 }
                             } else {
                                 persist_state(conv_dir, &mut state)?;
-                                outbox.drop_files(&to_drop);
+                                drop_files_and_drain_rewind_queue(
+                                    conv_dir, &mut state, &outbox, &to_drop,
+                                );
                                 let _ = outbox.move_to_cards_checked(&stale_pending_non_blockers);
                                 push_log(&mut logs, &state, "skip", "skip_disabled", Value::Null);
                                 "{}".to_string()
                             }
                         } else {
                             persist_state(conv_dir, &mut state)?;
-                            outbox.drop_files(&report.invalidated_pending);
+                            drop_files_and_drain_rewind_queue(
+                                conv_dir,
+                                &mut state,
+                                &outbox,
+                                &report.invalidated_pending,
+                            );
                             let _ = outbox.move_to_cards_checked(&stale_pending_non_blockers);
                             push_log(&mut logs, &state, "skip", "skip_disabled", Value::Null);
                             "{}".to_string()
@@ -1651,7 +1789,12 @@ fn handle_pre_invocation(
                             }
                         } else {
                             persist_state(conv_dir, &mut state)?;
-                            outbox.drop_files(&files_to_drop);
+                            drop_files_and_drain_rewind_queue(
+                                conv_dir,
+                                &mut state,
+                                &outbox,
+                                &files_to_drop,
+                            );
                             let _ = outbox.move_to_cards_checked(&stale_pending_non_blockers);
                             push_log(
                                 &mut logs,
@@ -1693,6 +1836,7 @@ fn handle_post_invocation(
         let _slock = StateLockGuard::acquire(conv_dir, POST_INV_LOCK_TIMEOUT)?;
         let mut state = load_or_init_state(input, conv_dir, ws_root, transcript_path, &mut logs)?;
         sync_generation_file_if_stale(conv_dir, state.generation);
+        drain_pending_rewind_invalidated_files(conv_dir, &mut state, &outbox);
 
         if state.is_subagent == Some(true) && !cfg.subagents {
             persist_state(conv_dir, &mut state)?;
@@ -1709,7 +1853,12 @@ fn handle_post_invocation(
                 ReconcileContext::PostInvocation,
             )?;
             persist_state(conv_dir, &mut state)?;
-            outbox.drop_files(&report.invalidated_pending);
+            drop_files_and_drain_rewind_queue(
+                conv_dir,
+                &mut state,
+                &outbox,
+                &report.invalidated_pending,
+            );
 
             let unreviewed = state
                 .meta
@@ -1787,6 +1936,7 @@ fn handle_stop(
             {
                 sync_generation_file_if_stale(conv_dir, st.generation);
                 let outbox = Outbox::new(conv_dir);
+                drain_pending_rewind_invalidated_files(conv_dir, &mut st, &outbox);
                 if let Ok(report) = transcript::sync_transcript(&mut st, &outbox, transcript_path)
                     && verify_transcript_covers(transcript_path, st.meta.byte_offset).is_some()
                 {
@@ -1801,7 +1951,12 @@ fn handle_stop(
                     st.clear_matching_awaiting_host_stop(st.meta.byte_offset);
                     st.record_host_async_signal(HostAsyncKind::NotFullyIdle);
                     if persist_state(conv_dir, &mut st).is_ok() {
-                        outbox.drop_files(&report.invalidated_pending);
+                        drop_files_and_drain_rewind_queue(
+                            conv_dir,
+                            &mut st,
+                            &outbox,
+                            &report.invalidated_pending,
+                        );
                     }
                     let decision = evaluate_schedule(&st, cfg, st.invocation_count, None);
                     should_kick = decision.runnable;
@@ -1859,6 +2014,7 @@ fn handle_stop(
         let mut state =
             load_or_init_state(input, conv_dir, ws_root, transcript_path, &mut enter_logs)?;
         sync_generation_file_if_stale(conv_dir, state.generation);
+        drain_pending_rewind_invalidated_files(conv_dir, &mut state, &outbox);
 
         if state.is_subagent == Some(true) && !cfg.subagents {
             persist_state(conv_dir, &mut state)?;
@@ -1899,7 +2055,12 @@ fn handle_stop(
                 state.clear_matching_awaiting_host_stop(state.meta.byte_offset);
             }
             persist_state(conv_dir, &mut state)?;
-            outbox.drop_files(&report.invalidated_pending);
+            drop_files_and_drain_rewind_queue(
+                conv_dir,
+                &mut state,
+                &outbox,
+                &report.invalidated_pending,
+            );
             push_log(
                 &mut enter_logs,
                 &state,
@@ -1950,7 +2111,12 @@ fn handle_stop(
                 .is_some_and(|a| a.origin == AttemptOrigin::StopContinue)
             {
                 persist_state(conv_dir, &mut state)?;
-                outbox.drop_files(&report.invalidated_pending);
+                drop_files_and_drain_rewind_queue(
+                    conv_dir,
+                    &mut state,
+                    &outbox,
+                    &report.invalidated_pending,
+                );
                 push_log(
                     &mut enter_logs,
                     &state,
@@ -1981,7 +2147,12 @@ fn handle_stop(
                     state.record_receipt(p.note.id.clone(), "carded", state.branch_max_step, None);
                 }
                 persist_state(conv_dir, &mut state)?;
-                outbox.drop_files(&report.invalidated_pending);
+                drop_files_and_drain_rewind_queue(
+                    conv_dir,
+                    &mut state,
+                    &outbox,
+                    &report.invalidated_pending,
+                );
                 let _ = outbox.move_to_cards_checked(&live_pending);
                 outbox.prune_cards(50);
                 let kick_bg = state.earliest_pending_final().is_some();
@@ -2166,7 +2337,12 @@ fn handle_stop(
                         // Positive wait: persist Pending FinalTarget while KEEPING turn_settled = false
                         // and pending/ candidates intact so reviewer outputs land in pending/!
                         persist_state(conv_dir, &mut state)?;
-                        outbox.drop_files(&report.invalidated_pending);
+                        drop_files_and_drain_rewind_queue(
+                            conv_dir,
+                            &mut state,
+                            &outbox,
+                            &report.invalidated_pending,
+                        );
                         push_log(
                             &mut enter_logs,
                             &state,
@@ -2206,7 +2382,12 @@ fn handle_stop(
                         }
                         let persisted = persist_state(conv_dir, &mut state).is_ok();
                         if persisted {
-                            outbox.drop_files(&report.invalidated_pending);
+                            drop_files_and_drain_rewind_queue(
+                                conv_dir,
+                                &mut state,
+                                &outbox,
+                                &report.invalidated_pending,
+                            );
                             let _ = outbox.move_to_cards_checked(&pend_to_card);
                             let pruned = outbox.prune_cards(50);
                             if !pruned.is_empty() {
@@ -2731,5 +2912,159 @@ mod tests {
             AdvisorEmissionGuard::load(&conv_dir).entries.is_empty(),
             "successful rewind guard.save must remove invalidated entry from guard.json"
         );
+    }
+
+    #[test]
+    fn mf3_5_rewind_guard_save_failure_atomically_persists_active_attempt_invalidation_and_pending_deletions()
+     {
+        let tmp = TempDir::new().unwrap();
+        let conv_dir = tmp.path().join("conv-mf3-5-atomic");
+        let outbox = Outbox::new(&conv_dir);
+        outbox.ensure_dirs().unwrap();
+
+        // Seed guard.json with a ConfirmedDelivered entry on step 5
+        let mut guard = AdvisorEmissionGuard::default();
+        guard.record_confirmed_delivered(
+            "n_rewound_guard".into(),
+            Severity::Blocker,
+            5,
+            "Dead branch advice",
+        );
+        guard.save(&conv_dir).unwrap();
+
+        // Seed an inflight note (step 6, belonging to active_attempt) AND a pending note (step 7,
+        // invalidated by rewind) AND a surviving pending note (step 1, must NOT be deleted!)
+        let mut state = State {
+            conv_id: "conv-mf3-5-atomic".into(),
+            branch_max_step: 3,
+            branch_epoch: 1,
+            human_turn_seq: 1,
+            ..State::default()
+        };
+        let inflight_note = Outbox::make_note(
+            &mut state,
+            0,
+            6,
+            Severity::Blocker,
+            "Inflight note on dead branch".into(),
+            false,
+        );
+        let dead_pending_note = Outbox::make_note(
+            &mut state,
+            0,
+            7,
+            Severity::Concern,
+            "Pending note on dead branch".into(),
+            false,
+        );
+        let safe_pending_note = Outbox::make_note(
+            &mut state,
+            0,
+            1,
+            Severity::Concern,
+            "Surviving note on live prefix".into(),
+            false,
+        );
+        let dead_pending_path = outbox.enqueue_pending(&dead_pending_note).unwrap();
+        let safe_pending_path = outbox.enqueue_pending(&safe_pending_note).unwrap();
+        let _inflight_orig = outbox.enqueue_pending(&inflight_note).unwrap();
+        let attempt_items = build_attempt_items(&[SelectedNote {
+            note: inflight_note.clone(),
+            path: _inflight_orig,
+        }]);
+        outbox.stage_attempt_to_inflight(&attempt_items).unwrap();
+
+        // Set `active_attempt` in AwaitingEvidence at branch_epoch 1 (matching current state) and
+        // anchor_step 1 so `reconcile_active_attempt` with `PostInvocation` on rewind to step 4
+        // returns `StillAwaiting` (simulating a crash immediately after guard_save_failed persist!)
+        state.active_attempt = Some(DeliveryAttempt {
+            attempt_id: "att_mf3_5".into(),
+            origin: AttemptOrigin::MidTurn,
+            phase: AttemptPhase::AwaitingEvidence,
+            generation: 0,
+            branch_epoch: 1,
+            human_turn_seq: 1,
+            loop_seq: 0,
+            inv: 1,
+            execution_num: 1,
+            invocation_num: 1,
+            anchor_byte_offset: 100,
+            anchor_step: 1,
+            immune_eligible: true,
+            immune_inv: 1,
+            items: attempt_items,
+            held_card_ids: Vec::new(),
+            receipts_recorded: false,
+            guard_recorded: false,
+        });
+        persist_state(&conv_dir, &mut state).unwrap();
+
+        // Block guard.save deterministically
+        let guard_tmp_obstacle = conv_dir.join(format!("guard.json.tmp.{}", std::process::id()));
+        std::fs::create_dir_all(&guard_tmp_obstacle).unwrap();
+
+        let report = SyncReport {
+            rewinds: vec![crate::transcript::RewindEvent {
+                from_step: 8,
+                to_step: 4,
+                dead_range: None,
+                popped_turns: 0,
+                session_rotated: false,
+            }],
+            invalidated_pending: vec![SelectedNote {
+                note: dead_pending_note,
+                path: dead_pending_path.clone(),
+            }],
+            ..SyncReport::default()
+        };
+
+        let outcome = reconcile_active_attempt(
+            &conv_dir,
+            &mut state,
+            &outbox,
+            &report,
+            ReconcileContext::PostInvocation,
+        )
+        .unwrap();
+        assert_eq!(outcome, ReconcileOutcome::StillAwaiting);
+
+        // Simulate crash BEFORE caller runs `outbox.drop_files(...)`!
+        // Reload persisted state from disk: ALL THREE rewind invariants MUST be durably recorded!
+        let mut recovered = load_state(&conv_dir).unwrap().unwrap();
+        assert!(recovered.needs_guard_reset);
+        let rec_attempt = recovered
+            .active_attempt
+            .as_ref()
+            .expect("active_attempt should remain persisted");
+        assert!(
+            rec_attempt.items[0].invalidated_by_rewind,
+            "MF3-5: active_attempt item on dead branch MUST be marked invalidated_by_rewind BEFORE guard-failure persist!"
+        );
+        assert_eq!(
+            recovered.pending_rewind_invalidated_files.len(),
+            1,
+            "MF3-5: invalidated_pending file MUST be durably tracked in pending_rewind_invalidated_files"
+        );
+        assert!(
+            dead_pending_path.exists(),
+            "file still on disk before post-crash drain"
+        );
+
+        // On next hook/reviewer entry after crash, draining unlinks dead pending file safely while
+        // preserving surviving live note and clearing the durable queue!
+        drain_pending_rewind_invalidated_files(&conv_dir, &mut recovered, &outbox);
+        assert!(
+            !dead_pending_path.exists(),
+            "post-crash drain MUST unlink tracked rewind-invalidated pending file"
+        );
+        assert!(
+            safe_pending_path.exists(),
+            "surviving note on live prefix MUST NOT be touched"
+        );
+        assert!(recovered.pending_rewind_invalidated_files.is_empty());
+        let final_disk = load_state(&conv_dir).unwrap().unwrap();
+        assert!(final_disk.pending_rewind_invalidated_files.is_empty());
+
+        std::fs::remove_dir_all(&guard_tmp_obstacle).unwrap();
     }
 }

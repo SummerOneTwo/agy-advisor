@@ -141,6 +141,8 @@ impl AdvisorBackend for ScriptBackend {
                     run_id: run_prefix,
                     killed_mid_flight: true,
                     elapsed_ms: t0.elapsed().as_millis() as u64,
+                    metrology: None,
+                    session_watermark: None,
                 };
             }
             if Instant::now() >= timeout_at {
