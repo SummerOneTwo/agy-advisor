@@ -5039,7 +5039,7 @@ fn p1b_m3_sensitive_file_path_and_symlink_never_persist_in_state_or_ctl_diag() {
     .unwrap();
 
     let tr = tmp.path().join("transcript.jsonl");
-    #[allow(unused_mut)]
+    #[allow(unused_mut, clippy::useless_vec)]
     let mut tr_lines = vec![
         r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nInspect config and main.rs\n</USER_REQUEST>"}"#.to_string(),
         r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"file_path":"\".env\""}},{"name":"read_file","args":{"Path":"\"src/main.rs\"","StartLine":"1","EndLine":"100"}}]}"#.to_string(),
