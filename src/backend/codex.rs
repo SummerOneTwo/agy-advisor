@@ -33,7 +33,7 @@ pub const CODEX_PROFILE_NAME: &str = "agy-advisor";
 pub const CODEX_PROFILE_FILENAME: &str = "agy-advisor.config.toml";
 pub const CODEX_CAPS_CACHE_REL_PATH: &str = "backends/codex-caps.cache.json";
 const CODEX_CAPS_CACHE_LOCK_REL_PATH: &str = "backends/codex-caps.cache.lock";
-const CODEX_CAPS_CACHE_VERSION: u32 = 2;
+const CODEX_CAPS_CACHE_VERSION: u32 = 3;
 const CODEX_CAPS_CACHE_MAX_ENTRIES: usize = 16;
 const CACHE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const DUMMY_RESUME_UUID: &str = "019b1111-2222-7333-8444-555566667777";
@@ -7186,5 +7186,242 @@ exit 1
             CodexBackend.list_models_cached_only(&env_other)[0].slug,
             "acme/model-other"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_caps_cache_v3_ignores_poisoned_v2_entry_fails_closed_and_upgrades_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        let ws = tmp.path().join("ws");
+        let conv_dir = tmp.path().join("conv");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&conv_dir).unwrap();
+
+        let mode_file = tmp.path().join("mode.txt");
+        let probe_log = tmp.path().join("probe.log");
+        let prod_exec_log = tmp.path().join("prod_exec.log");
+        let fake_codex = tmp.path().join("fake-codex-v2-upgrade");
+        let script = format!(
+            r#"#!/bin/sh
+mode=$(cat "{mode_file}")
+case "$1" in
+  --version)
+    echo "PROBE_VERSION:$*" >> "{probe_log}"
+    echo "codex-cli 0.180.0"
+    exit 0 ;;
+  features)
+    echo "PROBE_FEATURES:$*" >> "{probe_log}"
+    if [ "$mode" = "features_fail" ]; then
+      echo "transient cli error" >&2
+      exit 1
+    elif [ "$mode" = "features_garbage" ]; then
+      echo "garbage"
+      echo "not_a_real_feature"
+      exit 0
+    fi
+    echo "memories stable true"
+    echo "multi_agent_v2 stable true"
+    exit 0 ;;
+  exec)
+    is_probe=0
+    out_file=""
+    prev=""
+    for a in "$@"; do
+      if [ "$a" = "019b1111-2222-7333-8444-555566667777" ]; then is_probe=1; fi
+      if [ "$prev" = "-o" ]; then out_file="$a"; fi
+      prev="$a"
+    done
+    if [ "$is_probe" = "1" ]; then
+      echo "PROBE_EXEC:$*" >> "{probe_log}"
+      echo "Error: thread/resume: no rollout found for thread id 019b1111-2222-7333-8444-555566667777" >&2
+      exit 1
+    fi
+    echo "PROD_EXEC:$*" >> "{prod_exec_log}"
+    printf '%s\n' '{{"type":"thread.started","thread_id":"019b0000-0000-7000-8000-000000000088"}}'
+    printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":50}}}}'
+    if [ -n "$out_file" ]; then printf '%s' '{{"retract_ids":[],"notes":[]}}' > "$out_file"; fi
+    exit 0 ;;
+esac
+exit 1
+"#,
+            mode_file = mode_file.display(),
+            probe_log = probe_log.display(),
+            prod_exec_log = prod_exec_log.display(),
+        );
+        fs::write(&fake_codex, script).unwrap();
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = crate::config::Config::default();
+        cfg.backends.codex.bin = fake_codex.to_string_lossy().into_owned();
+        let host_env = HostEnv {
+            data_dir: data.clone(),
+            workspace_root: ws.clone(),
+            cfg,
+        };
+        let (resolved_bin, path_env) = resolve_codex_bin(&host_env).unwrap();
+        let codex_home = resolve_codex_home();
+        let key = CodexCapsCacheKey::for_bin_and_home(&resolved_bin, &codex_home);
+        let cache_path = data.join(CODEX_CAPS_CACHE_REL_PATH);
+
+        let write_poisoned_v2_cache = || {
+            let poisoned_v2 = CodexCapsCacheFile {
+                version: 2,
+                entries: vec![CodexCapsCacheEntry {
+                    key: key.clone(),
+                    caps: CodexCliCapabilities {
+                        version_raw: "codex-cli 0.180.0".to_string(),
+                        semver: Some(CodexSemver {
+                            major: 0,
+                            minor: 180,
+                            patch: 0,
+                            prerelease: None,
+                        }),
+                        disable_memories: false,
+                        disable_multi_agent_v2: false,
+                        config_memories_overrides: true,
+                        config_include_env_time: true,
+                    },
+                }],
+            };
+            write_codex_caps_cache_atomic(&cache_path, &poisoned_v2);
+            let disk: CodexCapsCacheFile =
+                serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+            assert_eq!(disk.version, 2);
+            assert_eq!(disk.entries.len(), 1);
+            assert_eq!(disk.entries[0].key, key);
+            assert!(!disk.entries[0].caps.disable_memories);
+            assert!(!disk.entries[0].caps.disable_multi_agent_v2);
+        };
+
+        write_poisoned_v2_cache();
+
+        // 1. Direct lookup MUST ignore the legacy v2 entry and re-probe; on garbage features
+        //    output it fails closed and does NOT overwrite the cache with a poisoned v3 entry.
+        fs::write(&mode_file, "features_garbage").unwrap();
+        let (caps_fail, status_fail) =
+            load_or_probe_codex_caps_with_status(&data, &resolved_bin, &path_env, &codex_home);
+        assert_eq!(caps_fail, CodexCliCapabilities::default());
+        assert!(
+            matches!(status_fail, CapsLoadStatus::ProbeFailed(_)),
+            "v2 entry must be ignored and re-probed, got: {status_fail:?}"
+        );
+        let probe_log_txt = fs::read_to_string(&probe_log).unwrap();
+        assert!(
+            probe_log_txt.contains("PROBE_FEATURES:features list"),
+            "must actually re-probe `features list` instead of hitting v2 cache"
+        );
+        let disk_after_direct_fail: CodexCapsCacheFile =
+            serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+        assert_eq!(
+            disk_after_direct_fail.version, 2,
+            "failed re-probe must NOT overwrite cache with a poisoned v3 entry"
+        );
+
+        // 2. Production `CodexBackend::review()` with garbage/error `features list` MUST fail
+        //    closed (0 production `codex exec` spawns) and NOT write a poisoned v3 entry.
+        let noop_spawn = |_| {};
+        for (seq, mode) in [(1u64, "features_garbage"), (2, "features_fail")] {
+            fs::write(&mode_file, mode).unwrap();
+            let res = CodexBackend.review(ReviewRequest {
+                env: &host_env,
+                conv_dir: &conv_dir,
+                run_seq: seq,
+                session: None,
+                model: None,
+                effort: None,
+                prompt: "review",
+                timeout: Duration::from_secs(5),
+                expected_generation: 0,
+                on_spawn: &noop_spawn,
+            });
+            match res {
+                ReviewOutcome::Failed(err) => {
+                    assert_eq!(err.kind, ReviewErrorKind::ProcessFailed);
+                    assert!(
+                        err.message.contains("capability probe failed"),
+                        "expected fail-closed capability probe error for {mode}, got: {}",
+                        err.message
+                    );
+                }
+                other => panic!("expected fail-closed Failed outcome for {mode}, got {other:?}"),
+            }
+            assert!(
+                !prod_exec_log.exists(),
+                "mode {mode} MUST NOT spawn production `codex exec` despite legacy v2 cache entry"
+            );
+            let disk_raw: CodexCapsCacheFile =
+                serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+            assert_eq!(
+                disk_raw.version, 2,
+                "mode {mode} MUST NOT overwrite cache with a poisoned v3 entry"
+            );
+        }
+
+        // 3. Once re-probe succeeds, `load_or_probe_codex_caps_with_status` ignores the legacy
+        //    v2 entry and upgrades `codex-caps.cache.json` cleanly to version 3 with real caps.
+        fs::write(&mode_file, "ok").unwrap();
+        let (caps_ok, status_ok) =
+            load_or_probe_codex_caps_with_status(&data, &resolved_bin, &path_env, &codex_home);
+        assert_eq!(status_ok, CapsLoadStatus::Probed);
+        assert_eq!(caps_ok.version_raw, "codex-cli 0.180.0");
+        assert!(caps_ok.disable_memories);
+        assert!(caps_ok.disable_multi_agent_v2);
+        assert!(caps_ok.config_memories_overrides);
+        assert!(caps_ok.config_include_env_time);
+
+        let disk_v3: CodexCapsCacheFile =
+            serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+        assert_eq!(disk_v3.version, CODEX_CAPS_CACHE_VERSION);
+        assert_eq!(disk_v3.version, 3);
+        assert_eq!(disk_v3.entries.len(), 1);
+        assert_eq!(disk_v3.entries[0].key, key);
+        assert_eq!(disk_v3.entries[0].caps, caps_ok);
+
+        // Subsequent lookup hits the upgraded v3 cache without spawning any new probe.
+        let probe_len_after_upgrade = fs::read_to_string(&probe_log).unwrap().len();
+        let (caps_cached, status_cached) =
+            load_or_probe_codex_caps_with_status(&data, &resolved_bin, &path_env, &codex_home);
+        assert_eq!(status_cached, CapsLoadStatus::Cached);
+        assert_eq!(caps_cached, caps_ok);
+        assert_eq!(
+            fs::read_to_string(&probe_log).unwrap().len(),
+            probe_len_after_upgrade,
+            "upgraded v3 cache entry must serve subsequent lookups without re-probing"
+        );
+
+        // 4. End-to-end: re-seed legacy poisoned v2 cache and verify `CodexBackend::review()`
+        //    upgrades it to v3 and launches `codex exec` with all real isolation flags.
+        write_poisoned_v2_cache();
+        let ok_res = CodexBackend.review(ReviewRequest {
+            env: &host_env,
+            conv_dir: &conv_dir,
+            run_seq: 3,
+            session: None,
+            model: None,
+            effort: None,
+            prompt: "review",
+            timeout: Duration::from_secs(5),
+            expected_generation: 0,
+            on_spawn: &noop_spawn,
+        });
+        assert!(
+            matches!(ok_res, ReviewOutcome::Succeeded(_)),
+            "expected succeeded review after v2->v3 upgrade, got {ok_res:?}"
+        );
+        let disk_v3_after_review: CodexCapsCacheFile =
+            serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+        assert_eq!(disk_v3_after_review.version, 3);
+        assert_eq!(disk_v3_after_review.entries.len(), 1);
+        assert!(disk_v3_after_review.entries[0].caps.disable_memories);
+        assert!(disk_v3_after_review.entries[0].caps.disable_multi_agent_v2);
+        let exec_args = fs::read_to_string(&prod_exec_log).unwrap();
+        assert!(exec_args.contains("--disable memories"));
+        assert!(exec_args.contains("--disable multi_agent_v2"));
+        assert!(exec_args.contains("memories.use_memories=false"));
+        assert!(exec_args.contains("include_environment_context_time=false"));
     }
 }
