@@ -1,8 +1,15 @@
-use std::path::Path;
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::Regex;
+
+use crate::config::strip_windows_verbatim_prefix;
+
+pub const MAX_SYMLINK_HOPS: usize = 16;
 
 /// Truncate UTF-8 string cleanly at a valid char boundary <= `max_bytes`.
 pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
@@ -139,6 +146,395 @@ pub fn is_sensitive_path(path: &str, globset: &GlobSet) -> bool {
     {
         return true;
     }
+    false
+}
+
+fn is_windows_drive_segment(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+pub fn is_windows_absolute_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if raw.starts_with(r"\\") {
+        return true;
+    }
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// Lexically normalize slash-separated paths (resolving `.` and `..` without hitting disk)
+/// while preserving absolute root prefixes and Windows drive prefixes.
+pub fn lexically_normalize_slashes(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let clean_buf = strip_windows_verbatim_prefix(Path::new(trimmed));
+    let clean_str = clean_buf.to_string_lossy();
+    let norm = clean_str.replace('\\', "/");
+    if norm.is_empty() {
+        return String::new();
+    }
+    let unc = norm.starts_with("//");
+    let abs = norm.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in norm.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(&top) = stack.last() {
+                    let is_drive_root = stack.len() == 1 && is_windows_drive_segment(top);
+                    if top != ".." && !is_drive_root {
+                        stack.pop();
+                    } else if !abs && !is_drive_root {
+                        stack.push("..");
+                    }
+                } else if !abs {
+                    stack.push("..");
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    if unc {
+        format!("//{}", stack.join("/"))
+    } else if abs {
+        format!("/{}", stack.join("/"))
+    } else if stack.is_empty() {
+        ".".to_string()
+    } else {
+        stack.join("/")
+    }
+}
+
+/// Lexically normalize a filesystem `Path` (resolving `.` and `..` without touching disk).
+pub fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut prefix_or_root = PathBuf::new();
+    let mut has_root = false;
+    let mut normals: Vec<OsString> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix_or_root.push(p.as_os_str());
+            }
+            Component::RootDir => {
+                has_root = true;
+                prefix_or_root.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Some(last) = normals.last()
+                    && last != ".."
+                {
+                    normals.pop();
+                } else if !has_root {
+                    normals.push(OsString::from(".."));
+                }
+            }
+            Component::Normal(s) => {
+                normals.push(s.to_os_string());
+            }
+        }
+    }
+    let mut out = prefix_or_root;
+    for seg in normals {
+        out.push(seg);
+    }
+    if out.as_os_str().is_empty() && !path.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn collect_workspace_roots(workspace_root: &Path) -> Vec<(PathBuf, String)> {
+    let mut roots: Vec<(PathBuf, String)> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if p.as_os_str().is_empty() {
+            return;
+        }
+        let slash = lexically_normalize_slashes(&p.to_string_lossy());
+        if !roots.iter().any(|(existing, _)| existing == &p) {
+            roots.push((p, slash));
+        }
+    };
+    let clean_ws = strip_windows_verbatim_prefix(workspace_root);
+    let lex_ws = lexical_normalize_path(&clean_ws);
+    push_unique(clean_ws);
+    push_unique(lex_ws);
+    if let Ok(canon) = fs::canonicalize(workspace_root) {
+        let clean_canon = strip_windows_verbatim_prefix(&canon);
+        let lex_canon = lexical_normalize_path(&clean_canon);
+        push_unique(clean_canon);
+        push_unique(lex_canon);
+    }
+    roots
+}
+
+fn host_candidate_path(trimmed: &str, workspace_root: Option<&Path>) -> Option<PathBuf> {
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    #[cfg(not(windows))]
+    if is_windows_absolute_path(trimmed) {
+        return None;
+    }
+    if Path::new(trimmed).is_absolute() || is_windows_absolute_path(trimmed) {
+        return Some(PathBuf::from(trimmed));
+    }
+    let ws = workspace_root?;
+    #[cfg(not(windows))]
+    let rel = trimmed.replace('\\', "/");
+    #[cfg(windows)]
+    let rel = trimmed.to_string();
+    Some(ws.join(rel))
+}
+
+fn strip_workspace_prefixes(
+    clean: &Path,
+    lex_p: &Path,
+    lex_s: &str,
+    ws_roots: &[(PathBuf, String)],
+) -> Vec<String> {
+    let mut rels = Vec::new();
+    let mut push_rel = |raw_rel: String| {
+        let trimmed = raw_rel.trim_start_matches("./");
+        if !trimmed.is_empty()
+            && trimmed != "."
+            && !trimmed.starts_with("..")
+            && !rels.iter().any(|x| x == trimmed)
+        {
+            rels.push(trimmed.to_string());
+        }
+    };
+
+    for (root_path, root_slash) in ws_roots {
+        for cand in [clean, lex_p] {
+            if let Ok(rel) = cand.strip_prefix(root_path) {
+                let s = rel.to_string_lossy().replace('\\', "/");
+                push_rel(s);
+            }
+        }
+        if !root_slash.is_empty() && root_slash != "." {
+            let root_trimmed = root_slash.trim_end_matches('/');
+            if let Some(rest) = lex_s.strip_prefix(root_trimmed)
+                && let Some(rel) = rest.strip_prefix('/')
+            {
+                push_rel(rel.to_string());
+            }
+        }
+    }
+    rels
+}
+
+fn walk_symlink_hops<F>(start: &Path, mut on_path: F) -> bool
+where
+    F: FnMut(&Path) -> bool,
+{
+    let mut cur = start.to_path_buf();
+    let mut visited = HashSet::new();
+    visited.insert(cur.clone());
+
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let comps: Vec<Component<'_>> = cur.components().collect();
+        let mut prefix = PathBuf::new();
+        let mut hopped = false;
+
+        for (idx, comp) in comps.iter().enumerate() {
+            match comp {
+                Component::Prefix(p) => prefix.push(p.as_os_str()),
+                Component::RootDir => prefix.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    let can_pop =
+                        matches!(prefix.components().next_back(), Some(Component::Normal(_)));
+                    if can_pop {
+                        prefix.pop();
+                    } else if !prefix.is_absolute() {
+                        prefix.push(comp.as_os_str());
+                    }
+                }
+                Component::Normal(seg) => {
+                    prefix.push(seg);
+                    if let Ok(target) = fs::read_link(&prefix) {
+                        if on_path(&target) {
+                            return true;
+                        }
+                        let resolved_prefix = if target.is_absolute() {
+                            target
+                        } else {
+                            prefix.parent().map(|p| p.join(&target)).unwrap_or(target)
+                        };
+                        if on_path(&resolved_prefix) {
+                            return true;
+                        }
+                        let mut next = resolved_prefix;
+                        for rem in &comps[idx + 1..] {
+                            next.push(rem.as_os_str());
+                        }
+                        if on_path(&next) {
+                            return true;
+                        }
+                        if !visited.insert(next.clone()) {
+                            return false;
+                        }
+                        cur = next;
+                        hopped = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !hopped {
+            if on_path(&prefix) {
+                return true;
+            }
+            break;
+        }
+    }
+    false
+}
+
+/// Collect all deduplicated workspace-relative path candidates for `raw_path` under
+/// `workspace_root` across logical, lexically normalized, canonical, parent-canonical, and
+/// intermediate/leaf symlink hop forms (OR semantics: canonical NEVER hides logical!).
+pub fn workspace_relative_candidates(raw_path: &str, workspace_root: &Path) -> Vec<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Vec::new();
+    }
+    let ws_roots = collect_workspace_roots(workspace_root);
+    let mut out: Vec<String> = Vec::new();
+    let mut record = |p: &Path| {
+        let clean = strip_windows_verbatim_prefix(p);
+        let lex_p = lexical_normalize_path(&clean);
+        let lex_s = lexically_normalize_slashes(&clean.to_string_lossy());
+        for rel in strip_workspace_prefixes(&clean, &lex_p, &lex_s, &ws_roots) {
+            if !out.iter().any(|x| x == &rel) {
+                out.push(rel);
+            }
+        }
+    };
+
+    record(Path::new(trimmed));
+    if let Some(cand) = host_candidate_path(trimmed, Some(workspace_root)) {
+        record(&cand);
+        record(&lexical_normalize_path(&cand));
+        if let Ok(canon) = fs::canonicalize(&cand) {
+            record(&canon);
+        } else if let Some(parent) = cand.parent()
+            && let Some(fname) = cand.file_name()
+            && let Ok(canon_parent) = fs::canonicalize(parent)
+        {
+            record(&canon_parent.join(fname));
+        }
+        walk_symlink_hops(&cand, |hop_path| {
+            record(hop_path);
+            false
+        });
+    }
+    out
+}
+
+/// Unified, authoritative workspace-aware sensitive-path matcher (MF3-4).
+///
+/// Evaluates ALL candidate representations with **OR** semantics (canonical NEVER overrides
+/// logical!):
+/// 1. Raw normalized path.
+/// 2. Lexically normalized path (resolving `.` and `..` without hitting disk).
+/// 3. Logical workspace-relative path against BOTH logical and canonical `workspace_root`.
+/// 4. Canonicalized path and canonical workspace-relative path (plus parent-canonical + filename
+///    when the leaf does not exist yet).
+/// 5. Intermediate and leaf symlink hop targets up to bounded depth (`MAX_SYMLINK_HOPS = 16`),
+///    checking each hop's raw, lexical, and workspace-relative paths.
+pub fn is_sensitive_path_in_workspace(
+    raw_path: &str,
+    workspace_root: Option<&Path>,
+    globset: &GlobSet,
+) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    // 1. Raw normalized path
+    if is_sensitive_path(trimmed, globset) {
+        return true;
+    }
+
+    // 2. Lexically normalized path
+    let lex_slashes = lexically_normalize_slashes(trimmed);
+    if !lex_slashes.is_empty() && is_sensitive_path(&lex_slashes, globset) {
+        return true;
+    }
+
+    if trimmed.contains('\0') {
+        return false;
+    }
+
+    let ws_roots = workspace_root
+        .map(collect_workspace_roots)
+        .unwrap_or_default();
+
+    let check_path = |p: &Path| -> bool {
+        let clean = strip_windows_verbatim_prefix(p);
+        let raw_s = clean.to_string_lossy();
+        if is_sensitive_path(&raw_s, globset) {
+            return true;
+        }
+        let lex_p = lexical_normalize_path(&clean);
+        if is_sensitive_path(&lex_p.to_string_lossy(), globset) {
+            return true;
+        }
+        let lex_s = lexically_normalize_slashes(&raw_s);
+        if !lex_s.is_empty() && is_sensitive_path(&lex_s, globset) {
+            return true;
+        }
+        for rel in strip_workspace_prefixes(&clean, &lex_p, &lex_s, &ws_roots) {
+            if is_sensitive_path(&rel, globset) {
+                return true;
+            }
+        }
+        false
+    };
+
+    // 3. Logical path & logical workspace-relative path
+    if check_path(Path::new(trimmed)) {
+        return true;
+    }
+
+    if let Some(cand) = host_candidate_path(trimmed, workspace_root) {
+        if check_path(&cand) {
+            return true;
+        }
+        let cand_lex = lexical_normalize_path(&cand);
+        if check_path(&cand_lex) {
+            return true;
+        }
+
+        // 4. Canonicalized path + parent-canonical fallback for non-existent leaves
+        if let Ok(canon) = fs::canonicalize(&cand) {
+            if check_path(&canon) {
+                return true;
+            }
+        } else if let Some(parent) = cand.parent()
+            && let Some(fname) = cand.file_name()
+            && let Ok(canon_parent) = fs::canonicalize(parent)
+            && check_path(&canon_parent.join(fname))
+        {
+            return true;
+        }
+
+        // 5. Intermediate and leaf symlink hops (bounded to MAX_SYMLINK_HOPS)
+        if walk_symlink_hops(&cand, check_path) {
+            return true;
+        }
+    }
+
     false
 }
 
@@ -421,5 +817,139 @@ MIIEpAIBAAKCAQEA0123456789abcdef"#;
             check_output_only_quarantine("Avoid `git push --force` on main.", risky_git_prompt),
             None
         );
+    }
+
+    #[test]
+    fn sensitive_path_in_workspace_or_merges_logical_lexical_canonical_and_symlink_hops() {
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("vault/sub")).unwrap();
+        fs::create_dir_all(ws.join("public")).unwrap();
+        fs::write(ws.join("vault/secret.txt"), "secret").unwrap();
+        fs::write(ws.join("vault/sub/deep.txt"), "deep secret").unwrap();
+        fs::write(ws.join("public/ok.txt"), "public").unwrap();
+
+        let gs = build_globset(&["vault/**".to_string()]);
+
+        // Basic relative, absolute, and lexical traversal forms
+        assert!(is_sensitive_path_in_workspace(
+            "vault/secret.txt",
+            Some(&ws),
+            &gs
+        ));
+        assert!(is_sensitive_path_in_workspace(
+            "./vault/secret.txt",
+            Some(&ws),
+            &gs
+        ));
+        assert!(is_sensitive_path_in_workspace(
+            "public/../vault/secret.txt",
+            Some(&ws),
+            &gs
+        ));
+        assert!(is_sensitive_path_in_workspace(
+            &ws.join("vault/secret.txt").to_string_lossy(),
+            Some(&ws),
+            &gs
+        ));
+        assert!(is_sensitive_path_in_workspace(
+            &ws.join("public/../vault/not_yet_created.txt")
+                .to_string_lossy(),
+            Some(&ws),
+            &gs
+        ));
+        assert!(!is_sensitive_path_in_workspace(
+            &ws.join("public/ok.txt").to_string_lossy(),
+            Some(&ws),
+            &gs
+        ));
+        assert!(!is_sensitive_path_in_workspace(
+            "public/ok.txt",
+            Some(&ws),
+            &gs
+        ));
+
+        // Canonical ws prefix vs logical ws prefix (e.g. /var vs /private/var on macOS)
+        let canon_ws = fs::canonicalize(&ws).unwrap();
+        assert!(is_sensitive_path_in_workspace(
+            &canon_ws.join("vault/missing_leaf.txt").to_string_lossy(),
+            Some(&ws),
+            &gs
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // MF3-4 reverse symlink: sensitive logical path `/ws/vault/link` pointing to benign
+            // `/ws/public/ok.txt` MUST STILL return `true` (canonical MUST NOT override logical!).
+            symlink(ws.join("public/ok.txt"), ws.join("vault/link")).unwrap();
+            assert!(
+                is_sensitive_path_in_workspace(
+                    &ws.join("vault/link").to_string_lossy(),
+                    Some(&ws),
+                    &gs
+                ),
+                "reverse symlink /ws/vault/link -> /ws/public/ok.txt must match vault/**"
+            );
+            assert!(
+                is_sensitive_path_in_workspace("vault/link", Some(&ws), &gs),
+                "relative reverse symlink vault/link -> public/ok.txt must match vault/**"
+            );
+
+            // Forward symlink: benign logical path `/ws/public/alias` -> `/ws/vault/secret.txt`
+            symlink(ws.join("vault/secret.txt"), ws.join("public/alias")).unwrap();
+            assert!(
+                is_sensitive_path_in_workspace(
+                    &ws.join("public/alias").to_string_lossy(),
+                    Some(&ws),
+                    &gs
+                ),
+                "forward symlink /ws/public/alias -> /ws/vault/secret.txt must match vault/**"
+            );
+
+            // Intermediate directory symlink to vault with multiple non-existent descendants
+            symlink(ws.join("vault"), ws.join("public/dir_alias")).unwrap();
+            assert!(
+                is_sensitive_path_in_workspace(
+                    &ws.join("public/dir_alias/new_dir/uncreated.txt")
+                        .to_string_lossy(),
+                    Some(&ws),
+                    &gs
+                ),
+                "intermediate symlink hop with non-existent children must match vault/**"
+            );
+
+            // Dangling symlink pointing to non-existent file inside vault/
+            symlink(
+                ws.join("vault/nonexistent_target.txt"),
+                ws.join("public/dangling"),
+            )
+            .unwrap();
+            assert!(
+                is_sensitive_path_in_workspace("public/dangling", Some(&ws), &gs),
+                "dangling symlink to vault/ must match vault/**"
+            );
+
+            // Symlink cycle must terminate cleanly without hanging
+            symlink(ws.join("public/cycle_b"), ws.join("public/cycle_a")).unwrap();
+            symlink(ws.join("public/cycle_a"), ws.join("public/cycle_b")).unwrap();
+            assert!(!is_sensitive_path_in_workspace(
+                "public/cycle_a",
+                Some(&ws),
+                &gs
+            ));
+
+            // workspace_relative_candidates includes BOTH logical and canonical relative forms
+            let cands =
+                workspace_relative_candidates(&ws.join("vault/link").to_string_lossy(), &ws);
+            assert!(cands.iter().any(|c| c == "vault/link"), "cands={cands:?}");
+            assert!(
+                cands.iter().any(|c| c == "public/ok.txt"),
+                "cands={cands:?}"
+            );
+        }
     }
 }

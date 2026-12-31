@@ -1557,3 +1557,391 @@ fn ctl_diag_refuses_preexisting_symlink_dst_run_and_redacts_workspace_rel_symlin
         assert_eq!(fs::read_dir(&outside_top).unwrap().count(), 0);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn mf3_7_gc_refuses_symlinked_trash_diag_and_conversations_roots_leaving_external_targets_untouched()
+ {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Symlinked `.gc-trash` escaping `data_dir` MUST be refused with external dir untouched!
+    let data_trash = tmp.path().join("data_trash");
+    let external_trash = tmp.path().join("external_trash_victim");
+    let external_trash_child = external_trash.join("precious_dir");
+    fs::create_dir_all(&data_trash).unwrap();
+    fs::create_dir_all(&external_trash_child).unwrap();
+    fs::write(external_trash_child.join("keep.txt"), "DO_NOT_DELETE").unwrap();
+    symlink(&external_trash, data_trash.join(".gc-trash")).unwrap();
+
+    let (ok_t, _, err_t) = run_cmd(
+        &[
+            "ctl",
+            "--data-dir",
+            data_trash.to_str().unwrap(),
+            "gc",
+            "--days",
+            "0",
+        ],
+        &[],
+    );
+    assert!(!ok_t, "gc MUST refuse symlinked .gc-trash root");
+    assert!(
+        err_t.contains("symlink"),
+        "expected symlink refusal for .gc-trash, got: {err_t}"
+    );
+    assert!(
+        external_trash_child.join("keep.txt").is_file(),
+        "external target behind symlinked .gc-trash MUST remain untouched"
+    );
+
+    // 2. Symlinked `diag` root escaping `data_dir` MUST be refused with external dir untouched!
+    let data_diag = tmp.path().join("data_diag");
+    let external_diag = tmp.path().join("external_diag_victim");
+    let external_diag_bundle = external_diag.join("diag-old-external");
+    fs::create_dir_all(&data_diag).unwrap();
+    fs::create_dir_all(&external_diag_bundle).unwrap();
+    fs::write(external_diag_bundle.join("keep.txt"), "DO_NOT_DELETE").unwrap();
+    symlink(&external_diag, data_diag.join("diag")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(25));
+
+    let (ok_d, _, err_d) = run_cmd(
+        &[
+            "ctl",
+            "--data-dir",
+            data_diag.to_str().unwrap(),
+            "gc",
+            "--days",
+            "0",
+        ],
+        &[],
+    );
+    assert!(!ok_d, "gc MUST refuse symlinked diag root");
+    assert!(
+        err_d.contains("symlink"),
+        "expected symlink refusal for diag, got: {err_d}"
+    );
+    assert!(
+        external_diag_bundle.join("keep.txt").is_file(),
+        "external target behind symlinked diag root MUST remain untouched"
+    );
+
+    // 3. Symlinked `conversations` root escaping `data_dir` MUST be refused with external conv untouched!
+    let data_convs = tmp.path().join("data_convs");
+    let external_convs = tmp.path().join("external_convs_victim");
+    let external_conv = external_convs.join("conv-external-victim");
+    fs::create_dir_all(&data_convs).unwrap();
+    fs::create_dir_all(&external_conv).unwrap();
+    let mut st_ext = agy_advisor::state::State {
+        conv_id: "conv-external-victim".into(),
+        ..Default::default()
+    };
+    agy_advisor::state::persist_state(&external_conv, &mut st_ext).unwrap();
+    symlink(&external_convs, data_convs.join("conversations")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(25));
+
+    let (ok_c, _, err_c) = run_cmd(
+        &[
+            "ctl",
+            "--data-dir",
+            data_convs.to_str().unwrap(),
+            "gc",
+            "--days",
+            "0",
+        ],
+        &[],
+    );
+    assert!(!ok_c, "gc MUST refuse symlinked conversations root");
+    assert!(
+        err_c.contains("symlink"),
+        "expected symlink refusal for conversations, got: {err_c}"
+    );
+    assert!(
+        external_conv.join("state.json").is_file(),
+        "external target behind symlinked conversations root MUST remain untouched"
+    );
+}
+
+#[test]
+fn mf3_7_and_sf3_9_diag_refuses_overlap_and_symlinks_and_redacts_legacy_no_display_path_and_reverse_symlink()
+ {
+    use agy_advisor::state::{State, ToolRef, conversation_dir, persist_state};
+
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(ws.join(".agents")).unwrap();
+    fs::create_dir_all(ws.join("vault")).unwrap();
+    fs::create_dir_all(ws.join("public")).unwrap();
+    fs::write(ws.join("public/ok.txt"), "public ok").unwrap();
+    fs::write(data.join("advisor.toml"), "backend = \"script\"\n").unwrap();
+    fs::write(
+        ws.join(".agents/advisor.toml"),
+        "redact_path_globs = [\"vault/**\"]\n",
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(ws.join("public/ok.txt"), ws.join("vault/link")).unwrap();
+
+    let conv_id = "conv-mf3-7-sf3-9";
+    let conv_dir = conversation_dir(&data, conv_id);
+    fs::create_dir_all(conv_dir.join("run")).unwrap();
+    fs::write(
+        conv_dir.join("run/000001-1.stderr.log"),
+        "Authorization: Bearer sk-proj-aaaabbbbccccddddeeeeffff1111\n",
+    )
+    .unwrap();
+
+    let mut st = State {
+        conv_id: conv_id.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        ..State::default()
+    };
+    // SF3-9: Legacy ToolRef WITHOUT `display_path` (path-bearing `read_file` with unflagged 80B summary)
+    st.review_cursor.pairing.insert(
+        30,
+        ToolRef {
+            name: "read_file".into(),
+            summary: "very/deep/nested/folder/name/without/ellipsis/truncated_at_80_bytes_legacy"
+                .into(),
+            is_sensitive: false,
+            display_path: None,
+            ..ToolRef::default()
+        },
+    );
+    // SF3-9: Legacy ToolRef WITHOUT `display_path` (non-file tool `run_command` when redact globs active)
+    st.review_cursor.pairing.insert(
+        31,
+        ToolRef {
+            name: "run_command".into(),
+            summary: "cat some_deep_path_prefix_without_display_path".into(),
+            is_sensitive: false,
+            display_path: None,
+            ..ToolRef::default()
+        },
+    );
+    // MF3-4: Reverse symlink `/ws/vault/link -> /ws/public/ok.txt` must still be redacted by `vault/**`
+    #[cfg(unix)]
+    {
+        let abs_rev_link = ws.join("vault/link").to_string_lossy().into_owned();
+        st.review_cursor.pairing.insert(
+            32,
+            ToolRef {
+                name: "read_file".into(),
+                summary: abs_rev_link.clone(),
+                is_sensitive: false,
+                display_path: Some(abs_rev_link.clone()),
+                line_range: Some("L1-10".into()),
+                ..ToolRef::default()
+            },
+        );
+        st.review_cursor.turn_modified_paths.insert(abs_rev_link);
+    }
+    // Modern verified safe ToolRef MUST remain intact
+    st.review_cursor.pairing.insert(
+        33,
+        ToolRef {
+            name: "read_file".into(),
+            summary: "public/ok.txt".into(),
+            is_sensitive: false,
+            display_path: Some("public/ok.txt".into()),
+            line_range: Some("L1-10".into()),
+            ..ToolRef::default()
+        },
+    );
+    st.review_cursor
+        .turn_modified_paths
+        .insert("public/ok.txt".into());
+    persist_state(&conv_dir, &mut st).unwrap();
+
+    let data_str = data.to_str().unwrap();
+
+    // 1. MF3-7: `ctl diag --out` colliding with `conv_dir`, inside `conv_dir`, `conversations`,
+    //    or `data_dir` MUST be refused without creating subdirectories inside `conv_dir`!
+    for bad_out in [
+        conv_dir.clone(),
+        conv_dir.join("nested_diag_out"),
+        data.join("conversations"),
+        data.join("conversations/other_out"),
+        data.clone(),
+    ] {
+        let (ok_ov, _, err_ov) = run_cmd(
+            &[
+                "ctl",
+                "--data-dir",
+                data_str,
+                "--conv",
+                conv_id,
+                "diag",
+                "--out",
+                bad_out.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            !ok_ov,
+            "ctl diag MUST refuse overlapping out_dir {}",
+            bad_out.display()
+        );
+        assert!(
+            err_ov.contains("overlapping conversation storage"),
+            "unexpected overlap error for {}: {err_ov}",
+            bad_out.display()
+        );
+    }
+    assert!(
+        !conv_dir.join("nested_diag_out").exists(),
+        "refused nested out_dir inside conv_dir must not have been created"
+    );
+
+    // 2. MF3-7: default `ctl diag` (no `--out`) refuses symlinked `<data_dir>/diag` root,
+    //    and explicit `--out` refuses pre-existing symlinked destination file in `out_dir` / `out_dir/run`!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside_diag_root = tmp.path().join("outside_diag_root");
+        fs::create_dir_all(&outside_diag_root).unwrap();
+        symlink(&outside_diag_root, data.join("diag")).unwrap();
+        let (ok_sym_diag, _, err_sym_diag) = run_cmd(
+            &["ctl", "--data-dir", data_str, "--conv", conv_id, "diag"],
+            &[],
+        );
+        assert!(
+            !ok_sym_diag,
+            "default ctl diag MUST refuse symlinked data_dir/diag root"
+        );
+        assert!(
+            err_sym_diag.contains("symlink"),
+            "expected symlink refusal for data_dir/diag, got: {err_sym_diag}"
+        );
+        assert_eq!(fs::read_dir(&outside_diag_root).unwrap().count(), 0);
+        fs::remove_file(data.join("diag")).unwrap();
+
+        // Pre-existing symlinked file inside `out_dir/run` must be refused without modifying target
+        let outside_victim_file = tmp.path().join("outside_victim_file.txt");
+        fs::write(&outside_victim_file, "ORIGINAL_UNTOUCHED").unwrap();
+        let diag_file_link = tmp.path().join("diag_file_link");
+        fs::create_dir_all(diag_file_link.join("run")).unwrap();
+        symlink(
+            &outside_victim_file,
+            diag_file_link.join("run/000001-1.stderr.log"),
+        )
+        .unwrap();
+        let (ok_fl, _, err_fl) = run_cmd(
+            &[
+                "ctl",
+                "--data-dir",
+                data_str,
+                "--conv",
+                conv_id,
+                "diag",
+                "--out",
+                diag_file_link.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            !ok_fl,
+            "ctl diag MUST refuse pre-existing symlink file inside out_dir/run"
+        );
+        assert!(err_fl.contains("symlink destination"), "got: {err_fl}");
+        assert_eq!(
+            fs::read_to_string(&outside_victim_file).unwrap(),
+            "ORIGINAL_UNTOUCHED"
+        );
+    }
+
+    // 3. Clean dirfd-safe export verifies permissions (0700/0600), scrubbing, SF3-9 legacy
+    //    no-`display_path` conservative redaction, and MF3-4 reverse-symlink redaction!
+    let diag_ok = tmp.path().join("diag_dirfd_ok");
+    let (ok, _, err) = run_cmd(
+        &[
+            "ctl",
+            "--data-dir",
+            data_str,
+            "--conv",
+            conv_id,
+            "diag",
+            "--out",
+            diag_ok.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(ok, "clean ctl diag failed: {err}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&diag_ok).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(diag_ok.join("run"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(diag_ok.join("state.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(diag_ok.join("run/000001-1.stderr.log"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    let exported_run = fs::read_to_string(diag_ok.join("run/000001-1.stderr.log")).unwrap();
+    assert!(!exported_run.contains("sk-proj-aaaabbbb"));
+    assert!(exported_run.contains("[REDACTED:"));
+
+    let exported_raw = fs::read_to_string(diag_ok.join("state.json")).unwrap();
+    assert!(!exported_raw.contains("truncated_at_80_bytes_legacy"));
+    assert!(!exported_raw.contains("some_deep_path_prefix_without_display_path"));
+    #[cfg(unix)]
+    assert!(!exported_raw.contains("vault/link"));
+
+    let exported: Value = serde_json::from_str(&exported_raw).unwrap();
+    let pairing = exported["review_cursor"]["pairing"].as_object().unwrap();
+    #[cfg(unix)]
+    let redacted_keys = ["30", "31", "32"];
+    #[cfg(not(unix))]
+    let redacted_keys = ["30", "31"];
+    for k in redacted_keys {
+        let tr = pairing[k].as_object().unwrap();
+        assert_eq!(tr["is_sensitive"].as_bool(), Some(true), "key {k}");
+        assert_eq!(
+            tr["summary"].as_str(),
+            Some("[redacted: sensitive path]"),
+            "key {k}"
+        );
+        assert!(tr.get("display_path").is_none(), "key {k}");
+        assert!(tr.get("line_range").is_none(), "key {k}");
+    }
+    let benign = pairing["33"].as_object().unwrap();
+    assert_eq!(benign["is_sensitive"].as_bool(), Some(false));
+    assert_eq!(benign["display_path"].as_str(), Some("public/ok.txt"));
+
+    let mod_paths: Vec<&str> = exported["review_cursor"]["turn_modified_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(mod_paths, vec!["public/ok.txt"]);
+}

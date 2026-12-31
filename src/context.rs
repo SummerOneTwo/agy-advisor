@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -19,11 +19,18 @@ pub struct LoadedContext {
 /// Read up to `MAX_SINGLE_FILE_READ_BYTES` from a verified regular file, scrub BEFORE truncating,
 /// and return at most `max_bytes` of valid UTF-8 text.
 fn read_bounded_scrubbed_file(path: &Path, max_bytes: usize) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() {
         return None;
     }
-    let file = File::open(path).ok()?;
     let mut raw = Vec::new();
     file.take(MAX_SINGLE_FILE_READ_BYTES)
         .read_to_end(&mut raw)
@@ -38,13 +45,20 @@ fn read_bounded_scrubbed_file(path: &Path, max_bytes: usize) -> Option<String> {
 }
 
 /// Canonicalize `candidate`, require it to be a regular file, enforce workspace confinement when
-/// `canon_ws_root` is provided, and check `is_sensitive_path` on BOTH logical and canonical paths.
+/// `canon_ws_root` is provided, and check `safety::is_sensitive_path_in_workspace` across logical,
+/// lexical, workspace-relative, canonical, and symlink-hop forms (MF3-4).
 fn verify_confined_file(
     candidate: &Path,
+    logical_ws_root: Option<&Path>,
     canon_ws_root: Option<&Path>,
     redact_globs: &GlobSet,
 ) -> Result<PathBuf, &'static str> {
-    if safety::is_sensitive_path(&candidate.to_string_lossy(), redact_globs) {
+    let ws_for_match = logical_ws_root.or(canon_ws_root);
+    if safety::is_sensitive_path_in_workspace(
+        &candidate.to_string_lossy(),
+        ws_for_match,
+        redact_globs,
+    ) {
         return Err("sensitive path");
     }
     let canon = fs::canonicalize(candidate).map_err(|_| "missing")?;
@@ -53,7 +67,8 @@ fn verify_confined_file(
     {
         return Err("outside workspace root");
     }
-    if safety::is_sensitive_path(&canon.to_string_lossy(), redact_globs) {
+    if safety::is_sensitive_path_in_workspace(&canon.to_string_lossy(), ws_for_match, redact_globs)
+    {
         return Err("sensitive path");
     }
     let meta = fs::metadata(&canon).map_err(|_| "missing")?;
@@ -74,10 +89,13 @@ fn looks_like_import_path(rel: &str) -> bool {
 /// - Ignores lines inside fenced code blocks (`` ``` `` or `~~~`) and non-path `@mentions` (`@Override`).
 /// - When `confine_root` is `Some(ws_root)`, **fails closed** if `canonicalize(ws_root)` fails,
 ///   ensuring untrusted project `WATCHDOG.md` can NEVER escape the repository root.
+/// - `sensitivity_ws_root` is used for workspace-relative sensitive-path glob matching (`MF3-4`)
+///   even for global `WATCHDOG.md` imports that target files inside the active workspace.
 fn expand_watchdog_content(
     raw: &str,
     base_dir: &Path,
     confine_root: Option<&Path>,
+    sensitivity_ws_root: Option<&Path>,
     redact_globs: &GlobSet,
 ) -> String {
     let canon_root: Result<Option<PathBuf>, ()> = match confine_root {
@@ -115,7 +133,12 @@ fn expand_watchdog_content(
             } else {
                 base_dir.join(rel)
             };
-            match verify_confined_file(&candidate, root_opt.as_deref(), redact_globs) {
+            match verify_confined_file(
+                &candidate,
+                confine_root.or(sensitivity_ws_root),
+                root_opt.as_deref(),
+                redact_globs,
+            ) {
                 Ok(canon_target) => {
                     if let Some(imported) = read_bounded_scrubbed_file(&canon_target, 4096) {
                         out.push_str(&format!("\n--- @{rel} ---\n{imported}\n"));
@@ -166,7 +189,9 @@ fn load_context_inner(
             if used >= MAX_PROJECT_CONTEXT_BYTES {
                 return;
             }
-            let Ok(canon) = verify_confined_file(path, Some(ws_root), redact_globs) else {
+            let Ok(canon) =
+                verify_confined_file(path, Some(workspace_root), Some(ws_root), redact_globs)
+            else {
                 return;
             };
             let rem = MAX_PROJECT_CONTEXT_BYTES - used;
@@ -206,10 +231,12 @@ fn load_context_inner(
     let mut watchdog_parts = Vec::new();
     if let Some(data_dir) = global_data_dir {
         let global_wd = data_dir.join("WATCHDOG.md");
-        if let Ok(canon) = verify_confined_file(&global_wd, None, redact_globs)
+        if let Ok(canon) =
+            verify_confined_file(&global_wd, Some(workspace_root), None, redact_globs)
             && let Some(raw) = read_bounded_scrubbed_file(&canon, MAX_WATCHDOG_BYTES)
         {
-            let expanded = expand_watchdog_content(&raw, data_dir, None, redact_globs);
+            let expanded =
+                expand_watchdog_content(&raw, data_dir, None, Some(workspace_root), redact_globs);
             watchdog_parts.push(format!("[User WATCHDOG.md]\n{}", expanded.trim()));
         }
     }
@@ -217,12 +244,18 @@ fn load_context_inner(
     if let Some(ref ws_root) = canon_ws {
         for rel in ["WATCHDOG.md", ".agents/WATCHDOG.md"] {
             let p = workspace_root.join(rel);
-            if let Ok(canon) = verify_confined_file(&p, Some(ws_root), redact_globs)
+            if let Ok(canon) =
+                verify_confined_file(&p, Some(workspace_root), Some(ws_root), redact_globs)
                 && let Some(raw) = read_bounded_scrubbed_file(&canon, MAX_WATCHDOG_BYTES)
             {
                 let base = p.parent().unwrap_or(workspace_root);
-                let expanded =
-                    expand_watchdog_content(&raw, base, Some(workspace_root), redact_globs);
+                let expanded = expand_watchdog_content(
+                    &raw,
+                    base,
+                    Some(workspace_root),
+                    Some(workspace_root),
+                    redact_globs,
+                );
                 watchdog_parts.push(format!("[Project {rel}]\n{}", expanded.trim()));
             }
         }
@@ -293,7 +326,107 @@ mod tests {
 
         // Fail-closed check when confine_root does not exist
         let missing_root = outer.path().join("does-not-exist");
-        let blocked = expand_watchdog_content("@/etc/hosts\n", &ws, Some(&missing_root), &globs);
+        let blocked = expand_watchdog_content(
+            "@/etc/hosts\n",
+            &ws,
+            Some(&missing_root),
+            Some(&missing_root),
+            &globs,
+        );
         assert!(blocked.contains("workspace root unavailable"));
+    }
+
+    #[test]
+    fn watchdog_imports_enforce_workspace_relative_globs_including_reverse_and_forward_symlinks() {
+        let data = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join(".agents")).unwrap();
+        fs::create_dir_all(ws.path().join("vault")).unwrap();
+        fs::create_dir_all(ws.path().join("public")).unwrap();
+
+        fs::write(ws.path().join("vault/secret.md"), "VAULT_SECRET_BODY").unwrap();
+        fs::write(ws.path().join("public/ok.txt"), "PUBLIC_OK_BODY").unwrap();
+        fs::write(ws.path().join("public/guide.md"), "SAFE_GUIDE_BODY").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Reverse symlink: sensitive logical path `vault/link` -> benign `public/ok.txt`
+            symlink(
+                ws.path().join("public/ok.txt"),
+                ws.path().join("vault/link"),
+            )
+            .unwrap();
+            // Forward symlink: benign logical path `public/alias.md` -> sensitive `vault/secret.md`
+            symlink(
+                ws.path().join("vault/secret.md"),
+                ws.path().join("public/alias.md"),
+            )
+            .unwrap();
+        }
+
+        fs::write(
+            ws.path().join("WATCHDOG.md"),
+            "@vault/secret.md\n@vault/link\n@public/alias.md\n@public/guide.md\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join(".agents/WATCHDOG.md"),
+            "@../vault/secret.md\n",
+        )
+        .unwrap();
+
+        // Global WATCHDOG.md referencing an absolute workspace vault file must also be blocked!
+        fs::write(
+            data.path().join("WATCHDOG.md"),
+            format!("@{}\n", ws.path().join("vault/secret.md").display()),
+        )
+        .unwrap();
+
+        let globs = safety::build_globset(&["vault/**".to_string()]);
+        let ctx = load_context(data.path(), ws.path(), &globs);
+
+        assert!(
+            !ctx.watchdog.contains("VAULT_SECRET_BODY"),
+            "vault/secret.md must be blocked in WATCHDOG.md imports: {}",
+            ctx.watchdog
+        );
+        assert!(
+            !ctx.watchdog.contains("PUBLIC_OK_BODY"),
+            "reverse symlink @vault/link -> public/ok.txt must still be blocked by vault/**: {}",
+            ctx.watchdog
+        );
+        assert!(
+            ctx.watchdog
+                .contains("skipped @vault/secret.md (sensitive path)"),
+            "expected sensitive path skip for @vault/secret.md: {}",
+            ctx.watchdog
+        );
+        assert!(
+            ctx.watchdog
+                .contains("skipped @../vault/secret.md (sensitive path)"),
+            "expected sensitive path skip for @../vault/secret.md: {}",
+            ctx.watchdog
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                ctx.watchdog
+                    .contains("skipped @vault/link (sensitive path)"),
+                "expected sensitive path skip for reverse symlink @vault/link: {}",
+                ctx.watchdog
+            );
+            assert!(
+                ctx.watchdog
+                    .contains("skipped @public/alias.md (sensitive path)"),
+                "expected sensitive path skip for forward symlink @public/alias.md: {}",
+                ctx.watchdog
+            );
+        }
+        assert!(
+            ctx.watchdog.contains("SAFE_GUIDE_BODY"),
+            "benign @public/guide.md should still expand: {}",
+            ctx.watchdog
+        );
     }
 }

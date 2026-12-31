@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{Read, Write};
+use std::ffi::OsStr;
+use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::{Config, Severity, create_private_file, ensure_private_dir, open_private_rw};
+use crate::config::{Config, ConfinedDir, Severity, ensure_private_dir};
 
 pub const PAUSE_DURATION_MS: u64 = 30 * 60 * 1000;
 pub const MAX_STEP_OFFSETS: usize = 2000;
@@ -1791,12 +1791,120 @@ impl State {
     }
 }
 
-pub fn load_state(conv_dir: &Path) -> Result<Option<State>, String> {
-    let path = conv_dir.join("state.json");
-    if !path.exists() {
-        return Ok(None);
+/// Open (and optionally create) a conversation directory strictly through verified dirfds
+/// (MF3-7): refuses symlinks or non-directories on `conv_dir` itself AND, when `conv_dir` resides
+/// under `<data_dir>/conversations/<id>`, refuses symlinks/non-dirs on `conversations` and
+/// verifies canonical confinement inside `<data_dir>`.
+fn open_confined_conv_dir(conv_dir: &Path, create: bool) -> Result<Option<ConfinedDir>, String> {
+    let parent_is_conversations = conv_dir
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|n| n == OsStr::new("conversations"));
+
+    if parent_is_conversations
+        && let Some(convs_dir) = conv_dir.parent()
+        && let Some(data_dir) = convs_dir.parent()
+        && !data_dir.as_os_str().is_empty()
+        && let Some(conv_name) = conv_dir.file_name().and_then(OsStr::to_str)
+    {
+        let canon_data_dir = if create {
+            if !data_dir.exists() {
+                ensure_private_dir(data_dir)
+                    .map_err(|e| format!("create {}: {e}", data_dir.display()))?;
+            }
+            fs::canonicalize(data_dir)
+                .map_err(|e| format!("canonicalize {}: {e}", data_dir.display()))?
+        } else {
+            match fs::canonicalize(data_dir) {
+                Ok(c) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(format!("canonicalize {}: {e}", data_dir.display())),
+            }
+        };
+
+        let data_fd = ConfinedDir::open_existing(&canon_data_dir)
+            .map_err(|e| format!("open {}: {e}", data_dir.display()))?;
+
+        let convs_fd = if create {
+            data_fd
+                .open_or_create_private_subdir("conversations")
+                .map_err(|e| format!("open {}: {e}", convs_dir.display()))?
+        } else {
+            match data_fd
+                .open_subdir_if_exists("conversations")
+                .map_err(|e| format!("open {}: {e}", convs_dir.display()))?
+            {
+                Some(d) => d,
+                None => return Ok(None),
+            }
+        };
+
+        let conv_fd = if create {
+            convs_fd
+                .open_or_create_private_subdir(conv_name)
+                .map_err(|e| format!("create {}: {e}", conv_dir.display()))?
+        } else {
+            match convs_fd
+                .open_subdir_if_exists(conv_name)
+                .map_err(|e| format!("open {}: {e}", conv_dir.display()))?
+            {
+                Some(d) => d,
+                None => return Ok(None),
+            }
+        };
+
+        let canon_conv = fs::canonicalize(conv_dir)
+            .map_err(|e| format!("canonicalize {}: {e}", conv_dir.display()))?;
+        if !canon_conv.starts_with(&canon_data_dir) {
+            return Err(format!(
+                "refusing conversation directory escaping data root: {}",
+                conv_dir.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (fd_dev, fd_ino) = conv_fd
+                .dev_ino()
+                .map_err(|e| format!("fstat {}: {e}", conv_dir.display()))?;
+            let lmeta = fs::symlink_metadata(&canon_conv)
+                .map_err(|e| format!("stat {}: {e}", canon_conv.display()))?;
+            if lmeta.file_type().is_symlink()
+                || !lmeta.file_type().is_dir()
+                || lmeta.dev() != fd_dev
+                || lmeta.ino() != fd_ino
+            {
+                return Err(format!(
+                    "refusing concurrently replaced conversation directory: {}",
+                    conv_dir.display()
+                ));
+            }
+        }
+        return Ok(Some(conv_fd));
     }
-    let text = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+
+    if create {
+        let dir = ConfinedDir::open_or_create_private(conv_dir)
+            .map_err(|e| format!("create {}: {e}", conv_dir.display()))?;
+        Ok(Some(dir))
+    } else {
+        ConfinedDir::open_existing_if_exists(conv_dir)
+            .map_err(|e| format!("open {}: {e}", conv_dir.display()))
+    }
+}
+
+pub fn load_state(conv_dir: &Path) -> Result<Option<State>, String> {
+    let Some(conv_fd) = open_confined_conv_dir(conv_dir, false)? else {
+        return Ok(None);
+    };
+    let path = conv_dir.join("state.json");
+    let Some(bytes) = conv_fd
+        .read_regular_file("state.json", None)
+        .map_err(|e| format!("read {}: {e}", path.display()))?
+    else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut state: State =
         serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
     state.migrate_legacy();
@@ -1804,47 +1912,23 @@ pub fn load_state(conv_dir: &Path) -> Result<Option<State>, String> {
 }
 
 pub fn persist_state(conv_dir: &Path, state: &mut State) -> Result<(), String> {
-    ensure_private_dir(conv_dir).map_err(|e| format!("create {}: {e}", conv_dir.display()))?;
+    let conv_fd = open_confined_conv_dir(conv_dir, true)?
+        .ok_or_else(|| format!("create {}: missing directory", conv_dir.display()))?;
     state.updated_at_ms = now_ms();
-    let path = conv_dir.join("state.json");
-    let tmp = conv_dir.join(format!("state.json.tmp.{}", std::process::id()));
     let bytes =
         serde_json::to_vec_pretty(state).map_err(|e| format!("serialize state.json: {e}"))?;
-    {
-        let mut f =
-            create_private_file(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-        f.write_all(&bytes)
-            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
-    }
-    fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {e}", path.display()))?;
-    Ok(())
+    conv_fd
+        .write_private_file_atomic("state.json", &bytes)
+        .map_err(|e| format!("persist {}: {e}", conv_dir.join("state.json").display()))
 }
 
 /// Atomic 8-byte little-endian generation barrier file published via private temp file + rename.
 pub fn write_generation_file(conv_dir: &Path, generation: u64) -> Result<(), String> {
-    ensure_private_dir(conv_dir).map_err(|e| format!("create {}: {e}", conv_dir.display()))?;
-    let path = conv_dir.join("generation");
-    let tmp = conv_dir.join(format!("generation.tmp.{}", std::process::id()));
-    let write_res = (|| -> Result<(), String> {
-        let mut f =
-            create_private_file(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-        f.write_all(&generation.to_le_bytes())
-            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("rename {}: {e}", path.display()));
-    }
-    Ok(())
+    let conv_fd = open_confined_conv_dir(conv_dir, true)?
+        .ok_or_else(|| format!("create {}: missing directory", conv_dir.display()))?;
+    conv_fd
+        .write_private_file_atomic("generation", &generation.to_le_bytes())
+        .map_err(|e| format!("write {}: {e}", conv_dir.join("generation").display()))
 }
 
 /// Self-heal the generation barrier file from durable `state.generation` if a prior post-commit
@@ -1858,22 +1942,23 @@ pub fn sync_generation_file_if_stale(conv_dir: &Path, durable_generation: u64) {
 /// Returns `Some(generation)` when the 8-byte file is readable, or `None` on missing/transient error
 /// so callers never confuse transient read errors with generation `0`.
 pub fn read_generation_file(conv_dir: &Path) -> Option<u64> {
-    let path = conv_dir.join("generation");
-    let mut f = File::open(path).ok()?;
-    let mut buf = [0u8; 8];
-    f.read_exact(&mut buf).ok()?;
+    let conv_fd = open_confined_conv_dir(conv_dir, false).ok()??;
+    let bytes = conv_fd.read_regular_file("generation", Some(8)).ok()??;
+    let buf: [u8; 8] = bytes.try_into().ok()?;
     Some(u64::from_le_bytes(buf))
 }
 
 pub fn touch_heartbeat(conv_dir: &Path) {
-    let path = conv_dir.join("reviewer.heartbeat");
-    if let Ok(mut f) = create_private_file(&path) {
-        let _ = writeln!(f, "{}", now_ms());
+    if let Ok(Some(conv_fd)) = open_confined_conv_dir(conv_dir, false) {
+        let line = format!("{}\n", now_ms());
+        let _ = conv_fd.write_private_file_atomic("reviewer.heartbeat", line.as_bytes());
     }
 }
 
 pub fn remove_heartbeat(conv_dir: &Path) {
-    let _ = fs::remove_file(conv_dir.join("reviewer.heartbeat"));
+    if let Ok(Some(conv_fd)) = open_confined_conv_dir(conv_dir, false) {
+        let _ = conv_fd.unlink_file_if_exists("reviewer.heartbeat");
+    }
 }
 
 /// Level-2 lock guard (`state.lock`). Always acquired AFTER `reviewer.lock` (if both are needed).
@@ -1883,9 +1968,12 @@ pub struct StateLockGuard {
 
 impl StateLockGuard {
     pub fn acquire(conv_dir: &Path, timeout: Duration) -> Result<Self, String> {
-        ensure_private_dir(conv_dir).map_err(|e| format!("create {}: {e}", conv_dir.display()))?;
+        let conv_fd = open_confined_conv_dir(conv_dir, true)?
+            .ok_or_else(|| format!("create {}: missing directory", conv_dir.display()))?;
         let path = conv_dir.join("state.lock");
-        let file = open_private_rw(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let file = conv_fd
+            .open_private_rw("state.lock")
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -1925,9 +2013,12 @@ impl ReviewerLockGuard {
         max_attempts: u32,
         retry_delay: Duration,
     ) -> Result<Option<Self>, String> {
-        ensure_private_dir(conv_dir).map_err(|e| format!("create {}: {e}", conv_dir.display()))?;
+        let conv_fd = open_confined_conv_dir(conv_dir, true)?
+            .ok_or_else(|| format!("create {}: missing directory", conv_dir.display()))?;
         let path = conv_dir.join("reviewer.lock");
-        let file = open_private_rw(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let file = conv_fd
+            .open_private_rw("reviewer.lock")
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
 
         let attempts = max_attempts.max(1);
         for i in 0..attempts {
@@ -1947,9 +2038,12 @@ impl ReviewerLockGuard {
     }
 
     pub fn acquire_blocking(conv_dir: &Path, timeout: Duration) -> Result<Self, String> {
-        ensure_private_dir(conv_dir).map_err(|e| format!("create {}: {e}", conv_dir.display()))?;
+        let conv_fd = open_confined_conv_dir(conv_dir, true)?
+            .ok_or_else(|| format!("create {}: missing directory", conv_dir.display()))?;
         let path = conv_dir.join("reviewer.lock");
-        let file = open_private_rw(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let file = conv_fd
+            .open_private_rw("reviewer.lock")
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -1981,8 +2075,10 @@ impl Drop for ReviewerLockGuard {
 /// Lock-order-safe non-blocking shared probe (`try_lock_shared`) to detect an active reviewer.
 /// Must ONLY be called OUTSIDE `state.lock` to preserve `reviewer.lock -> state.lock`.
 pub fn is_reviewer_running(conv_dir: &Path) -> bool {
-    let path = conv_dir.join("reviewer.lock");
-    let Ok(file) = OpenOptions::new().read(true).open(&path) else {
+    let Ok(Some(conv_fd)) = open_confined_conv_dir(conv_dir, false) else {
+        return false;
+    };
+    let Ok(Some(file)) = conv_fd.open_readonly_file_if_exists("reviewer.lock") else {
         return false;
     };
     match file.try_lock_shared() {
@@ -2949,5 +3045,49 @@ mod tests {
         assert_eq!(ev4[0].0.session_id, "sess-00");
         assert_eq!(ev4[0].1, 0);
         assert_eq!(st.sessions_to_cleanup.len(), MAX_SESSIONS_TO_CLEANUP_QUEUE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mf3_7_state_load_and_persist_refuse_symlinked_conversations_conv_dir_and_state_json() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let outside_state = outside.join("victim.json");
+        fs::write(&outside_state, r#"{"conv_id":"outside"}"#).unwrap();
+
+        // 1. Symlinked `state.json` inside real conv_dir must be refused on BOTH load and persist
+        let conv_dir = conversation_dir(&data, "conv-state-sym");
+        fs::create_dir_all(&conv_dir).unwrap();
+        symlink(&outside_state, conv_dir.join("state.json")).unwrap();
+        let mut st = State {
+            conv_id: "conv-state-sym".into(),
+            ..State::default()
+        };
+        assert!(load_state(&conv_dir).is_err());
+        assert!(persist_state(&conv_dir, &mut st).is_err());
+        assert_eq!(
+            fs::read_to_string(&outside_state).unwrap(),
+            r#"{"conv_id":"outside"}"#
+        );
+
+        // 2. Symlinked `conv_dir` escaping `conversations/` must be refused
+        let sym_conv = data.join("conversations/symlinked_conv");
+        symlink(&outside, &sym_conv).unwrap();
+        assert!(load_state(&sym_conv).is_err());
+        assert!(persist_state(&sym_conv, &mut st).is_err());
+
+        // 3. Symlinked `conversations` root escaping `data_dir` must be refused
+        let data2 = tmp.path().join("data2");
+        fs::create_dir_all(&data2).unwrap();
+        symlink(&outside, data2.join("conversations")).unwrap();
+        let escaped_conv = conversation_dir(&data2, "conv-escaped");
+        assert!(load_state(&escaped_conv).is_err());
+        assert!(persist_state(&escaped_conv, &mut st).is_err());
     }
 }

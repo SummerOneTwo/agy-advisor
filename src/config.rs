@@ -1,13 +1,23 @@
+use std::collections::BTreeSet;
 use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use globset::GlobSet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::safety;
+use crate::state::sha256_hex;
+
+/// Maximum permitted size for a single `advisor.toml` configuration file (1 MiB, SF3-1).
+pub const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
+
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -403,6 +413,625 @@ pub struct LoadedConfig {
     pub global_load_warning: Option<String>,
 }
 
+/// Failure category returned by the strict single-read config snapshot loader (SF3-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigLoadErrorKind {
+    Symlink,
+    NonRegularFile,
+    TooLarge,
+    InvalidUtf8,
+    Io,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigLoadError {
+    pub path: PathBuf,
+    pub kind: ConfigLoadErrorKind,
+    pub message: String,
+}
+
+impl fmt::Display for ConfigLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.message)
+    }
+}
+
+impl std::error::Error for ConfigLoadError {}
+
+/// Metadata stamp captured from an open verified regular config file descriptor (SF3-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigFileStat {
+    pub dev: Option<u64>,
+    pub ino: Option<u64>,
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+}
+
+impl ConfigFileStat {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (Some(meta.dev()), Some(meta.ino()))
+        };
+        #[cfg(not(unix))]
+        let (dev, ino) = (None, None);
+        Self {
+            dev,
+            ino,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+
+    fn canonical_json(&self) -> serde_json::Value {
+        let modified_json = self.modified.map(|t| match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => serde_json::json!({ "secs": d.as_secs(), "nanos": d.subsec_nanos() }),
+            Err(e) => {
+                let d = e.duration();
+                serde_json::json!({ "before_epoch_secs": d.as_secs(), "nanos": d.subsec_nanos() })
+            }
+        });
+        serde_json::json!({
+            "dev": self.dev,
+            "ino": self.ino,
+            "len": self.len,
+            "modified": modified_json,
+        })
+    }
+}
+
+/// Exact single-read snapshot of a config file: the bytes parsed for TOML are the exact bytes
+/// hashed into `content_sha256` and stamped in `stat` (SF3-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigFileSnapshot {
+    pub path: PathBuf,
+    pub stat: ConfigFileStat,
+    pub content_sha256: String,
+    pub bytes: Vec<u8>,
+}
+
+impl ConfigFileSnapshot {
+    fn canonical_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "stat": self.stat.canonical_json(),
+            "content_sha256": self.content_sha256,
+        })
+    }
+}
+
+/// Authoritative single-read config snapshot pairing the parsed `Config` with exact content
+/// fingerprints and a canonical `privacy_policy_sha256` (SF3-1).
+#[derive(Debug, Clone)]
+pub struct LoadedConfigSnapshot {
+    pub loaded: LoadedConfig,
+    pub config: Config,
+    pub global_snapshot: Option<ConfigFileSnapshot>,
+    pub workspace_snapshot: Option<ConfigFileSnapshot>,
+    /// Full content SHA-256 + `(dev, ino, len, mtime)` fingerprint of global & workspace configs.
+    pub fingerprint: String,
+    /// Lightweight metadata-only fingerprint matching `stat_config_files`.
+    pub stat_fingerprint: String,
+    /// Canonical SHA-256 over effective privacy settings (`include_reasoning`, sorted effective
+    /// `redact_path_globs`, and `read_file_render`).
+    pub privacy_policy_sha256: String,
+}
+
+/// Compute a canonical SHA-256 digest over the privacy-relevant fields of an effective `Config`:
+/// `include_reasoning`, sorted deduplicated `redact_path_globs`, and `read_file_render`.
+pub fn compute_privacy_policy_sha256(cfg: &Config) -> String {
+    let globs: Vec<String> = cfg
+        .redact_path_globs
+        .iter()
+        .map(|g| g.trim())
+        .filter(|g| !g.is_empty())
+        .map(str::to_string)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let payload = serde_json::json!({
+        "v": 1,
+        "include_reasoning": cfg.include_reasoning,
+        "read_file_render": cfg.read_file_render,
+        "redact_path_globs": globs,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    sha256_hex(&bytes)
+}
+
+fn compute_full_config_fingerprint(
+    global: Option<&ConfigFileSnapshot>,
+    workspace: Option<&ConfigFileSnapshot>,
+) -> String {
+    let payload = serde_json::json!({
+        "v": 1,
+        "global": global.map(ConfigFileSnapshot::canonical_json),
+        "workspace": workspace.map(ConfigFileSnapshot::canonical_json),
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    sha256_hex(&bytes)
+}
+
+fn compute_stat_config_fingerprint(
+    global: Option<&ConfigFileStat>,
+    workspace: Option<&ConfigFileStat>,
+) -> String {
+    let payload = serde_json::json!({
+        "v": 1,
+        "global": global.map(ConfigFileStat::canonical_json),
+        "workspace": workspace.map(ConfigFileStat::canonical_json),
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    sha256_hex(&bytes)
+}
+
+fn open_verified_regular_config_file(
+    path: &Path,
+) -> Result<Option<(File, fs::Metadata)>, ConfigLoadError> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = OpenOptions::new();
+        opts.read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        match opts.open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(ConfigLoadError {
+                    path: path.to_path_buf(),
+                    kind: ConfigLoadErrorKind::Symlink,
+                    message: "refusing symlink config file".to_string(),
+                });
+            }
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EISDIR | libc::ENXIO | libc::EOPNOTSUPP)
+                ) =>
+            {
+                return Err(ConfigLoadError {
+                    path: path.to_path_buf(),
+                    kind: ConfigLoadErrorKind::NonRegularFile,
+                    message: "refusing non-regular config file".to_string(),
+                });
+            }
+            Err(e) => {
+                return Err(ConfigLoadError {
+                    path: path.to_path_buf(),
+                    kind: ConfigLoadErrorKind::Io,
+                    message: format!("open failed: {e}"),
+                });
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let file = {
+        match fs::symlink_metadata(path) {
+            Ok(lm) if lm.file_type().is_symlink() => {
+                return Err(ConfigLoadError {
+                    path: path.to_path_buf(),
+                    kind: ConfigLoadErrorKind::Symlink,
+                    message: "refusing symlink config file".to_string(),
+                });
+            }
+            Ok(lm) if !lm.file_type().is_file() => {
+                return Err(ConfigLoadError {
+                    path: path.to_path_buf(),
+                    kind: ConfigLoadErrorKind::NonRegularFile,
+                    message: "refusing non-regular config file".to_string(),
+                });
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(ConfigLoadError {
+                    path: path.to_path_buf(),
+                    kind: ConfigLoadErrorKind::Io,
+                    message: format!("stat failed: {e}"),
+                });
+            }
+        }
+        match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(ConfigLoadError {
+                    path: path.to_path_buf(),
+                    kind: ConfigLoadErrorKind::Io,
+                    message: format!("open failed: {e}"),
+                });
+            }
+        }
+    };
+
+    let meta = file.metadata().map_err(|e| ConfigLoadError {
+        path: path.to_path_buf(),
+        kind: ConfigLoadErrorKind::Io,
+        message: format!("fstat failed: {e}"),
+    })?;
+    if !meta.is_file() {
+        return Err(ConfigLoadError {
+            path: path.to_path_buf(),
+            kind: ConfigLoadErrorKind::NonRegularFile,
+            message: "refusing non-regular config file (FIFO/socket/device/directory)".to_string(),
+        });
+    }
+    if meta.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(ConfigLoadError {
+            path: path.to_path_buf(),
+            kind: ConfigLoadErrorKind::TooLarge,
+            message: format!(
+                "config file size {} exceeds limit of {} bytes",
+                meta.len(),
+                MAX_CONFIG_FILE_BYTES
+            ),
+        });
+    }
+    Ok(Some((file, meta)))
+}
+
+fn open_verified_workspace_config_file(
+    workspace_root: &Path,
+) -> Result<Option<(PathBuf, File, fs::Metadata)>, ConfigLoadError> {
+    let agents_path = workspace_root.join(".agents");
+    let cfg_path = agents_path.join("advisor.toml");
+
+    // Refuse symlink or non-directory `.agents` before touching `advisor.toml`.
+    let ws_fd = match ConfinedDir::open_existing_if_exists(workspace_root) {
+        Ok(Some(d)) => d,
+        Ok(None) => return Ok(None),
+        Err(_) => {
+            // Workspace root itself may be a user-created symlink; canonicalize root only.
+            match fs::canonicalize(workspace_root) {
+                Ok(canon_ws) => match ConfinedDir::open_existing(&canon_ws) {
+                    Ok(d) => d,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => {
+                        return Err(ConfigLoadError {
+                            path: cfg_path,
+                            kind: ConfigLoadErrorKind::Io,
+                            message: format!("open workspace root failed: {e}"),
+                        });
+                    }
+                },
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => {
+                    return Err(ConfigLoadError {
+                        path: cfg_path,
+                        kind: ConfigLoadErrorKind::Io,
+                        message: format!("resolve workspace root failed: {e}"),
+                    });
+                }
+            }
+        }
+    };
+
+    let agents_fd = match ws_fd.open_subdir_if_exists(".agents") {
+        Ok(Some(d)) => d,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            let msg = e.to_string();
+            let kind = if msg.contains("symlink") {
+                ConfigLoadErrorKind::Symlink
+            } else if msg.contains("non-directory") || msg.contains("not a directory") {
+                ConfigLoadErrorKind::NonRegularFile
+            } else {
+                ConfigLoadErrorKind::Io
+            };
+            return Err(ConfigLoadError {
+                path: agents_path,
+                kind,
+                message: msg,
+            });
+        }
+    };
+
+    let file = match agents_fd.open_readonly_file_if_exists("advisor.toml") {
+        Ok(Some(f)) => f,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            let msg = e.to_string();
+            let kind = if msg.contains("symlink") {
+                ConfigLoadErrorKind::Symlink
+            } else if msg.contains("non-regular") {
+                ConfigLoadErrorKind::NonRegularFile
+            } else {
+                ConfigLoadErrorKind::Io
+            };
+            return Err(ConfigLoadError {
+                path: cfg_path,
+                kind,
+                message: msg,
+            });
+        }
+    };
+
+    let meta = file.metadata().map_err(|e| ConfigLoadError {
+        path: cfg_path.clone(),
+        kind: ConfigLoadErrorKind::Io,
+        message: format!("fstat failed: {e}"),
+    })?;
+    if !meta.is_file() {
+        return Err(ConfigLoadError {
+            path: cfg_path,
+            kind: ConfigLoadErrorKind::NonRegularFile,
+            message: "refusing non-regular config file (FIFO/socket/device/directory)".to_string(),
+        });
+    }
+    if meta.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(ConfigLoadError {
+            path: cfg_path,
+            kind: ConfigLoadErrorKind::TooLarge,
+            message: format!(
+                "config file size {} exceeds limit of {} bytes",
+                meta.len(),
+                MAX_CONFIG_FILE_BYTES
+            ),
+        });
+    }
+    Ok(Some((cfg_path, file, meta)))
+}
+
+fn read_snapshot_from_open_file(
+    path: PathBuf,
+    file: File,
+    meta: fs::Metadata,
+) -> Result<ConfigFileSnapshot, ConfigLoadError> {
+    let mut bytes = Vec::new();
+    let mut limited = file.take(MAX_CONFIG_FILE_BYTES.saturating_add(1));
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| ConfigLoadError {
+            path: path.clone(),
+            kind: ConfigLoadErrorKind::Io,
+            message: format!("read failed: {e}"),
+        })?;
+    if bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(ConfigLoadError {
+            path,
+            kind: ConfigLoadErrorKind::TooLarge,
+            message: format!(
+                "config file exceeded limit of {} bytes during read",
+                MAX_CONFIG_FILE_BYTES
+            ),
+        });
+    }
+    std::str::from_utf8(&bytes).map_err(|e| ConfigLoadError {
+        path: path.clone(),
+        kind: ConfigLoadErrorKind::InvalidUtf8,
+        message: format!("invalid UTF-8: {e}"),
+    })?;
+    let stat = limited
+        .into_inner()
+        .metadata()
+        .ok()
+        .map(|m| ConfigFileStat::from_metadata(&m))
+        .unwrap_or_else(|| ConfigFileStat::from_metadata(&meta));
+    let content_sha256 = sha256_hex(&bytes);
+    Ok(ConfigFileSnapshot {
+        path,
+        stat,
+        content_sha256,
+        bytes,
+    })
+}
+
+fn read_global_config_snapshot(
+    data_dir: &Path,
+) -> Result<Option<ConfigFileSnapshot>, ConfigLoadError> {
+    let path = data_dir.join("advisor.toml");
+    let Some((file, meta)) = open_verified_regular_config_file(&path)? else {
+        return Ok(None);
+    };
+    read_snapshot_from_open_file(path, file, meta).map(Some)
+}
+
+fn read_workspace_config_snapshot(
+    workspace_root: &Path,
+) -> Result<Option<ConfigFileSnapshot>, ConfigLoadError> {
+    let Some((path, file, meta)) = open_verified_workspace_config_file(workspace_root)? else {
+        return Ok(None);
+    };
+    read_snapshot_from_open_file(path, file, meta).map(Some)
+}
+
+/// Lightweight, non-blocking metadata fingerprint of global and workspace `advisor.toml` files
+/// (SF3-1). Fails explicitly on symlinks, FIFOs/devices/directories, oversized files, or I/O
+/// errors instead of silently degrading to `None`.
+pub fn stat_config_files(
+    data_dir: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<String, ConfigLoadError> {
+    let global_stat = open_verified_regular_config_file(&data_dir.join("advisor.toml"))?
+        .map(|(_, m)| ConfigFileStat::from_metadata(&m));
+    let ws_stat = match workspace_root {
+        Some(ws) => open_verified_workspace_config_file(ws)?
+            .map(|(_, _, m)| ConfigFileStat::from_metadata(&m)),
+        None => None,
+    };
+    Ok(compute_stat_config_fingerprint(
+        global_stat.as_ref(),
+        ws_stat.as_ref(),
+    ))
+}
+
+/// Full-content + metadata fingerprint of global and workspace `advisor.toml` files (SF3-1).
+/// Reads each regular file once (bounded to `MAX_CONFIG_FILE_BYTES`) and fails explicitly on
+/// symlinks, non-regular files, oversized files, invalid UTF-8, or I/O errors.
+pub fn fingerprint_config_files(
+    data_dir: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<String, ConfigLoadError> {
+    let global_snap = read_global_config_snapshot(data_dir)?;
+    let ws_snap = match workspace_root {
+        Some(ws) => read_workspace_config_snapshot(ws)?,
+        None => None,
+    };
+    Ok(compute_full_config_fingerprint(
+        global_snap.as_ref(),
+        ws_snap.as_ref(),
+    ))
+}
+
+/// Single-read bounded regular-file configuration loader (SF3-1).
+///
+/// Opens global `<data_dir>/advisor.toml` and workspace `<ws>/.agents/advisor.toml` (if present)
+/// **once each** on Unix with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verifies each is
+/// a regular file bounded to `MAX_CONFIG_FILE_BYTES`, parses TOML from those exact bytes with full
+/// `sanitize_workspace_overlay` sanitization, and returns exact content/stat fingerprints plus a
+/// canonical `privacy_policy_sha256`.
+pub fn load_with_snapshot(
+    data_dir: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<LoadedConfigSnapshot, ConfigLoadError> {
+    let global_snapshot = read_global_config_snapshot(data_dir)?;
+    let workspace_snapshot = match workspace_root {
+        Some(ws) => read_workspace_config_snapshot(ws)?,
+        None => None,
+    };
+
+    let global_input = match &global_snapshot {
+        Some(s) => {
+            let text = std::str::from_utf8(&s.bytes).map_err(|e| ConfigLoadError {
+                path: s.path.clone(),
+                kind: ConfigLoadErrorKind::InvalidUtf8,
+                message: format!("invalid UTF-8: {e}"),
+            })?;
+            Some((s.path.as_path(), text))
+        }
+        None => None,
+    };
+    let ws_input = match &workspace_snapshot {
+        Some(s) => {
+            let text = std::str::from_utf8(&s.bytes).map_err(|e| ConfigLoadError {
+                path: s.path.clone(),
+                kind: ConfigLoadErrorKind::InvalidUtf8,
+                message: format!("invalid UTF-8: {e}"),
+            })?;
+            Some((s.path.as_path(), text))
+        }
+        None => None,
+    };
+
+    let loaded = parse_loaded_config_from_slices(global_input, ws_input, None);
+    let config = loaded.config.clone();
+    let fingerprint =
+        compute_full_config_fingerprint(global_snapshot.as_ref(), workspace_snapshot.as_ref());
+    let stat_fingerprint = compute_stat_config_fingerprint(
+        global_snapshot.as_ref().map(|s| &s.stat),
+        workspace_snapshot.as_ref().map(|s| &s.stat),
+    );
+    let privacy_policy_sha256 = compute_privacy_policy_sha256(&config);
+
+    Ok(LoadedConfigSnapshot {
+        loaded,
+        config,
+        global_snapshot,
+        workspace_snapshot,
+        fingerprint,
+        stat_fingerprint,
+        privacy_policy_sha256,
+    })
+}
+
+fn parse_loaded_config_from_slices(
+    global: Option<(&Path, &str)>,
+    workspace: Option<(&Path, &str)>,
+    initial_global_warning: Option<String>,
+) -> LoadedConfig {
+    let base_val = toml::Value::try_from(Config::default())
+        .unwrap_or_else(|_| toml::Value::Table(toml::Table::new()));
+
+    // Layer 1: validate global config independently so bad workspace TOML can NEVER wipe it.
+    // If global TOML has an invalid value on one key (e.g. a bad enum or type on a new field),
+    // recover valid/safety keys (especially `include_reasoning = false` and `redact_path_globs`)
+    // instead of silently discarding the whole file, and emit a diagnostic warning.
+    let mut global_merged = base_val;
+    let mut global_path = None;
+    let mut global_raw = None;
+    let mut global_load_warning = initial_global_warning;
+    if let Some((global_candidate, content)) = global {
+        match content.parse::<toml::Value>() {
+            Ok(val) => {
+                let mut candidate_merged = global_merged.clone();
+                deep_merge_toml(&mut candidate_merged, val.clone());
+                match candidate_merged.clone().try_into::<Config>() {
+                    Ok(_) => {
+                        global_merged = candidate_merged;
+                        if let Some(tbl) = val.as_table() {
+                            global_raw = Some(tbl.clone());
+                        }
+                        global_path = Some(global_candidate.to_path_buf());
+                    }
+                    Err(parse_err) => {
+                        global_load_warning = Some(format!(
+                            "invalid global config in {}: {parse_err}; preserved valid safety settings and fell back to defaults for invalid field(s)",
+                            global_candidate.display()
+                        ));
+                        if let Some(tbl) = val.as_table() {
+                            let recovered = recover_valid_global_toml_keys(&mut global_merged, tbl);
+                            if !recovered.is_empty() {
+                                global_raw = Some(recovered);
+                                global_path = Some(global_candidate.to_path_buf());
+                            }
+                        }
+                    }
+                }
+            }
+            Err(syntax_err) => {
+                global_load_warning = Some(format!(
+                    "failed to parse TOML syntax in {}: {syntax_err}",
+                    global_candidate.display()
+                ));
+            }
+        }
+    }
+    let global_cfg = global_merged
+        .clone()
+        .try_into::<Config>()
+        .unwrap_or_default();
+
+    // Layer 2: sanitize and validate workspace config on top of global_cfg
+    let mut final_cfg = global_cfg.clone();
+    let mut workspace_path = None;
+    let mut workspace_raw = None;
+    if let Some((ws_candidate, content)) = workspace
+        && let Ok(mut val) = content.parse::<toml::Value>()
+    {
+        let global_explicit_stop_wait_on = global_raw
+            .as_ref()
+            .is_some_and(|t| t.contains_key("stop_wait_on"));
+        let extra_globs =
+            sanitize_workspace_overlay(&mut val, &global_cfg, global_explicit_stop_wait_on);
+        let mut ws_merged = global_merged;
+        deep_merge_toml(&mut ws_merged, val.clone());
+        if let Ok(mut parsed) = ws_merged.try_into::<Config>() {
+            // Redaction globs from workspace are strictly additive
+            for g in extra_globs {
+                if !parsed.redact_path_globs.contains(&g) {
+                    parsed.redact_path_globs.push(g);
+                }
+            }
+            final_cfg = parsed;
+            if let Some(tbl) = val.as_table() {
+                workspace_raw = Some(tbl.clone());
+            }
+            workspace_path = Some(ws_candidate.to_path_buf());
+        }
+    }
+
+    LoadedConfig {
+        config: final_cfg,
+        global_path,
+        workspace_path,
+        global_raw,
+        workspace_raw,
+        global_load_warning,
+    }
+}
+
 /// Sanitize untrusted workspace `.agents/advisor.toml` before merging:
 /// 1. Strip executable binary / script path overrides (`backends.*.bin`, `backends.script.spec_path`)
 ///    to prevent zero-click RCE from malicious repositories.
@@ -563,100 +1192,33 @@ fn sanitize_workspace_overlay(
 
 impl Config {
     pub fn load(data_dir: &Path, workspace_root: Option<&Path>) -> LoadedConfig {
-        let base_val = toml::Value::try_from(Config::default())
-            .unwrap_or_else(|_| toml::Value::Table(toml::Table::new()));
-
-        // Layer 1: validate global config independently so bad workspace TOML can NEVER wipe it.
-        // If global TOML has an invalid value on one key (e.g. a bad enum or type on a new field),
-        // recover valid/safety keys (especially `include_reasoning = false` and `redact_path_globs`)
-        // instead of silently discarding the whole file, and emit a diagnostic warning.
-        let mut global_merged = base_val.clone();
-        let global_candidate = data_dir.join("advisor.toml");
-        let mut global_path = None;
-        let mut global_raw = None;
-        let mut global_load_warning = None;
-        if let Ok(content) = fs::read_to_string(&global_candidate) {
-            match content.parse::<toml::Value>() {
-                Ok(val) => {
-                    let mut candidate_merged = global_merged.clone();
-                    deep_merge_toml(&mut candidate_merged, val.clone());
-                    match candidate_merged.clone().try_into::<Config>() {
-                        Ok(_) => {
-                            global_merged = candidate_merged;
-                            if let Some(tbl) = val.as_table() {
-                                global_raw = Some(tbl.clone());
-                            }
-                            global_path = Some(global_candidate);
-                        }
-                        Err(parse_err) => {
-                            global_load_warning = Some(format!(
-                                "invalid global config in {}: {parse_err}; preserved valid safety settings and fell back to defaults for invalid field(s)",
-                                global_candidate.display()
-                            ));
-                            if let Some(tbl) = val.as_table() {
-                                let recovered =
-                                    recover_valid_global_toml_keys(&mut global_merged, tbl);
-                                if !recovered.is_empty() {
-                                    global_raw = Some(recovered);
-                                    global_path = Some(global_candidate);
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(syntax_err) => {
-                    global_load_warning = Some(format!(
-                        "failed to parse TOML syntax in {}: {syntax_err}",
-                        global_candidate.display()
-                    ));
-                }
+        let mut initial_global_warning = None;
+        let global_snap = match read_global_config_snapshot(data_dir) {
+            Ok(snap) => snap,
+            Err(err) => {
+                initial_global_warning = Some(format!(
+                    "failed to read global config {}: {}",
+                    err.path.display(),
+                    err.message
+                ));
+                None
             }
-        }
-        let global_cfg = global_merged
-            .clone()
-            .try_into::<Config>()
-            .unwrap_or_default();
+        };
+        let ws_snap =
+            workspace_root.and_then(|ws| read_workspace_config_snapshot(ws).ok().flatten());
 
-        // Layer 2: sanitize and validate workspace config on top of global_cfg
-        let mut final_cfg = global_cfg.clone();
-        let mut workspace_path = None;
-        let mut workspace_raw = None;
-        if let Some(ws) = workspace_root {
-            let ws_candidate = ws.join(".agents").join("advisor.toml");
-            if let Ok(content) = fs::read_to_string(&ws_candidate)
-                && let Ok(mut val) = content.parse::<toml::Value>()
-            {
-                let global_explicit_stop_wait_on = global_raw
-                    .as_ref()
-                    .is_some_and(|t| t.contains_key("stop_wait_on"));
-                let extra_globs =
-                    sanitize_workspace_overlay(&mut val, &global_cfg, global_explicit_stop_wait_on);
-                let mut ws_merged = global_merged;
-                deep_merge_toml(&mut ws_merged, val.clone());
-                if let Ok(mut parsed) = ws_merged.try_into::<Config>() {
-                    // Redaction globs from workspace are strictly additive
-                    for g in extra_globs {
-                        if !parsed.redact_path_globs.contains(&g) {
-                            parsed.redact_path_globs.push(g);
-                        }
-                    }
-                    final_cfg = parsed;
-                    if let Some(tbl) = val.as_table() {
-                        workspace_raw = Some(tbl.clone());
-                    }
-                    workspace_path = Some(ws_candidate);
-                }
-            }
-        }
+        let global_slice = global_snap.as_ref().and_then(|s| {
+            std::str::from_utf8(&s.bytes)
+                .ok()
+                .map(|t| (s.path.as_path(), t))
+        });
+        let ws_slice = ws_snap.as_ref().and_then(|s| {
+            std::str::from_utf8(&s.bytes)
+                .ok()
+                .map(|t| (s.path.as_path(), t))
+        });
 
-        LoadedConfig {
-            config: final_cfg,
-            global_path,
-            workspace_path,
-            global_raw,
-            workspace_raw,
-            global_load_warning,
-        }
+        parse_loaded_config_from_slices(global_slice, ws_slice, initial_global_warning)
     }
 
     pub fn backend_timeout(&self, backend_id: &str) -> Duration {
@@ -998,71 +1560,985 @@ pub fn default_plugin_dir() -> PathBuf {
         .join("agy-advisor")
 }
 
-pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
-    fs::create_dir_all(path)?;
-    #[cfg(unix)]
+fn validate_single_segment(name: &str) -> io::Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid single path segment: {name:?}"),
+        ));
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn path_to_cstring(path: &Path) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path contains interior NUL: {}", path.display()),
+        )
+    })
+}
+
+#[cfg(unix)]
+fn seg_to_cstring(name: &str) -> io::Result<std::ffi::CString> {
+    validate_single_segment(name)?;
+    std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("segment contains interior NUL: {name:?}"),
+        )
+    })
+}
+
+#[cfg(unix)]
+fn retry_eintr<F>(mut f: F) -> io::Result<libc::c_int>
+where
+    F: FnMut() -> libc::c_int,
+{
+    loop {
+        let rc = f();
+        if rc >= 0 {
+            return Ok(rc);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn fstatat_no_follow(
+    dirfd: libc::c_int,
+    c_name: &std::ffi::CStr,
+) -> io::Result<Option<libc::stat>> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatat(dirfd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc == 0 {
+        return Ok(Some(st));
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::NotFound {
+        Ok(None)
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(unix)]
+fn is_mode_symlink(mode: libc::mode_t) -> bool {
+    (mode & libc::S_IFMT) == libc::S_IFLNK
+}
+
+#[cfg(unix)]
+fn is_mode_dir(mode: libc::mode_t) -> bool {
+    (mode & libc::S_IFMT) == libc::S_IFDIR
+}
+
+/// Verified non-symlink directory handle backed by an open `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+/// file descriptor on Unix (`openat` / `mkdirat` / `fchmod` / `renameat` / `fstatat`) and
+/// symlink-checked path confinement on non-Unix platforms (MF3-7).
+pub struct ConfinedDir {
+    #[cfg(unix)]
+    fd: std::os::fd::OwnedFd,
+    path: PathBuf,
+}
+
+impl ConfinedDir {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[cfg(unix)]
+    pub fn dev_ino(&self) -> io::Result<(u64, u64)> {
+        use std::os::fd::AsRawFd;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::fstat(self.fd.as_raw_fd(), &mut st) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((st.st_dev as u64, st.st_ino as u64))
+    }
+
+    /// Open an existing directory without following a symlink at the leaf (`O_NOFOLLOW | O_DIRECTORY`).
+    pub fn open_existing(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::FromRawFd;
+            let c_path = path_to_cstring(path)?;
+            let raw_fd = match retry_eintr(|| unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            }) {
+                Ok(fd) => fd,
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing symlink directory: {}", path.display()),
+                    ));
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
+                    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("refusing symlink directory: {}", path.display()),
+                        ));
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing non-directory: {}", path.display()),
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
+            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) };
+            Ok(Self {
+                fd,
+                path: path.to_path_buf(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing symlink directory: {}", path.display()),
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing non-directory: {}", path.display()),
+                ));
+            }
+            Ok(Self {
+                path: path.to_path_buf(),
+            })
+        }
+    }
+
+    pub fn open_existing_if_exists(path: &Path) -> io::Result<Option<Self>> {
+        match Self::open_existing(path) {
+            Ok(d) => Ok(Some(d)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Open or create a private `0700` directory, refusing any pre-existing symlink or
+    /// non-directory at `path` and setting permissions via `fchmod(fd, 0o700)` on Unix.
+    pub fn open_or_create_private(path: &Path) -> io::Result<Self> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing symlink destination: {}", path.display()),
+                ));
+            }
+            Ok(meta) if !meta.file_type().is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing non-directory destination: {}", path.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(path)?;
+            }
+            Err(e) => return Err(e),
+        }
+        let dir = Self::open_existing(path).map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("symlink") {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing symlink destination: {}", path.display()),
+                )
+            } else {
+                e
+            }
+        })?;
+        dir.fchmod_private()?;
+        Ok(dir)
+    }
+
+    pub fn fchmod_private(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            retry_eintr(|| unsafe { libc::fchmod(self.fd.as_raw_fd(), 0o700 as libc::mode_t) })?;
+        }
+        Ok(())
+    }
+
+    /// Open a direct child directory via `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
+    pub fn open_subdir(&self, name: &str) -> io::Result<Self> {
+        validate_single_segment(name)?;
+        let child_path = self.path.join(name);
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let c_name = seg_to_cstring(name)?;
+            let raw_fd = match retry_eintr(|| unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            }) {
+                Ok(fd) => fd,
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing symlink directory: {}", child_path.display()),
+                    ));
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
+                    if let Ok(Some(st)) = fstatat_no_follow(self.fd.as_raw_fd(), &c_name)
+                        && is_mode_symlink(st.st_mode)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("refusing symlink directory: {}", child_path.display()),
+                        ));
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing non-directory: {}", child_path.display()),
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
+            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) };
+            Ok(Self {
+                fd,
+                path: child_path,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Self::open_existing(&child_path)
+        }
+    }
+
+    pub fn open_subdir_if_exists(&self, name: &str) -> io::Result<Option<Self>> {
+        match self.open_subdir(name) {
+            Ok(d) => Ok(Some(d)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Create (via `mkdirat`) or open a direct child directory without following symlinks and
+    /// apply `0700` permissions via `fchmod` on the opened descriptor.
+    pub fn open_or_create_private_subdir(&self, name: &str) -> io::Result<Self> {
+        validate_single_segment(name)?;
+        let child_path = self.path.join(name);
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let c_name = seg_to_cstring(name)?;
+            match fstatat_no_follow(self.fd.as_raw_fd(), &c_name)? {
+                Some(st) if is_mode_symlink(st.st_mode) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing symlink destination: {}", child_path.display()),
+                    ));
+                }
+                Some(st) if !is_mode_dir(st.st_mode) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing non-directory destination: {}",
+                            child_path.display()
+                        ),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    if let Err(e) = retry_eintr(|| unsafe {
+                        libc::mkdirat(self.fd.as_raw_fd(), c_name.as_ptr(), 0o700 as libc::mode_t)
+                    }) && e.kind() != io::ErrorKind::AlreadyExists
+                    {
+                        return Err(e);
+                    }
+                }
+            }
+            let sub = self.open_subdir(name).map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("symlink") {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing symlink destination: {}", child_path.display()),
+                    )
+                } else {
+                    e
+                }
+            })?;
+            sub.fchmod_private()?;
+            Ok(sub)
+        }
+        #[cfg(not(unix))]
+        {
+            Self::open_or_create_private(&child_path)
+        }
+    }
+
+    /// Walk a relative path segment-by-segment under `self`, refusing symlinks, `..`, or roots.
+    pub fn open_rel_dir(&self, rel: &Path) -> io::Result<Self> {
+        let mut cur = self.try_clone()?;
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => {
+                    let seg_str = seg.to_str().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("non-UTF-8 path segment in {}", rel.display()),
+                        )
+                    })?;
+                    cur = cur.open_subdir(seg_str)?;
+                }
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing non-relative path segment in {}", rel.display()),
+                    ));
+                }
+            }
+        }
+        Ok(cur)
+    }
+
+    /// Walk or create a relative path segment-by-segment under `self` with `0700` permissions.
+    pub fn open_or_create_private_rel_dir(&self, rel: &Path) -> io::Result<Self> {
+        let mut cur = self.try_clone()?;
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => {
+                    let seg_str = seg.to_str().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("non-UTF-8 path segment in {}", rel.display()),
+                        )
+                    })?;
+                    cur = cur.open_or_create_private_subdir(seg_str)?;
+                }
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing non-relative path segment in {}", rel.display()),
+                    ));
+                }
+            }
+        }
+        Ok(cur)
+    }
+
+    pub fn try_clone(&self) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let dup_fd = retry_eintr(|| unsafe {
+                libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0)
+            })?;
+            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup_fd) };
+            Ok(Self {
+                fd,
+                path: self.path.clone(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                path: self.path.clone(),
+            })
+        }
+    }
+
+    /// Open a direct child regular file read-only via `openat(..., O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`.
+    pub fn open_readonly_file_if_exists(&self, name: &str) -> io::Result<Option<File>> {
+        validate_single_segment(name)?;
+        let child_path = self.path.join(name);
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let c_name = seg_to_cstring(name)?;
+            let raw_fd = match retry_eintr(|| unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            }) {
+                Ok(fd) => fd,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing symlink: {}", child_path.display()),
+                    ));
+                }
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EISDIR | libc::ENXIO | libc::EOPNOTSUPP)
+                    ) =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing non-regular file: {}", child_path.display()),
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
+            let file = unsafe { File::from_raw_fd(raw_fd) };
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing non-regular file: {}", child_path.display()),
+                ));
+            }
+            Ok(Some(file))
+        }
+        #[cfg(not(unix))]
+        {
+            match fs::symlink_metadata(&child_path) {
+                Ok(lm) if lm.file_type().is_symlink() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing symlink: {}", child_path.display()),
+                    ));
+                }
+                Ok(lm) if !lm.file_type().is_file() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing non-regular file: {}", child_path.display()),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            }
+            let file = match File::open(&child_path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing non-regular file: {}", child_path.display()),
+                ));
+            }
+            Ok(Some(file))
+        }
+    }
+
+    /// Read a direct child regular file (with optional byte bound) through `self`'s verified dirfd.
+    pub fn read_regular_file(
+        &self,
+        name: &str,
+        max_bytes: Option<u64>,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let Some(mut file) = self.open_readonly_file_if_exists(name)? else {
+            return Ok(None);
+        };
+        let mut buf = Vec::new();
+        if let Some(limit) = max_bytes {
+            let meta = file.metadata()?;
+            if meta.len() > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "file {} exceeds maximum size {} bytes",
+                        self.path.join(name).display(),
+                        limit
+                    ),
+                ));
+            }
+            file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+            if buf.len() as u64 > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "file {} exceeded maximum size {} bytes",
+                        self.path.join(name).display(),
+                        limit
+                    ),
+                ));
+            }
+        } else {
+            file.read_to_end(&mut buf)?;
+        }
+        Ok(Some(buf))
+    }
+
+    /// Atomically write a private `0600` regular file strictly inside `self`'s verified dirfd via
+    /// `openat(O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)` + `fchmod` + `fsync` +
+    /// `renameat`, refusing any pre-existing symlink or directory at `name`.
+    pub fn write_private_file_atomic(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        validate_single_segment(name)?;
+        let dst_path = self.path.join(name);
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let c_name = seg_to_cstring(name)?;
+
+            if let Some(st) = fstatat_no_follow(self.fd.as_raw_fd(), &c_name)? {
+                if is_mode_symlink(st.st_mode) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing symlink destination: {}", dst_path.display()),
+                    ));
+                }
+                if is_mode_dir(st.st_mode) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing directory destination: {}", dst_path.display()),
+                    ));
+                }
+            }
+
+            let pid = std::process::id();
+            let mut chosen_tmp: Option<(std::ffi::CString, File)> = None;
+            for _ in 0..32 {
+                let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let tmp_name = format!(".{name}.tmp.{pid}.{seq}");
+                let c_tmp = seg_to_cstring(&tmp_name)?;
+                match retry_eintr(|| unsafe {
+                    libc::openat(
+                        self.fd.as_raw_fd(),
+                        c_tmp.as_ptr(),
+                        libc::O_WRONLY
+                            | libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_NOFOLLOW
+                            | libc::O_CLOEXEC,
+                        0o600 as libc::c_uint,
+                    )
+                }) {
+                    Ok(raw_fd) => {
+                        let f = unsafe { File::from_raw_fd(raw_fd) };
+                        chosen_tmp = Some((c_tmp, f));
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            let (c_tmp, mut tmp_file) = chosen_tmp.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("failed to allocate unique temp file for {name}"),
+                )
+            })?;
+
+            let write_res = (|| -> io::Result<()> {
+                retry_eintr(|| unsafe {
+                    libc::fchmod(tmp_file.as_raw_fd(), 0o600 as libc::mode_t)
+                })?;
+                tmp_file.write_all(bytes)?;
+                tmp_file.sync_all()?;
+                Ok(())
+            })();
+            drop(tmp_file);
+            if let Err(e) = write_res {
+                unsafe {
+                    libc::unlinkat(self.fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                }
+                return Err(e);
+            }
+
+            if let Some(st) = fstatat_no_follow(self.fd.as_raw_fd(), &c_name)? {
+                if is_mode_symlink(st.st_mode) {
+                    unsafe {
+                        libc::unlinkat(self.fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing symlink destination: {}", dst_path.display()),
+                    ));
+                }
+                if is_mode_dir(st.st_mode) {
+                    unsafe {
+                        libc::unlinkat(self.fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing directory destination: {}", dst_path.display()),
+                    ));
+                }
+            }
+
+            if let Err(e) = retry_eintr(|| unsafe {
+                libc::renameat(
+                    self.fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    self.fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                )
+            }) {
+                unsafe {
+                    libc::unlinkat(self.fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                }
+                return Err(e);
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            match fs::symlink_metadata(&dst_path) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing symlink destination: {}", dst_path.display()),
+                    ));
+                }
+                Ok(m) if m.file_type().is_dir() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing directory destination: {}", dst_path.display()),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            let pid = std::process::id();
+            let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = self.path.join(format!(".{name}.tmp.{pid}.{seq}"));
+            let write_res = (|| -> io::Result<()> {
+                let mut f = create_private_file_exclusive(&tmp_path)?;
+                f.write_all(bytes)?;
+                f.sync_all()?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+            if let Err(e) = fs::rename(&tmp_path, &dst_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+            Ok(())
+        }
+    }
+
+    /// Open or create a private `0600` read-write regular file strictly inside `self`'s dirfd
+    /// without following symlinks (`O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC`).
+    pub fn open_private_rw(&self, name: &str) -> io::Result<File> {
+        validate_single_segment(name)?;
+        let child_path = self.path.join(name);
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let c_name = seg_to_cstring(name)?;
+            let raw_fd = match retry_eintr(|| unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            }) {
+                Ok(fd) => fd,
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing symlink: {}", child_path.display()),
+                    ));
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EISDIR) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing non-regular file: {}", child_path.display()),
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
+            let file = unsafe { File::from_raw_fd(raw_fd) };
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing non-regular file: {}", child_path.display()),
+                ));
+            }
+            let _ =
+                retry_eintr(|| unsafe { libc::fchmod(file.as_raw_fd(), 0o600 as libc::mode_t) });
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        {
+            match fs::symlink_metadata(&child_path) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing symlink: {}", child_path.display()),
+                    ));
+                }
+                Ok(m) if !m.file_type().is_file() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing non-regular file: {}", child_path.display()),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            open_private_rw(&child_path)
+        }
+    }
+
+    /// Unlink a direct child file inside `self` without following symlinks (no-op if missing).
+    pub fn unlink_file_if_exists(&self, name: &str) -> io::Result<()> {
+        validate_single_segment(name)?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let c_name = seg_to_cstring(name)?;
+            match retry_eintr(|| unsafe { libc::unlinkat(self.fd.as_raw_fd(), c_name.as_ptr(), 0) })
+            {
+                Ok(_) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match fs::remove_file(self.path.join(name)) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    /// Atomically rename entry `src_name` in `self` to `dst_name` in `dst_dir` via `renameat`.
+    pub fn rename_entry_to(
+        &self,
+        src_name: &str,
+        dst_dir: &ConfinedDir,
+        dst_name: &str,
+    ) -> io::Result<()> {
+        validate_single_segment(src_name)?;
+        validate_single_segment(dst_name)?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let c_src = seg_to_cstring(src_name)?;
+            let c_dst = seg_to_cstring(dst_name)?;
+            retry_eintr(|| unsafe {
+                libc::renameat(
+                    self.fd.as_raw_fd(),
+                    c_src.as_ptr(),
+                    dst_dir.fd.as_raw_fd(),
+                    c_dst.as_ptr(),
+                )
+            })?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            fs::rename(self.path.join(src_name), dst_dir.path.join(dst_name))
+        }
+    }
+
+    /// Enumerate direct child entry names via `fdopendir`/`readdir` on Unix (zero path re-resolution).
+    pub fn read_entry_names(&self) -> io::Result<Vec<OsString>> {
+        #[cfg(unix)]
+        {
+            use std::ffi::CStr;
+            use std::os::fd::AsRawFd;
+            use std::os::unix::ffi::OsStringExt;
+
+            struct DirGuard(*mut libc::DIR);
+            impl Drop for DirGuard {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        unsafe {
+                            libc::closedir(self.0);
+                        }
+                    }
+                }
+            }
+
+            let dup_fd = retry_eintr(|| unsafe {
+                libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0)
+            })?;
+            let dirp = unsafe { libc::fdopendir(dup_fd) };
+            if dirp.is_null() {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    libc::close(dup_fd);
+                }
+                return Err(err);
+            }
+            let guard = DirGuard(dirp);
+            unsafe {
+                libc::rewinddir(guard.0);
+            }
+            let mut out = Vec::new();
+            loop {
+                let entry = unsafe { libc::readdir(guard.0) };
+                if entry.is_null() {
+                    break;
+                }
+                let bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+                if bytes == b"." || bytes == b".." {
+                    continue;
+                }
+                out.push(OsString::from_vec(bytes.to_vec()));
+            }
+            Ok(out)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut out = Vec::new();
+            for entry in fs::read_dir(&self.path)? {
+                let entry = entry?;
+                out.push(entry.file_name());
+            }
+            Ok(out)
+        }
+    }
+
+    /// Verify a child entry's `symlink_metadata` is NOT a symlink (useful when callers also
+    /// inspect child directory entries).
+    pub fn is_child_non_symlink_dir(&self, name: &OsStr) -> bool {
+        let Some(name_str) = name.to_str() else {
+            return false;
+        };
+        if validate_single_segment(name_str).is_err() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let Ok(c_name) = seg_to_cstring(name_str) else {
+                return false;
+            };
+            matches!(
+                fstatat_no_follow(self.fd.as_raw_fd(), &c_name),
+                Ok(Some(st)) if is_mode_dir(st.st_mode) && !is_mode_symlink(st.st_mode)
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            fs::symlink_metadata(self.path.join(name_str))
+                .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+        }
+    }
+}
+
+pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    let _ = ConfinedDir::open_or_create_private(path)?;
     Ok(())
 }
 
 pub fn set_private_file_perms(path: &Path) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = OpenOptions::new();
+        opts.read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        if let Ok(file) = opts.open(path)
+            && file.metadata().is_ok_and(|m| m.is_file())
+        {
+            let _ =
+                retry_eintr(|| unsafe { libc::fchmod(file.as_raw_fd(), 0o600 as libc::mode_t) });
+        }
     }
     #[cfg(not(unix))]
     let _ = path;
 }
 
 /// Create/truncate a file directly with `0600` mode on Unix (eliminates `0644 -> 0600` TOCTOU window)
-/// and `O_NOFOLLOW` so symlinks at the final path component are never followed.
+/// and `O_NOFOLLOW | O_CLOEXEC` so symlinks at the final path component are never followed.
 pub fn create_private_file(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).write(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    opts.open(path)
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let _ = retry_eintr(|| unsafe { libc::fchmod(file.as_raw_fd(), 0o600 as libc::mode_t) });
+    }
+    Ok(file)
 }
 
-/// Create a brand-new file exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW` on Unix) with `0600` mode.
+/// Create a brand-new file exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` on Unix) with `0600` mode.
 pub fn create_private_file_exclusive(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    opts.open(path)
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let _ = retry_eintr(|| unsafe { libc::fchmod(file.as_raw_fd(), 0o600 as libc::mode_t) });
+    }
+    Ok(file)
 }
 
-/// Open/create a read-write file directly with `0600` mode without truncating.
+/// Open/create a read-write file directly with `0600` mode without truncating or following symlinks.
 pub fn open_private_rw(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    opts.open(path)
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let _ = retry_eintr(|| unsafe { libc::fchmod(file.as_raw_fd(), 0o600 as libc::mode_t) });
+    }
+    Ok(file)
 }
 
-/// Open/create an append-only file directly with `0600` mode (and Windows shared access).
+/// Open/create an append-only file directly with `0600` mode (and Windows shared access)
+/// without following symlinks at the final path component.
 pub fn open_private_append(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
     #[cfg(windows)]
     {
@@ -1773,5 +3249,239 @@ read_file_render = "bogus_render_mode"
             recovered.config.read_file_render,
             ReadFileRenderMode::Compact
         );
+    }
+
+    #[test]
+    fn sf3_1_load_with_snapshot_matches_fingerprints_and_tracks_privacy_policy_hash() {
+        let data = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join(".agents")).unwrap();
+
+        fs::write(
+            data.path().join("advisor.toml"),
+            "include_reasoning = true\nreview_interval = 3\nread_file_render = \"full\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "redact_path_globs = [\"vault/**\"]\nread_file_render = \"compact\"\n",
+        )
+        .unwrap();
+
+        let snap1 = load_with_snapshot(data.path(), Some(ws.path())).unwrap();
+        assert_eq!(snap1.config.review_interval, 3);
+        assert_eq!(snap1.config.read_file_render, ReadFileRenderMode::Compact);
+        assert!(snap1.config.redact_path_globs.contains(&"vault/**".into()));
+        assert_eq!(
+            fingerprint_config_files(data.path(), Some(ws.path())).unwrap(),
+            snap1.fingerprint
+        );
+        assert_eq!(
+            stat_config_files(data.path(), Some(ws.path())).unwrap(),
+            snap1.stat_fingerprint
+        );
+        assert_eq!(
+            snap1.privacy_policy_sha256,
+            compute_privacy_policy_sha256(&snap1.config)
+        );
+
+        // Changing non-privacy setting changes fingerprint, NOT privacy_policy_sha256
+        fs::write(
+            data.path().join("advisor.toml"),
+            "include_reasoning = true\nreview_interval = 5\nread_file_render = \"full\"\n",
+        )
+        .unwrap();
+        let snap2 = load_with_snapshot(data.path(), Some(ws.path())).unwrap();
+        assert_ne!(snap2.fingerprint, snap1.fingerprint);
+        assert_eq!(snap2.privacy_policy_sha256, snap1.privacy_policy_sha256);
+
+        // Adding a workspace redact glob changes BOTH fingerprint and privacy_policy_sha256
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "redact_path_globs = [\"vault/**\", \"secrets/**\"]\nread_file_render = \"compact\"\n",
+        )
+        .unwrap();
+        let snap3 = load_with_snapshot(data.path(), Some(ws.path())).unwrap();
+        assert_ne!(snap3.fingerprint, snap2.fingerprint);
+        assert_ne!(snap3.privacy_policy_sha256, snap2.privacy_policy_sha256);
+
+        // Tightening include_reasoning = false changes privacy_policy_sha256 even if ws tries true
+        fs::write(
+            data.path().join("advisor.toml"),
+            "include_reasoning = false\nreview_interval = 5\nread_file_render = \"full\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "include_reasoning = true\nredact_path_globs = [\"vault/**\", \"secrets/**\"]\nread_file_render = \"compact\"\n",
+        )
+        .unwrap();
+        let snap4 = load_with_snapshot(data.path(), Some(ws.path())).unwrap();
+        assert!(!snap4.config.include_reasoning);
+        assert_ne!(snap4.privacy_policy_sha256, snap3.privacy_policy_sha256);
+
+        // Changing read_file_render (compact -> locator) changes privacy_policy_sha256
+        fs::write(
+            ws.path().join(".agents/advisor.toml"),
+            "redact_path_globs = [\"vault/**\", \"secrets/**\"]\nread_file_render = \"locator\"\n",
+        )
+        .unwrap();
+        let snap5 = load_with_snapshot(data.path(), Some(ws.path())).unwrap();
+        assert_eq!(snap5.config.read_file_render, ReadFileRenderMode::Locator);
+        assert_ne!(snap5.privacy_policy_sha256, snap4.privacy_policy_sha256);
+
+        // Oversized config file (> MAX_CONFIG_FILE_BYTES) fails explicitly with TooLarge!
+        let oversized = vec![b'#'; (MAX_CONFIG_FILE_BYTES as usize) + 16];
+        fs::write(ws.path().join(".agents/advisor.toml"), &oversized).unwrap();
+        let err_big = load_with_snapshot(data.path(), Some(ws.path())).unwrap_err();
+        assert_eq!(err_big.kind, ConfigLoadErrorKind::TooLarge);
+        let fp_big = fingerprint_config_files(data.path(), Some(ws.path())).unwrap_err();
+        assert_eq!(fp_big.kind, ConfigLoadErrorKind::TooLarge);
+
+        // Invalid UTF-8 config file fails explicitly with InvalidUtf8!
+        fs::write(ws.path().join(".agents/advisor.toml"), [0xff, 0xfe, 0xfd]).unwrap();
+        assert_eq!(
+            load_with_snapshot(data.path(), Some(ws.path()))
+                .unwrap_err()
+                .kind,
+            ConfigLoadErrorKind::InvalidUtf8
+        );
+        assert_eq!(
+            fingerprint_config_files(data.path(), Some(ws.path()))
+                .unwrap_err()
+                .kind,
+            ConfigLoadErrorKind::InvalidUtf8
+        );
+
+        // Directory at advisor.toml fails explicitly with NonRegularFile!
+        fs::remove_file(ws.path().join(".agents/advisor.toml")).unwrap();
+        fs::create_dir(ws.path().join(".agents/advisor.toml")).unwrap();
+        assert_eq!(
+            load_with_snapshot(data.path(), Some(ws.path()))
+                .unwrap_err()
+                .kind,
+            ConfigLoadErrorKind::NonRegularFile
+        );
+        assert_eq!(
+            stat_config_files(data.path(), Some(ws.path()))
+                .unwrap_err()
+                .kind,
+            ConfigLoadErrorKind::NonRegularFile
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sf3_1_and_mf3_7_reject_symlinks_fifos_and_support_confined_dir_atomic_writes() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(ws.join(".agents")).unwrap();
+
+        // 1. Symlinked global advisor.toml must fail explicitly (NOT silently None!)
+        let target = tmp.path().join("real.toml");
+        fs::write(&target, "review_interval = 9\n").unwrap();
+        symlink(&target, data.join("advisor.toml")).unwrap();
+        let err_sym = load_with_snapshot(&data, Some(&ws)).unwrap_err();
+        assert_eq!(err_sym.kind, ConfigLoadErrorKind::Symlink);
+        assert_eq!(
+            fingerprint_config_files(&data, Some(&ws)).unwrap_err().kind,
+            ConfigLoadErrorKind::Symlink
+        );
+        assert_eq!(
+            stat_config_files(&data, Some(&ws)).unwrap_err().kind,
+            ConfigLoadErrorKind::Symlink
+        );
+        // Config::load degrades gracefully with a clear warning instead of following the symlink
+        let degraded = Config::load(&data, Some(&ws));
+        assert!(degraded.global_load_warning.is_some());
+        assert_eq!(
+            degraded.config.review_interval,
+            Config::default().review_interval
+        );
+        fs::remove_file(data.join("advisor.toml")).unwrap();
+
+        // 2. FIFO at workspace `.agents/advisor.toml` MUST be rejected immediately without blocking!
+        let fifo_path = ws.join(".agents/advisor.toml");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        let mk_rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(mk_rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+        let err_fifo = load_with_snapshot(&data, Some(&ws)).unwrap_err();
+        assert_eq!(err_fifo.kind, ConfigLoadErrorKind::NonRegularFile);
+        assert_eq!(
+            fingerprint_config_files(&data, Some(&ws)).unwrap_err().kind,
+            ConfigLoadErrorKind::NonRegularFile
+        );
+        assert_eq!(
+            stat_config_files(&data, Some(&ws)).unwrap_err().kind,
+            ConfigLoadErrorKind::NonRegularFile
+        );
+        // Config::load must also return immediately without blocking on FIFO
+        let _ = Config::load(&data, Some(&ws));
+        fs::remove_file(&fifo_path).unwrap();
+
+        // 3. Symlinked `.agents` directory in workspace must also be rejected!
+        let outside_agents = tmp.path().join("outside_agents");
+        fs::create_dir_all(&outside_agents).unwrap();
+        fs::write(outside_agents.join("advisor.toml"), "review_interval = 7\n").unwrap();
+        fs::remove_dir_all(ws.join(".agents")).unwrap();
+        symlink(&outside_agents, ws.join(".agents")).unwrap();
+        let err_agents_sym = load_with_snapshot(&data, Some(&ws)).unwrap_err();
+        assert_eq!(err_agents_sym.kind, ConfigLoadErrorKind::Symlink);
+
+        // 4. ConfinedDir primitives: dirfd atomic write (0600), fchmod (0700), symlink refusal
+        let root_path = tmp.path().join("confined_root");
+        let root = ConfinedDir::open_or_create_private(&root_path).unwrap();
+        assert_eq!(
+            fs::metadata(&root_path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let sub = root.open_or_create_private_subdir("sub").unwrap();
+        assert_eq!(
+            fs::metadata(root_path.join("sub"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        sub.write_private_file_atomic("secret.txt", b"hello-dirfd")
+            .unwrap();
+        assert_eq!(
+            fs::metadata(root_path.join("sub/secret.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            sub.read_regular_file("secret.txt", Some(1024))
+                .unwrap()
+                .unwrap(),
+            b"hello-dirfd"
+        );
+
+        // Symlink inside confined dir refused for read, write, and subdir open
+        let outside_file = tmp.path().join("outside_target.txt");
+        fs::write(&outside_file, "DO_NOT_TOUCH").unwrap();
+        symlink(&outside_file, root_path.join("sub/evil_link")).unwrap();
+        assert!(sub.read_regular_file("evil_link", None).is_err());
+        assert!(
+            sub.write_private_file_atomic("evil_link", b"overwrite")
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "DO_NOT_TOUCH");
+
+        let outside_dir = tmp.path().join("outside_dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        symlink(&outside_dir, root_path.join("evil_sub")).unwrap();
+        assert!(root.open_subdir("evil_sub").is_err());
+        assert!(root.open_or_create_private_subdir("evil_sub").is_err());
     }
 }

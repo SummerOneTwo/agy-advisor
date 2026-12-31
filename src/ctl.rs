@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::ffi::OsStr;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -11,8 +12,8 @@ use serde_json::Value;
 
 use crate::backend::{HostEnv, create_backend};
 use crate::config::{
-    Config, Severity, create_private_file, ensure_private_dir, open_private_rw, remove_toml_key,
-    resolve_data_dir, strip_windows_verbatim_prefix, upsert_toml_value,
+    Config, ConfinedDir, Severity, create_private_file, ensure_private_dir, open_private_rw,
+    remove_toml_key, resolve_data_dir, upsert_toml_value,
 };
 use crate::doctor::{collect_doctor_report, format_doctor_report};
 use crate::guard::AdvisorEmissionGuard;
@@ -20,13 +21,13 @@ use crate::hook::{ReconcileContext, reconcile_active_attempt};
 use crate::model;
 use crate::obs;
 use crate::outbox::{Outbox, SelectedNote, is_card_live_readonly};
-use crate::render;
 use crate::reviewer;
 use crate::safety;
 use crate::state::{
-    HealthStatus, ModelPref, ReviewerLockGuard, State, StateLockGuard, conversation_dir,
-    is_reviewer_running, load_state, now_ms, persist_state, safe_kill_proc_group, sanitize_conv_id,
-    sync_generation_file_if_stale, write_generation_file,
+    HealthStatus, MAX_SESSIONS_TO_CLEANUP_QUEUE, ModelPref, ReviewerLockGuard, SessionHandle,
+    State, StateLockGuard, conversation_dir, is_reviewer_running, load_state, now_ms,
+    persist_state, safe_kill_proc_group, sanitize_conv_id, sync_generation_file_if_stale,
+    write_generation_file,
 };
 use crate::transcript;
 use crate::{ConvTarget, CtlCommand};
@@ -41,48 +42,158 @@ struct ConvEntry {
     mtime_ms: u64,
 }
 
-fn list_all_conversations(data_dir: &Path) -> Vec<ConvEntry> {
+/// Bind a direct root subdirectory (`conversations`, `.gc-trash`, `diag`) strictly under
+/// canonical `data_dir` via a verified `ConfinedDir` handle (MF3-7):
+/// - Refuses symlinks or non-directories on `subdir`.
+/// - Asserts `canon_sub.starts_with(&canon_data_dir)` and `canon_sub.parent() == Some(&canon_data_dir)`.
+/// - Verifies Unix `(dev, ino)` identity between the opened dirfd and canonical path.
+fn open_confined_data_subdir(
+    data_dir: &Path,
+    subdir: &str,
+    create_if_missing: bool,
+) -> Result<Option<(PathBuf, PathBuf, ConfinedDir)>, String> {
+    let canon_data_dir = if create_if_missing {
+        if !data_dir.exists() {
+            ensure_private_dir(data_dir)
+                .map_err(|e| format!("create {}: {e}", data_dir.display()))?;
+        }
+        fs::canonicalize(data_dir)
+            .map_err(|e| format!("canonicalize {}: {e}", data_dir.display()))?
+    } else {
+        match fs::canonicalize(data_dir) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("canonicalize {}: {e}", data_dir.display())),
+        }
+    };
+
+    let data_fd = ConfinedDir::open_existing(&canon_data_dir)
+        .map_err(|e| format!("open {}: {e}", data_dir.display()))?;
+
+    let sub_fd = if create_if_missing {
+        data_fd
+            .open_or_create_private_subdir(subdir)
+            .map_err(|e| format!("open {}: {e}", data_dir.join(subdir).display()))?
+    } else {
+        match data_fd
+            .open_subdir_if_exists(subdir)
+            .map_err(|e| format!("open {}: {e}", data_dir.join(subdir).display()))?
+        {
+            Some(d) => d,
+            None => return Ok(None),
+        }
+    };
+
+    let sub_path = canon_data_dir.join(subdir);
+    let canon_sub = fs::canonicalize(&sub_path)
+        .map_err(|e| format!("canonicalize {}: {e}", sub_path.display()))?;
+    if !canon_sub.starts_with(&canon_data_dir)
+        || canon_sub.parent() != Some(canon_data_dir.as_path())
+    {
+        return Err(format!(
+            "refusing {subdir} root escaping canonical data directory: {}",
+            data_dir.join(subdir).display()
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (fd_dev, fd_ino) = sub_fd
+            .dev_ino()
+            .map_err(|e| format!("fstat {}: {e}", sub_path.display()))?;
+        let lmeta = fs::symlink_metadata(&canon_sub)
+            .map_err(|e| format!("stat {}: {e}", canon_sub.display()))?;
+        if lmeta.file_type().is_symlink()
+            || !lmeta.file_type().is_dir()
+            || lmeta.dev() != fd_dev
+            || lmeta.ino() != fd_ino
+        {
+            return Err(format!(
+                "refusing concurrently replaced or symlinked {subdir} root: {}",
+                data_dir.join(subdir).display()
+            ));
+        }
+    }
+
+    Ok(Some((canon_data_dir, canon_sub, sub_fd)))
+}
+
+fn list_all_conversations_checked(data_dir: &Path) -> Result<Vec<ConvEntry>, String> {
+    let Some((canon_data_dir, canon_root, convs_fd)) =
+        open_confined_data_subdir(data_dir, "conversations", false)?
+    else {
+        return Ok(Vec::new());
+    };
+    let names = convs_fd
+        .read_entry_names()
+        .map_err(|e| format!("read {}: {e}", data_dir.join("conversations").display()))?;
     let convs_root = data_dir.join("conversations");
-    let Ok(canon_root) = fs::canonicalize(&convs_root) else {
-        return Vec::new();
-    };
-    let Ok(entries) = fs::read_dir(&convs_root) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        if !entry
-            .file_type()
-            .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
-        {
+    for os_name in names {
+        if !convs_fd.is_child_non_symlink_dir(&os_name) {
             continue;
         }
-        let dir = entry.path();
-        if fs::canonicalize(&dir)
-            .ok()
-            .and_then(|c| c.parent().map(Path::to_path_buf))
-            .as_ref()
-            != Some(&canon_root)
-        {
-            continue;
-        }
-        let state_path = dir.join("state.json");
-        let Ok(Some(st)) = load_state(&dir) else {
+        let Some(name_str) = os_name.to_str() else {
             continue;
         };
-        let mtime_ms = fs::metadata(&state_path)
+        let Ok(conv_fd) = convs_fd.open_subdir(name_str) else {
+            continue;
+        };
+        let canon_child_path = canon_root.join(name_str);
+        let Ok(canon_dir) = fs::canonicalize(&canon_child_path) else {
+            continue;
+        };
+        if canon_dir.parent() != Some(canon_root.as_path())
+            || !canon_dir.starts_with(&canon_data_dir)
+        {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok((fd_dev, fd_ino)) = conv_fd.dev_ino() else {
+                continue;
+            };
+            let Ok(lmeta) = fs::symlink_metadata(&canon_dir) else {
+                continue;
+            };
+            if lmeta.file_type().is_symlink()
+                || !lmeta.file_type().is_dir()
+                || lmeta.dev() != fd_dev
+                || lmeta.ino() != fd_ino
+            {
+                continue;
+            }
+        }
+        let Ok(Some(state_file)) = conv_fd.open_readonly_file_if_exists("state.json") else {
+            continue;
+        };
+        let file_mtime_ms = state_file
+            .metadata()
             .ok()
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(st.updated_at_ms);
+            .map(|d| d.as_millis() as u64);
+        drop(state_file);
+
+        let Ok(Some(raw_bytes)) = conv_fd.read_regular_file("state.json", None) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(raw_bytes) else {
+            continue;
+        };
+        let Ok(mut st) = serde_json::from_str::<State>(&text) else {
+            continue;
+        };
+        st.migrate_legacy();
+
+        let dir = convs_root.join(name_str);
+        let mtime_ms = file_mtime_ms.unwrap_or(st.updated_at_ms);
         let conv_id = if !st.conv_id.is_empty() {
             st.conv_id.clone()
         } else {
-            dir.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown")
-                .to_string()
+            name_str.to_string()
         };
         out.push(ConvEntry {
             conv_id,
@@ -92,7 +203,7 @@ fn list_all_conversations(data_dir: &Path) -> Vec<ConvEntry> {
         });
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.mtime_ms));
-    out
+    Ok(out)
 }
 
 /// Resolve target conversation `(raw_conv_id, conv_dir)` from `--conv`, `ANTIGRAVITY_CONVERSATION_ID`,
@@ -104,10 +215,16 @@ fn resolve_conversation(data_dir: &Path, target: &ConvTarget) -> Result<(String,
             return Err("--conv cannot be empty".to_string());
         }
         let exact_dir = conversation_dir(data_dir, p);
-        if exact_dir.join("state.json").exists() {
+        if let Some((_, _, convs_fd)) = open_confined_data_subdir(data_dir, "conversations", false)?
+            && let Some(exact_name) = exact_dir.file_name().and_then(OsStr::to_str)
+            && let Ok(Some(conv_fd)) = convs_fd.open_subdir_if_exists(exact_name)
+            && conv_fd
+                .open_readonly_file_if_exists("state.json")
+                .is_ok_and(|f| f.is_some())
+        {
             return Ok((p.to_string(), exact_dir));
         }
-        let all = list_all_conversations(data_dir);
+        let all = list_all_conversations_checked(data_dir)?;
         let matches: Vec<&ConvEntry> = all
             .iter()
             .filter(|c| {
@@ -140,7 +257,7 @@ fn resolve_conversation(data_dir: &Path, target: &ConvTarget) -> Result<(String,
     }
 
     if target.latest {
-        let all = list_all_conversations(data_dir);
+        let all = list_all_conversations_checked(data_dir)?;
         if let Some(first) = all.into_iter().next() {
             return Ok((first.conv_id, first.dir));
         }
@@ -252,7 +369,7 @@ fn collect_live_queued_readonly(
 }
 
 fn cmd_list(data_dir: &Path, limit: usize) -> Result<(), String> {
-    let all = list_all_conversations(data_dir);
+    let all = list_all_conversations_checked(data_dir)?;
     if all.is_empty() {
         println!(
             "No advisor conversations recorded under {}.",
@@ -327,6 +444,7 @@ enum EnableAttemptOutcome {
     Enabled {
         ws: PathBuf,
         has_cleanups: bool,
+        evicted_cleanups: Vec<(SessionHandle, u32)>,
     },
     Retry {
         tr_path_hint: String,
@@ -334,6 +452,23 @@ enum EnableAttemptOutcome {
         user_hash_hint: String,
         reason: &'static str,
     },
+}
+
+/// Log session handles evicted at `MAX_SESSIONS_TO_CLEANUP_QUEUE` while holding `reviewer.lock`
+/// (SF3-8: never silently discard evicted handles).
+fn log_evicted_session_cleanups(conv_dir: &Path, evicted: &[(SessionHandle, u32)]) {
+    for (dropped, attempts) in evicted {
+        obs::log_reviewer(
+            conv_dir,
+            "session_cleanup",
+            "evicted_queue_cap",
+            serde_json::json!({
+                "backend": dropped.backend,
+                "attempts": attempts,
+                "queue_cap": MAX_SESSIONS_TO_CLEANUP_QUEUE,
+            }),
+        );
+    }
 }
 
 /// Enable advisor for `conv_id` while guaranteeing `prescan_tail_seed` NEVER executes under
@@ -486,33 +621,43 @@ where
 
             // Enqueue any pre-existing backend session for deferred cleanup, bump session_epoch,
             // force fresh context digest, and preserve valid ConfirmedDelivered guard entries!
-            if let Some(old) = st.backend_session.take() {
-                st.enqueue_session_cleanup(old);
-            }
+            let evicted_cleanups = if let Some(old) = st.backend_session.take() {
+                st.enqueue_session_cleanup_returning_evicted(old)
+            } else {
+                Vec::new()
+            };
             st.session_epoch = st.session_epoch.saturating_add(1);
             st.enabled_override = Some(true);
             st.needs_context_digest = true;
             let has_cleanups = !st.sessions_to_cleanup.is_empty();
             persist_state(conv_dir, &mut st)?;
-            Ok(EnableAttemptOutcome::Enabled { ws, has_cleanups })
+            Ok(EnableAttemptOutcome::Enabled {
+                ws,
+                has_cleanups,
+                evicted_cleanups,
+            })
         })();
 
-        // SF-R7: drain pending session cleanups strictly WHILE STILL HOLDING `reviewer.lock`
-        // (after `state.lock` was dropped, and BEFORE handing off to any newly spawned reviewer)
-        // so `ctl on` and a handed-off reviewer can NEVER concurrently drain/double-count the
-        // same cleanup handles or race on `reviewer.jsonl`!
+        // SF-R7 / SF3-8: log cap evictions and drain pending session cleanups strictly WHILE STILL
+        // HOLDING `reviewer.lock` (after `state.lock` was dropped, and BEFORE handing off to any
+        // newly spawned reviewer) so `ctl on` and a handed-off reviewer can NEVER concurrently
+        // drain/double-count the same cleanup handles or race on `reviewer.jsonl`!
         if let Ok(EnableAttemptOutcome::Enabled {
             ref ws,
-            has_cleanups: true,
+            has_cleanups,
+            ref evicted_cleanups,
         }) = attempt_res
         {
-            let loaded = Config::load(data_dir, Some(ws));
-            let host_env = HostEnv {
-                data_dir: data_dir.to_path_buf(),
-                workspace_root: ws.clone(),
-                cfg: loaded.config,
-            };
-            reviewer::drain_session_cleanup_queue(conv_dir, &host_env);
+            log_evicted_session_cleanups(conv_dir, evicted_cleanups);
+            if has_cleanups {
+                let loaded = Config::load(data_dir, Some(ws));
+                let host_env = HostEnv {
+                    data_dir: data_dir.to_path_buf(),
+                    workspace_root: ws.clone(),
+                    cfg: loaded.config,
+                };
+                reviewer::drain_session_cleanup_queue(conv_dir, &host_env);
+            }
         }
 
         let _ = reviewer::release_reviewer_lock_and_handoff(
@@ -1332,325 +1477,23 @@ fn cmd_dump(
     Ok(())
 }
 
-fn verify_confined_dir(
-    dir: &Path,
-    canon_root: &Path,
-    label: &str,
-) -> Result<Option<PathBuf>, String> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(format!(
-                    "refusing symlink or non-directory {label} in diagnostic export: {}",
-                    dir.display()
-                ));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("stat {}: {e}", dir.display())),
-    }
-    let canon =
-        fs::canonicalize(dir).map_err(|e| format!("canonicalize {}: {e}", dir.display()))?;
-    if !canon.starts_with(canon_root) {
-        return Err(format!(
-            "refusing {label} escaping root in diagnostic export: {}",
-            dir.display()
-        ));
-    }
-    Ok(Some(canon))
-}
-
-fn verify_confined_regular_file(src: &Path, canon_root: &Path) -> Result<bool, String> {
-    match fs::symlink_metadata(src) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "refusing symlink in diagnostic export: {}",
-                    src.display()
-                ));
-            }
-            if !meta.file_type().is_file() {
-                return Err(format!(
-                    "refusing non-regular file in diagnostic export: {}",
-                    src.display()
-                ));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("stat {}: {e}", src.display())),
-    }
-    let canon =
-        fs::canonicalize(src).map_err(|e| format!("canonicalize {}: {e}", src.display()))?;
-    if !canon.starts_with(canon_root) {
-        return Err(format!(
-            "refusing file escaping root in diagnostic export: {}",
-            src.display()
-        ));
-    }
-    Ok(true)
-}
-
-fn refuse_symlink_dst(dst: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(dst) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
-            "refusing symlink destination in diagnostic export: {}",
-            dst.display()
-        )),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("stat {}: {e}", dst.display())),
-    }
-}
-
-/// Safely create or validate an output subdirectory under `canon_out_dir`, refusing any
-/// pre-existing symlink or non-directory BEFORE `ensure_private_dir` touches permissions (MF-R6).
-fn ensure_confined_dst_dir(dir: &Path, canon_out_dir: &Path) -> Result<PathBuf, String> {
-    refuse_symlink_dst(dir)?;
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if !meta.file_type().is_dir() => {
-            return Err(format!(
-                "refusing non-directory destination in diagnostic export: {}",
-                dir.display()
-            ));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("stat {}: {e}", dir.display())),
-    }
-    ensure_private_dir(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let meta = fs::symlink_metadata(dir).map_err(|e| format!("stat {}: {e}", dir.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(format!(
-            "refusing symlink or non-directory destination in diagnostic export: {}",
-            dir.display()
-        ));
-    }
-    let canon =
-        fs::canonicalize(dir).map_err(|e| format!("canonicalize {}: {e}", dir.display()))?;
-    if !canon.starts_with(canon_out_dir) {
-        return Err(format!(
-            "refusing destination escaping output root in diagnostic export: {}",
-            dir.display()
-        ));
-    }
-    Ok(canon)
-}
-
-/// Open and read a regular file strictly confined under `canon_root` without check-then-open
-/// TOCTOU (MF-R6): on Unix opens with `O_NOFOLLOW | O_NONBLOCK`, verifies `file.metadata()` is a
-/// regular file matching the confined path's `(dev, ino)`, and reads from the verified handle.
-fn read_confined_regular_file(src: &Path, canon_root: &Path) -> Result<Option<Vec<u8>>, String> {
-    if !verify_confined_regular_file(src, canon_root)? {
-        return Ok(None);
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-
-    let mut file = match opts.open(src) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(format!(
-                "refusing symlink in diagnostic export: {}",
-                src.display()
-            ));
-        }
-        #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(libc::EISDIR) => {
-            return Err(format!(
-                "refusing non-regular file in diagnostic export: {}",
-                src.display()
-            ));
-        }
-        Err(e) => return Err(format!("open {}: {e}", src.display())),
-    };
-
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("stat {}: {e}", src.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "refusing non-regular file in diagnostic export: {}",
-            src.display()
-        ));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let lmeta =
-            fs::symlink_metadata(src).map_err(|e| format!("stat {}: {e}", src.display()))?;
-        if lmeta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing symlink in diagnostic export: {}",
-                src.display()
-            ));
-        }
-        if !lmeta.file_type().is_file() || lmeta.dev() != meta.dev() || lmeta.ino() != meta.ino() {
-            return Err(format!(
-                "refusing concurrently replaced file in diagnostic export: {}",
-                src.display()
-            ));
-        }
-        let canon =
-            fs::canonicalize(src).map_err(|e| format!("canonicalize {}: {e}", src.display()))?;
-        if !canon.starts_with(canon_root) {
-            return Err(format!(
-                "refusing file escaping root in diagnostic export: {}",
-                src.display()
-            ));
-        }
-    }
-
-    let mut raw_bytes = Vec::new();
-    file.read_to_end(&mut raw_bytes)
-        .map_err(|e| format!("read {}: {e}", src.display()))?;
-    Ok(Some(raw_bytes))
-}
-
-fn copy_scrubbed(src: &Path, dst: &Path, canon_root: &Path) -> Result<(), String> {
-    let Some(raw_bytes) = read_confined_regular_file(src, canon_root)? else {
+fn copy_scrubbed_in_dirfds(
+    src_dir: &ConfinedDir,
+    src_name: &str,
+    dst_dir: &ConfinedDir,
+    dst_name: &str,
+) -> Result<(), String> {
+    let Some(raw_bytes) = src_dir
+        .read_regular_file(src_name, None)
+        .map_err(|e| format!("diagnostic export read {src_name}: {e}"))?
+    else {
         return Ok(());
     };
-    refuse_symlink_dst(dst)?;
     let raw = String::from_utf8_lossy(&raw_bytes);
     let scrubbed = safety::scrub(&raw);
-    let mut f = create_private_file(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
-    f.write_all(scrubbed.as_bytes())
-        .map_err(|e| format!("write {}: {e}", dst.display()))?;
-    Ok(())
-}
-
-fn lexically_normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-fn check_rel_against_globs(path: &Path, root: &Path, redact_globset: &GlobSet) -> bool {
-    if let Ok(rel) = path.strip_prefix(root) {
-        let rel_str = rel.to_string_lossy();
-        if !rel_str.is_empty() && safety::is_sensitive_path(&rel_str, redact_globset) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Workspace-relative, lexical, canonical, and symlink-aware sensitive-path check for `ctl diag`
-/// structured state scrubbing (SF-R5).
-fn is_sensitive_path_in_workspace(
-    raw: &str,
-    workspace_root: Option<&Path>,
-    redact_globset: &GlobSet,
-) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if render::is_sensitive_candidate_path(trimmed, workspace_root, redact_globset) {
-        return true;
-    }
-    let Some(ws) = workspace_root else {
-        return false;
-    };
-    let clean_ws = strip_windows_verbatim_prefix(ws);
-    let lex_ws = lexically_normalize_path(&clean_ws);
-    let canon_ws = fs::canonicalize(ws)
-        .ok()
-        .map(|p| strip_windows_verbatim_prefix(&p));
-
-    #[cfg(not(windows))]
-    let cand = {
-        let norm = trimmed.replace('\\', "/");
-        if Path::new(&norm).is_absolute() {
-            PathBuf::from(norm)
-        } else {
-            ws.join(norm)
-        }
-    };
-    #[cfg(windows)]
-    let cand = {
-        let p = PathBuf::from(trimmed);
-        if p.is_absolute() { p } else { ws.join(p) }
-    };
-
-    if check_rel_against_globs(&cand, &clean_ws, redact_globset) {
-        return true;
-    }
-    let lex_cand = lexically_normalize_path(&strip_windows_verbatim_prefix(&cand));
-    if check_rel_against_globs(&lex_cand, &lex_ws, redact_globset) {
-        return true;
-    }
-
-    if let Some(ref cws) = canon_ws {
-        if check_rel_against_globs(&cand, cws, redact_globset)
-            || check_rel_against_globs(&lex_cand, cws, redact_globset)
-        {
-            return true;
-        }
-        if let Ok(canon) = fs::canonicalize(&cand) {
-            let clean = strip_windows_verbatim_prefix(&canon);
-            if check_rel_against_globs(&clean, cws, redact_globset)
-                || check_rel_against_globs(&clean, &clean_ws, redact_globset)
-            {
-                return true;
-            }
-        } else if let Some(parent) = cand.parent()
-            && let Some(fname) = cand.file_name()
-            && let Ok(canon_parent) = fs::canonicalize(parent)
-        {
-            let joined = strip_windows_verbatim_prefix(&canon_parent).join(fname);
-            if check_rel_against_globs(&joined, cws, redact_globset)
-                || check_rel_against_globs(&joined, &clean_ws, redact_globset)
-            {
-                return true;
-            }
-        }
-    }
-
-    // Inspect symlink target hops (including dangling symlinks) relative to workspace_root too.
-    let mut cur = cand;
-    for _ in 0..8 {
-        match fs::read_link(&cur) {
-            Ok(target) => {
-                let next = if target.is_absolute() {
-                    target
-                } else {
-                    cur.parent().map(|p| p.join(&target)).unwrap_or(target)
-                };
-                let lex_next = lexically_normalize_path(&strip_windows_verbatim_prefix(&next));
-                if check_rel_against_globs(&lex_next, &lex_ws, redact_globset)
-                    || canon_ws
-                        .as_deref()
-                        .is_some_and(|cws| check_rel_against_globs(&lex_next, cws, redact_globset))
-                {
-                    return true;
-                }
-                cur = next;
-            }
-            Err(_) => break,
-        }
-    }
-
-    false
+    dst_dir
+        .write_private_file_atomic(dst_name, scrubbed.as_bytes())
+        .map_err(|e| format!("diagnostic export write {dst_name}: {e}"))
 }
 
 fn text_matches_sensitive_path(
@@ -1662,7 +1505,7 @@ fn text_matches_sensitive_path(
     if trimmed.is_empty() {
         return false;
     }
-    if is_sensitive_path_in_workspace(trimmed, workspace_root, redact_globset) {
+    if safety::is_sensitive_path_in_workspace(trimmed, workspace_root, redact_globset) {
         return true;
     }
     for raw_tok in trimmed.split(|c: char| {
@@ -1676,24 +1519,43 @@ fn text_matches_sensitive_path(
         if tok.is_empty() {
             continue;
         }
-        if is_sensitive_path_in_workspace(tok, workspace_root, redact_globset) {
+        if safety::is_sensitive_path_in_workspace(tok, workspace_root, redact_globset) {
             return true;
         }
         let no_ellipsis = tok.trim_end_matches("...");
         if no_ellipsis != tok
             && !no_ellipsis.is_empty()
-            && is_sensitive_path_in_workspace(no_ellipsis, workspace_root, redact_globset)
+            && safety::is_sensitive_path_in_workspace(no_ellipsis, workspace_root, redact_globset)
         {
             return true;
         }
         if let Some((_, rhs)) = tok.split_once('=')
             && !rhs.is_empty()
-            && is_sensitive_path_in_workspace(rhs, workspace_root, redact_globset)
+            && safety::is_sensitive_path_in_workspace(rhs, workspace_root, redact_globset)
         {
             return true;
         }
     }
     false
+}
+
+fn is_path_bearing_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "view_file"
+            | "write_file"
+            | "edit_file"
+            | "apply_patch"
+            | "multi_replace_file_content"
+            | "replace_file_content"
+            | "write_to_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "find_by_name"
+            | "grep_search"
+            | "list_dir"
+    )
 }
 
 fn scrub_json_strings_recursive(val: &mut Value) {
@@ -1715,12 +1577,14 @@ fn scrub_json_strings_recursive(val: &mut Value) {
     }
 }
 
-/// Structurally re-scrub an exported `state.json` (SF11 / SF-R5) against the current effective
-/// `redact_path_globs`: extracts `workspace_root` for workspace-relative + canonical/symlink-aware
-/// checks, conservatively redacts truncated (`display_path_truncated` or legacy `"..."`) `ToolRef`
-/// entries whose full path cannot be verified against new policies, clears all path/exemption
-/// fields (`display_path`, `display_path_truncated`, `line_range`, `is_masking_exempt`), drops
-/// sensitive/truncated `turn_modified_paths`, and scrubs secrets from all JSON strings.
+/// Structurally re-scrub an exported `state.json` (SF11 / SF-R5 / SF3-9) against the current
+/// effective `redact_path_globs`: extracts `workspace_root` for unified workspace-relative +
+/// canonical/symlink-aware checks (`safety::is_sensitive_path_in_workspace`), conservatively
+/// redacts truncated (`display_path_truncated` or legacy `"..."`) AND legacy no-`display_path`
+/// `ToolRef` entries whose unflagged 80 B `summary` cannot be verified safe, clears all
+/// path/exemption fields (`display_path`, `display_path_truncated`, `line_range`,
+/// `is_masking_exempt`), drops sensitive/truncated `turn_modified_paths`, and scrubs secrets
+/// from all JSON strings.
 fn scrub_state_json_for_diag(raw: &str, redact_globset: &GlobSet) -> String {
     let Ok(mut root) = serde_json::from_str::<Value>(raw) else {
         return safety::scrub(raw);
@@ -1742,11 +1606,17 @@ fn scrub_state_json_for_diag(raw: &str, redact_globset: &GlobSet) -> String {
                 let Some(tr) = tr_val.as_object_mut() else {
                     continue;
                 };
+                let tool_name = tr.get("name").and_then(Value::as_str).unwrap_or("");
                 let existing_sensitive = tr
                     .get("is_sensitive")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let display_path_opt = tr.get("display_path").and_then(Value::as_str);
+                let display_path_opt = tr
+                    .get("display_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let summary_opt = tr.get("summary").and_then(Value::as_str);
                 let dp_truncated = tr
                     .get("display_path_truncated")
                     .and_then(Value::as_bool)
@@ -1754,11 +1624,19 @@ fn scrub_state_json_for_diag(raw: &str, redact_globset: &GlobSet) -> String {
                     || display_path_opt.is_some_and(|s| s.ends_with("..."));
                 let dp_sensitive = display_path_opt
                     .is_some_and(|s| text_matches_sensitive_path(s, ws_ref, redact_globset));
-                let sum_sensitive = tr
-                    .get("summary")
-                    .and_then(Value::as_str)
+                let sum_sensitive = summary_opt
                     .is_some_and(|s| text_matches_sensitive_path(s, ws_ref, redact_globset));
-                if existing_sensitive || dp_sensitive || sum_sensitive || dp_truncated {
+                let sum_truncated =
+                    !redact_globset.is_empty() && summary_opt.is_some_and(|s| s.ends_with("..."));
+                let legacy_missing_display_path = display_path_opt.is_none()
+                    && (is_path_bearing_tool(tool_name) || !redact_globset.is_empty());
+                if existing_sensitive
+                    || dp_sensitive
+                    || sum_sensitive
+                    || dp_truncated
+                    || sum_truncated
+                    || legacy_missing_display_path
+                {
                     tr.insert("is_sensitive".into(), Value::Bool(true));
                     tr.insert(
                         "summary".into(),
@@ -1787,36 +1665,20 @@ fn scrub_state_json_for_diag(raw: &str, redact_globset: &GlobSet) -> String {
     safety::scrub(&serialized)
 }
 
-fn copy_scrubbed_state_json(
-    src: &Path,
-    dst: &Path,
-    canon_root: &Path,
-    redact_globset: &GlobSet,
-) -> Result<(), String> {
-    let Some(raw_bytes) = read_confined_regular_file(src, canon_root)? else {
-        return Ok(());
-    };
-    refuse_symlink_dst(dst)?;
-    let raw = String::from_utf8_lossy(&raw_bytes);
-    let scrubbed = scrub_state_json_for_diag(&raw, redact_globset);
-    let mut f = create_private_file(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
-    f.write_all(scrubbed.as_bytes())
-        .map_err(|e| format!("write {}: {e}", dst.display()))?;
-    Ok(())
-}
-
 /// Filter `global-error.jsonl` to entries with no `conv_id` or matching `conv_id` /
-/// `sanitize_conv_id(conv_id)`, capped to the last 200 entries and scrubbed for secrets.
-fn copy_filtered_global_errors(
-    src: &Path,
-    dst: &Path,
+/// `sanitize_conv_id(conv_id)`, capped to the last 200 entries and scrubbed for secrets,
+/// reading and writing strictly through verified dirfds.
+fn copy_filtered_global_errors_in_dirfds(
+    data_dir_fd: &ConfinedDir,
+    out_fd: &ConfinedDir,
     conv_id: &str,
-    canon_data_dir: &Path,
 ) -> Result<(), String> {
-    let Some(raw_bytes) = read_confined_regular_file(src, canon_data_dir)? else {
+    let Some(raw_bytes) = data_dir_fd
+        .read_regular_file("global-error.jsonl", None)
+        .map_err(|e| format!("diagnostic export read global-error.jsonl: {e}"))?
+    else {
         return Ok(());
     };
-    refuse_symlink_dst(dst)?;
     let raw = String::from_utf8_lossy(&raw_bytes);
     let sanitized = sanitize_conv_id(conv_id);
     let mut kept = Vec::new();
@@ -1842,60 +1704,214 @@ fn copy_filtered_global_errors(
         out.push_str(line);
         out.push('\n');
     }
-    let mut f = create_private_file(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
-    f.write_all(out.as_bytes())
-        .map_err(|e| format!("write {}: {e}", dst.display()))?;
+    out_fd
+        .write_private_file_atomic("global-error.jsonl", out.as_bytes())
+        .map_err(|e| format!("diagnostic export write global-error.jsonl: {e}"))
+}
+
+fn project_canonical_path_before_create(path: &Path) -> Result<PathBuf, String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|e| format!("resolve current dir: {e}"))?
+            .join(path)
+    };
+    let lex = safety::lexical_normalize_path(&abs);
+    let mut tail = Vec::new();
+    let mut cur = lex.as_path();
+    loop {
+        match fs::symlink_metadata(cur) {
+            Ok(_) => {
+                let mut base = fs::canonicalize(cur)
+                    .map_err(|e| format!("canonicalize {}: {e}", cur.display()))?;
+                for seg in tail.into_iter().rev() {
+                    base.push(seg);
+                }
+                return Ok(base);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cur.file_name() else {
+                    return Ok(lex);
+                };
+                tail.push(name.to_os_string());
+                match cur.parent() {
+                    Some(parent) => cur = parent,
+                    None => return Ok(lex),
+                }
+            }
+            Err(e) => return Err(format!("stat {}: {e}", cur.display())),
+        }
+    }
+}
+
+fn refuse_diag_out_dir_overlap(
+    out_path_display: &Path,
+    candidate_canon: &Path,
+    canon_conv_dir: &Path,
+    canon_convs: &Path,
+) -> Result<(), String> {
+    let overlaps_conv = candidate_canon == canon_conv_dir
+        || candidate_canon.starts_with(canon_conv_dir)
+        || canon_conv_dir.starts_with(candidate_canon);
+    let overlaps_convs = candidate_canon == canon_convs
+        || candidate_canon.starts_with(canon_convs)
+        || canon_convs.starts_with(candidate_canon);
+    if overlaps_conv || overlaps_convs {
+        return Err(format!(
+            "refusing diagnostic output directory overlapping conversation storage: {}",
+            out_path_display.display()
+        ));
+    }
     Ok(())
 }
 
-fn cmd_diag(data_dir: &Path, target: &ConvTarget, out_opt: Option<PathBuf>) -> Result<(), String> {
+fn cmd_diag_with_after_state_read<F>(
+    data_dir: &Path,
+    target: &ConvTarget,
+    out_opt: Option<PathBuf>,
+    after_state_read: F,
+) -> Result<PathBuf, String>
+where
+    F: FnOnce(&Path),
+{
     let (conv_id, conv_dir) = resolve_conversation(data_dir, target)?;
 
-    // SF11: verify conversation directory & state.json confinement and reject symlinks/non-files
-    // BEFORE reading any file during diagnostic export (Invariant 4).
-    let canon_data_dir = fs::canonicalize(data_dir)
-        .map_err(|e| format!("canonicalize {}: {e}", data_dir.display()))?;
-    let canon_conv_dir = verify_confined_dir(&conv_dir, &canon_data_dir, "conversation directory")?
+    // MF3-7: bind `conversations` strictly under canonical `data_dir` and walk to `conv_dir`
+    // through verified non-symlink dirfds BEFORE reading any file during diagnostic export.
+    let Some((canon_data_dir, canon_convs, convs_fd)) =
+        open_confined_data_subdir(data_dir, "conversations", false)?
+    else {
+        return Err(format!(
+            "conversation directory does not exist: {}",
+            conv_dir.display()
+        ));
+    };
+    let data_dir_fd = ConfinedDir::open_existing(&canon_data_dir)
+        .map_err(|e| format!("open {}: {e}", data_dir.display()))?;
+    let conv_dirname = conv_dir
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| format!("invalid conversation directory: {}", conv_dir.display()))?;
+    if conv_dir != data_dir.join("conversations").join(conv_dirname) {
+        return Err(format!(
+            "refusing conversation directory outside conversations root: {}",
+            conv_dir.display()
+        ));
+    }
+    let conv_fd = convs_fd
+        .open_subdir_if_exists(conv_dirname)
+        .map_err(|e| format!("open conversation directory {}: {e}", conv_dir.display()))?
         .ok_or_else(|| {
             format!(
                 "conversation directory does not exist: {}",
                 conv_dir.display()
             )
         })?;
-    let state_bytes_opt =
-        read_confined_regular_file(&conv_dir.join("state.json"), &canon_conv_dir)?;
-
-    let out_dir = match out_opt {
-        Some(p) => p,
-        None => {
-            let diag_root = data_dir.join("diag");
-            refuse_symlink_dst(&diag_root)?;
-            diag_root.join(format!("diag-{}-{}", sanitize_conv_id(&conv_id), now_ms()))
-        }
-    };
-    refuse_symlink_dst(&out_dir)?;
-    match fs::symlink_metadata(&out_dir) {
-        Ok(meta) if !meta.file_type().is_dir() => {
-            return Err(format!(
-                "refusing non-directory destination in diagnostic export: {}",
-                out_dir.display()
-            ));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("stat {}: {e}", out_dir.display())),
-    }
-    ensure_private_dir(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
-    let out_meta =
-        fs::symlink_metadata(&out_dir).map_err(|e| format!("stat {}: {e}", out_dir.display()))?;
-    if out_meta.file_type().is_symlink() || !out_meta.file_type().is_dir() {
+    let canon_conv_dir = fs::canonicalize(&conv_dir)
+        .map_err(|e| format!("canonicalize {}: {e}", conv_dir.display()))?;
+    if canon_conv_dir.parent() != Some(canon_convs.as_path())
+        || !canon_conv_dir.starts_with(&canon_data_dir)
+    {
         return Err(format!(
-            "refusing symlink or non-directory destination in diagnostic export: {}",
-            out_dir.display()
+            "refusing conversation directory escaping root in diagnostic export: {}",
+            conv_dir.display()
         ));
     }
-    let canon_out_dir = fs::canonicalize(&out_dir)
-        .map_err(|e| format!("canonicalize {}: {e}", out_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (fd_dev, fd_ino) = conv_fd
+            .dev_ino()
+            .map_err(|e| format!("fstat {}: {e}", conv_dir.display()))?;
+        let lmeta = fs::symlink_metadata(&canon_conv_dir)
+            .map_err(|e| format!("stat {}: {e}", canon_conv_dir.display()))?;
+        if lmeta.file_type().is_symlink()
+            || !lmeta.file_type().is_dir()
+            || lmeta.dev() != fd_dev
+            || lmeta.ino() != fd_ino
+        {
+            return Err(format!(
+                "refusing concurrently replaced conversation directory in diagnostic export: {}",
+                conv_dir.display()
+            ));
+        }
+    }
+
+    // SF3-9: read `state.json` EXACTLY ONCE via confined FD-verified read and reuse those exact
+    // bytes for BOTH `workspace_root` / config discovery AND exported `state.json` scrubbing.
+    let state_bytes_opt = conv_fd
+        .read_regular_file("state.json", None)
+        .map_err(|e| format!("diagnostic export read state.json: {e}"))?;
+    after_state_read(&conv_dir);
+
+    // MF3-7: open/verify `out_dir` dirfd, refusing symlink roots and overlaps with conversation data.
+    let (out_dir, canon_out_dir, out_fd) = match out_opt {
+        Some(p) => {
+            match fs::symlink_metadata(&p) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!(
+                        "refusing symlink destination in diagnostic export: {}",
+                        p.display()
+                    ));
+                }
+                Ok(meta) if !meta.file_type().is_dir() => {
+                    return Err(format!(
+                        "refusing non-directory destination in diagnostic export: {}",
+                        p.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("stat {}: {e}", p.display())),
+            }
+            let projected = project_canonical_path_before_create(&p)?;
+            refuse_diag_out_dir_overlap(&p, &projected, &canon_conv_dir, &canon_convs)?;
+
+            let fd = ConfinedDir::open_or_create_private(&p)
+                .map_err(|e| format!("diagnostic export destination {}: {e}", p.display()))?;
+            let canon_out =
+                fs::canonicalize(&p).map_err(|e| format!("canonicalize {}: {e}", p.display()))?;
+            refuse_diag_out_dir_overlap(&p, &canon_out, &canon_conv_dir, &canon_convs)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let (fd_dev, fd_ino) = fd
+                    .dev_ino()
+                    .map_err(|e| format!("fstat {}: {e}", p.display()))?;
+                let lmeta = fs::symlink_metadata(&canon_out)
+                    .map_err(|e| format!("stat {}: {e}", canon_out.display()))?;
+                if lmeta.file_type().is_symlink()
+                    || !lmeta.file_type().is_dir()
+                    || lmeta.dev() != fd_dev
+                    || lmeta.ino() != fd_ino
+                {
+                    return Err(format!(
+                        "refusing symlink destination or replaced output dir in diagnostic export: {}",
+                        p.display()
+                    ));
+                }
+            }
+            (p, canon_out, fd)
+        }
+        None => {
+            let Some((_, canon_diag, diag_fd)) = open_confined_data_subdir(data_dir, "diag", true)?
+            else {
+                return Err(format!(
+                    "failed to create diag root under {}",
+                    data_dir.display()
+                ));
+            };
+            let bundle_name = format!("diag-{}-{}", sanitize_conv_id(&conv_id), now_ms());
+            let fd = diag_fd
+                .open_or_create_private_subdir(&bundle_name)
+                .map_err(|e| format!("diagnostic export destination {bundle_name}: {e}"))?;
+            let bundle_path = data_dir.join("diag").join(&bundle_name);
+            let canon_out = canon_diag.join(&bundle_name);
+            refuse_diag_out_dir_overlap(&bundle_path, &canon_out, &canon_conv_dir, &canon_convs)?;
+            (bundle_path, canon_out, fd)
+        }
+    };
 
     let st_opt: Option<State> = match &state_bytes_opt {
         Some(bytes) => {
@@ -1912,10 +1928,8 @@ fn cmd_diag(data_dir: &Path, target: &ConvTarget, out_opt: Option<PathBuf>) -> R
     // 1. Doctor report (fast offline checks)
     let doc = collect_doctor_report(None, Some(data_dir), &ws, true);
     let doc_text = safety::scrub(&format_doctor_report(&doc));
-    let doctor_dst = out_dir.join("doctor.txt");
-    refuse_symlink_dst(&doctor_dst)?;
-    create_private_file(&doctor_dst)
-        .and_then(|mut f| f.write_all(doc_text.as_bytes()))
+    out_fd
+        .write_private_file_atomic("doctor.txt", doc_text.as_bytes())
         .map_err(|e| format!("write doctor.txt: {e}"))?;
 
     // 2. Effective merged config summary
@@ -1923,43 +1937,49 @@ fn cmd_diag(data_dir: &Path, target: &ConvTarget, out_opt: Option<PathBuf>) -> R
     let redact_globset = loaded.config.build_redact_globset();
     let cfg_toml = toml::to_string_pretty(&loaded.config).unwrap_or_default();
     let cfg_scrubbed = safety::scrub(&cfg_toml);
-    let cfg_dst = out_dir.join("effective_config.toml");
-    refuse_symlink_dst(&cfg_dst)?;
-    create_private_file(&cfg_dst)
-        .and_then(|mut f| f.write_all(cfg_scrubbed.as_bytes()))
+    out_fd
+        .write_private_file_atomic("effective_config.toml", cfg_scrubbed.as_bytes())
         .map_err(|e| format!("write effective_config.toml: {e}"))?;
 
-    // 3. Scrubbed state (structured JSON re-scrub), guard, and all 4 JSONL streams
-    copy_filtered_global_errors(
-        &data_dir.join("global-error.jsonl"),
-        &out_dir.join("global-error.jsonl"),
-        &conv_id,
-        &canon_data_dir,
-    )?;
-    copy_scrubbed_state_json(
-        &conv_dir.join("state.json"),
-        &out_dir.join("state.json"),
-        &canon_conv_dir,
-        &redact_globset,
-    )?;
+    // 3. Scrubbed state (from the EXACT single snapshot read above!), guard, and all 4 JSONL streams
+    copy_filtered_global_errors_in_dirfds(&data_dir_fd, &out_fd, &conv_id)?;
+    if let Some(ref state_bytes) = state_bytes_opt {
+        let raw_state = String::from_utf8_lossy(state_bytes);
+        let scrubbed_state = scrub_state_json_for_diag(&raw_state, &redact_globset);
+        out_fd
+            .write_private_file_atomic("state.json", scrubbed_state.as_bytes())
+            .map_err(|e| format!("write state.json: {e}"))?;
+    }
     for fname in [
         "guard.json",
         "hook.jsonl",
         "reviewer.jsonl",
         "advisor.jsonl",
     ] {
-        copy_scrubbed(&conv_dir.join(fname), &out_dir.join(fname), &canon_conv_dir)?;
+        copy_scrubbed_in_dirfds(&conv_fd, fname, &out_fd, fname)?;
     }
 
-    // 4. Up to 3 latest normal runs + 3 latest fault (.err.) runs, all confined & scrubbed!
-    let src_run = conv_dir.join("run");
-    if let Some(canon_run_dir) = verify_confined_dir(&src_run, &canon_conv_dir, "run directory")?
-        && let Ok(entries) = fs::read_dir(&src_run)
+    // 4. Up to 3 latest normal runs + 3 latest fault (.err.) runs, all read & written strictly
+    //    through verified dirfds (`src_run_fd` -> `dst_run_fd`), never re-resolving by path!
+    if let Some(src_run_fd) = conv_fd
+        .open_subdir_if_exists("run")
+        .map_err(|e| format!("diagnostic export run directory: {e}"))?
     {
-        let mut normal: BTreeMap<(u64, String), Vec<PathBuf>> = BTreeMap::new();
-        let mut faults: BTreeMap<(u64, String), Vec<PathBuf>> = BTreeMap::new();
-        for e in entries.flatten() {
-            if let Some(name) = e.file_name().to_str()
+        let canon_src_run = fs::canonicalize(conv_dir.join("run"))
+            .map_err(|e| format!("canonicalize {}: {e}", conv_dir.join("run").display()))?;
+        if !canon_src_run.starts_with(&canon_conv_dir) {
+            return Err(format!(
+                "refusing run directory escaping root in diagnostic export: {}",
+                conv_dir.join("run").display()
+            ));
+        }
+        let entries = src_run_fd
+            .read_entry_names()
+            .map_err(|e| format!("read run directory: {e}"))?;
+        let mut normal: BTreeMap<(u64, String), Vec<String>> = BTreeMap::new();
+        let mut faults: BTreeMap<(u64, String), Vec<String>> = BTreeMap::new();
+        for os_name in entries {
+            if let Some(name) = os_name.to_str()
                 && let Some((pref, rest)) = name.split_once('.')
             {
                 let seq = pref
@@ -1970,31 +1990,43 @@ fn cmd_diag(data_dir: &Path, target: &ConvTarget, out_opt: Option<PathBuf>) -> R
                     faults
                         .entry((seq, pref.to_string()))
                         .or_default()
-                        .push(e.path());
+                        .push(name.to_string());
                 } else {
                     normal
                         .entry((seq, pref.to_string()))
                         .or_default()
-                        .push(e.path());
+                        .push(name.to_string());
                 }
             }
         }
-        let dst_run = out_dir.join("run");
-        let _canon_dst_run = ensure_confined_dst_dir(&dst_run, &canon_out_dir)?;
-        for (_, paths) in normal
+        let dst_run_fd = out_fd
+            .open_or_create_private_subdir("run")
+            .map_err(|e| format!("diagnostic export run destination: {e}"))?;
+        let canon_dst_run = fs::canonicalize(out_dir.join("run"))
+            .map_err(|e| format!("canonicalize {}: {e}", out_dir.join("run").display()))?;
+        if !canon_dst_run.starts_with(&canon_out_dir) {
+            return Err(format!(
+                "refusing destination escaping output root in diagnostic export: {}",
+                out_dir.join("run").display()
+            ));
+        }
+        for (_, names) in normal
             .into_iter()
             .rev()
             .take(3)
             .chain(faults.into_iter().rev().take(3))
         {
-            for p in paths {
-                if let Some(fname) = p.file_name() {
-                    copy_scrubbed(&p, &dst_run.join(fname), &canon_run_dir)?;
-                }
+            for fname in names {
+                copy_scrubbed_in_dirfds(&src_run_fd, &fname, &dst_run_fd, &fname)?;
             }
         }
     }
 
+    Ok(out_dir)
+}
+
+fn cmd_diag(data_dir: &Path, target: &ConvTarget, out_opt: Option<PathBuf>) -> Result<(), String> {
+    let out_dir = cmd_diag_with_after_state_read(data_dir, target, out_opt, |_| {})?;
     println!(
         "Exported scrubbed diagnostic bundle to: {}",
         out_dir.display()
@@ -2058,11 +2090,17 @@ fn cmd_reset(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
         let _ = safe_kill_proc_group(p);
     }
 
+    struct ResetPhase2Outcome {
+        ws: PathBuf,
+        has_cleanups: bool,
+        evicted_cleanups: Vec<(SessionHandle, u32)>,
+    }
+
     // Phase 2: strictly follow lock hierarchy (`reviewer.lock -> state.lock`) so we cannot race
     // with a finishing reviewer daemon overwriting guard.json or backend_session, and only reconcile
     // attempts strictly older than `target_gen` so concurrent new-generation injections are preserved!
     let rev_lock = ReviewerLockGuard::acquire_blocking(&conv_dir, Duration::from_secs(10))?;
-    let phase2_res = (|| -> Result<(PathBuf, bool), String> {
+    let phase2_res = (|| -> Result<ResetPhase2Outcome, String> {
         let _slock = StateLockGuard::acquire(&conv_dir, CTL_LOCK_TIMEOUT)?;
         let mut st = load_state(&conv_dir)?
             .ok_or_else(|| format!("no advisor state exists yet for conversation '{conv_id}'"))?;
@@ -2078,9 +2116,11 @@ fn cmd_reset(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
         if st.reset_target_generation == Some(target_gen) {
             st.reset_target_generation = None;
         }
-        if let Some(s) = st.backend_session.take() {
-            st.enqueue_session_cleanup(s);
-        }
+        let evicted_cleanups = if let Some(s) = st.backend_session.take() {
+            st.enqueue_session_cleanup_returning_evicted(s)
+        } else {
+            Vec::new()
+        };
         // SF4: keep `sessions_to_cleanup` durable in state.json until `end_session_checked`
         // actually succeeds so crashes or transient delete errors never drop cleanup handles.
         let has_cleanups = !st.sessions_to_cleanup.is_empty();
@@ -2095,20 +2135,28 @@ fn cmd_reset(data_dir: &Path, target: &ConvTarget) -> Result<(), String> {
         g.reset();
         g.save(&conv_dir)?;
         persist_state(&conv_dir, &mut st)?;
-        Ok((ws, has_cleanups))
+        Ok(ResetPhase2Outcome {
+            ws,
+            has_cleanups,
+            evicted_cleanups,
+        })
     })();
 
-    // SF-R7: drain queued session cleanups strictly WHILE STILL HOLDING `reviewer.lock` (after
-    // `state.lock` is dropped, and BEFORE handing off) using the unified retry/logging drainer so
-    // `ctl reset` never races a newly handed-off reviewer or writes `reviewer.jsonl` unlocked!
-    if let Ok((ref ws, true)) = phase2_res {
-        let loaded = Config::load(data_dir, Some(ws));
-        let env_ctx = HostEnv {
-            data_dir: data_dir.to_path_buf(),
-            workspace_root: ws.clone(),
-            cfg: loaded.config,
-        };
-        reviewer::drain_session_cleanup_queue(&conv_dir, &env_ctx);
+    // SF-R7 / SF3-8: log cap evictions and drain queued session cleanups strictly WHILE STILL
+    // HOLDING `reviewer.lock` (after `state.lock` is dropped, and BEFORE handing off) using the
+    // unified retry/logging drainer so `ctl reset` never races a newly handed-off reviewer or
+    // writes `reviewer.jsonl` unlocked!
+    if let Ok(ref out) = phase2_res {
+        log_evicted_session_cleanups(&conv_dir, &out.evicted_cleanups);
+        if out.has_cleanups {
+            let loaded = Config::load(data_dir, Some(&out.ws));
+            let env_ctx = HostEnv {
+                data_dir: data_dir.to_path_buf(),
+                workspace_root: out.ws.clone(),
+                cfg: loaded.config,
+            };
+            reviewer::drain_session_cleanup_queue(&conv_dir, &env_ctx);
+        }
     }
 
     // Release reviewer.lock via unified handoff (wrote_heartbeat = false) so any new post-reset
@@ -2135,101 +2183,115 @@ const AUTO_GC_INTERVAL_MS: u64 = 12 * 3_600_000;
 ///    `reviewer.lock -> state.lock` ordering, symlink rejection, active-conv protection, and
 ///    backend session deletion via `end_session`).
 /// 2. Expired diagnostic bundle directories under `<data_dir>/diag/`.
+///
+/// MF3-7: binds `conversations`, `.gc-trash`, and `diag` strictly under canonical `data_dir` via
+/// verified non-symlink dirfds BEFORE touching any entry, refusing symlinked/escaping root dirs.
 pub fn perform_gc(
     data_dir: &Path,
     days: u64,
     active_conv_override: Option<&str>,
 ) -> Result<GcStats, String> {
+    if fs::symlink_metadata(data_dir).is_err() {
+        return Ok(GcStats::default());
+    }
+
+    // Bind and validate ALL three GC roots strictly under canonical `data_dir` up front so a
+    // symlinked or escaping root is refused cleanly before any removal occurs.
+    let convs_root_opt = open_confined_data_subdir(data_dir, "conversations", false)?;
+    let trash_root_opt = open_confined_data_subdir(data_dir, ".gc-trash", false)?;
+    let diag_root_opt = open_confined_data_subdir(data_dir, "diag", false)?;
+
     let cutoff_ms = now_ms().saturating_sub(days.saturating_mul(86_400_000));
     let active_env_conv = env::var("ANTIGRAVITY_CONVERSATION_ID")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let all = list_all_conversations(data_dir);
+    let all = list_all_conversations_checked(data_dir)?;
     let mut stats = GcStats::default();
 
     // Sweep any leftover `.gc-trash/` directories from previous interrupted GC runs
-    let trash_root = data_dir.join(".gc-trash");
-    if let (Ok(canon_trash), Ok(entries)) =
-        (fs::canonicalize(&trash_root), fs::read_dir(&trash_root))
+    if let Some((ref canon_data_dir, ref canon_trash, ref trash_fd)) = trash_root_opt
+        && let Ok(names) = trash_fd.read_entry_names()
     {
-        for e in entries.flatten() {
-            if e.file_type()
-                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
-                && fs::canonicalize(e.path())
-                    .ok()
-                    .and_then(|c| c.parent().map(Path::to_path_buf))
-                    .as_ref()
-                    == Some(&canon_trash)
+        for os_name in names {
+            if !trash_fd.is_child_non_symlink_dir(&os_name) {
+                continue;
+            }
+            let Some(name_str) = os_name.to_str() else {
+                continue;
+            };
+            if trash_fd.open_subdir(name_str).is_err() {
+                continue;
+            }
+            let candidate = canon_trash.join(name_str);
+            if let Ok(canon_entry) = fs::canonicalize(&candidate)
+                && canon_entry.parent() == Some(canon_trash.as_path())
+                && canon_entry.starts_with(canon_data_dir)
             {
-                let _ = fs::remove_dir_all(e.path());
+                let _ = fs::remove_dir_all(&canon_entry);
             }
         }
     }
 
-    for entry in all {
-        if entry.mtime_ms >= cutoff_ms {
-            continue;
-        }
-        let dir_name = entry.dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let is_active = [active_env_conv.as_deref(), active_conv_override]
-            .into_iter()
-            .flatten()
-            .any(|ac| ac == entry.conv_id || sanitize_conv_id(ac) == dir_name);
-        if is_active {
-            continue;
-        }
-
-        // Strict lock order: `reviewer.lock -> state.lock`, then re-verify mtime under locks
-        let Ok(Some(rev_lock)) =
-            ReviewerLockGuard::try_acquire(&entry.dir, 1, Duration::from_millis(5))
-        else {
-            continue;
-        };
-
-        // Atomically rename the expired conversation directory into `.gc-trash/` BEFORE releasing
-        // locks or running slow `end_session()` calls, so a concurrent Hook resuming the same
-        // conversation creates a fresh directory cleanly and is NEVER wiped by `remove_dir_all`!
-        let staged = {
-            let Ok(_slock) = StateLockGuard::acquire(&entry.dir, Duration::from_millis(200)) else {
-                let _ = reviewer::release_reviewer_lock_and_handoff(
-                    rev_lock,
-                    false,
-                    data_dir,
-                    &entry.conv_id,
-                    &entry.dir,
-                    None,
-                    None,
-                    true,
-                );
-                continue;
-            };
-            let state_path = entry.dir.join("state.json");
-            let fresh_mtime = fs::metadata(&state_path)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(u64::MAX);
-            if fresh_mtime >= cutoff_ms {
-                drop(_slock);
-                // Conversation became active while GC held reviewer.lock -> hand off cleanly!
-                let _ = reviewer::release_reviewer_lock_and_handoff(
-                    rev_lock,
-                    false,
-                    data_dir,
-                    &entry.conv_id,
-                    &entry.dir,
-                    None,
-                    None,
-                    true,
-                );
+    if let Some((_, _, ref convs_fd)) = convs_root_opt {
+        for entry in all {
+            if entry.mtime_ms >= cutoff_ms {
                 continue;
             }
-            let st = match load_state(&entry.dir) {
-                Ok(Some(s)) => s,
-                _ => {
+            let dir_name = entry.dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if dir_name.is_empty() || !convs_fd.is_child_non_symlink_dir(OsStr::new(dir_name)) {
+                continue;
+            }
+            let is_active = [active_env_conv.as_deref(), active_conv_override]
+                .into_iter()
+                .flatten()
+                .any(|ac| ac == entry.conv_id || sanitize_conv_id(ac) == dir_name);
+            if is_active {
+                continue;
+            }
+
+            // Strict lock order: `reviewer.lock -> state.lock`, then re-verify mtime under locks
+            let Ok(Some(rev_lock)) =
+                ReviewerLockGuard::try_acquire(&entry.dir, 1, Duration::from_millis(5))
+            else {
+                continue;
+            };
+
+            // Atomically rename the expired conversation directory into `.gc-trash/` BEFORE
+            // releasing locks or running slow `end_session()` calls, so a concurrent Hook resuming
+            // the same conversation creates a fresh directory cleanly and is NEVER wiped by
+            // `remove_dir_all`!
+            let staged = {
+                let Ok(_slock) = StateLockGuard::acquire(&entry.dir, Duration::from_millis(200))
+                else {
+                    let _ = reviewer::release_reviewer_lock_and_handoff(
+                        rev_lock,
+                        false,
+                        data_dir,
+                        &entry.conv_id,
+                        &entry.dir,
+                        None,
+                        None,
+                        true,
+                    );
+                    continue;
+                };
+                let fresh_mtime = convs_fd
+                    .open_subdir(dir_name)
+                    .ok()
+                    .and_then(|cfd| {
+                        cfd.open_readonly_file_if_exists("state.json")
+                            .ok()
+                            .flatten()
+                    })
+                    .and_then(|f| f.metadata().ok())
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(u64::MAX);
+                if fresh_mtime >= cutoff_ms {
                     drop(_slock);
+                    // Conversation became active while GC held reviewer.lock -> hand off cleanly!
                     let _ = reviewer::release_reviewer_lock_and_handoff(
                         rev_lock,
                         false,
@@ -2242,9 +2304,80 @@ pub fn perform_gc(
                     );
                     continue;
                 }
+                let st = match load_state(&entry.dir) {
+                    Ok(Some(s)) => s,
+                    _ => {
+                        drop(_slock);
+                        let _ = reviewer::release_reviewer_lock_and_handoff(
+                            rev_lock,
+                            false,
+                            data_dir,
+                            &entry.conv_id,
+                            &entry.dir,
+                            None,
+                            None,
+                            true,
+                        );
+                        continue;
+                    }
+                };
+                let Ok(Some((canon_data_dir, canon_trash, trash_fd))) =
+                    open_confined_data_subdir(data_dir, ".gc-trash", true)
+                else {
+                    drop(_slock);
+                    let _ = reviewer::release_reviewer_lock_and_handoff(
+                        rev_lock,
+                        false,
+                        data_dir,
+                        &entry.conv_id,
+                        &entry.dir,
+                        None,
+                        None,
+                        true,
+                    );
+                    continue;
+                };
+                let trash_name = format!("{dir_name}-{}-{}", std::process::id(), now_ms());
+                let trash_dir = canon_trash.join(&trash_name);
+                #[cfg(unix)]
+                let renamed_ok = convs_fd
+                    .rename_entry_to(dir_name, &trash_fd, &trash_name)
+                    .is_ok();
+                #[cfg(not(unix))]
+                let renamed_ok = false;
+
+                let ws = current_workspace_for_state(Some(&st));
+                let mut sessions = st.sessions_to_cleanup;
+                if let Some(active) = st.backend_session {
+                    sessions.push(active);
+                }
+
+                (
+                    renamed_ok,
+                    canon_data_dir,
+                    canon_trash,
+                    trash_fd,
+                    trash_name,
+                    trash_dir,
+                    ws,
+                    sessions,
+                )
             };
-            if ensure_private_dir(&trash_root).is_err() {
-                drop(_slock);
+
+            let (
+                renamed_ok,
+                canon_data_dir,
+                canon_trash,
+                trash_fd,
+                trash_name,
+                trash_dir,
+                ws,
+                sessions,
+            ) = staged;
+            #[cfg(unix)]
+            let _ = (&trash_fd, &trash_name);
+            #[cfg(unix)]
+            if !renamed_ok {
                 let _ = reviewer::release_reviewer_lock_and_handoff(
                     rev_lock,
                     false,
@@ -2257,101 +2390,82 @@ pub fn perform_gc(
                 );
                 continue;
             }
-            let trash_dir =
-                trash_root.join(format!("{dir_name}-{}-{}", std::process::id(), now_ms()));
-            #[cfg(unix)]
-            let renamed_ok = fs::rename(&entry.dir, &trash_dir).is_ok();
+            drop(rev_lock);
+
             #[cfg(not(unix))]
-            let renamed_ok = false;
-
-            let ws = current_workspace_for_state(Some(&st));
-            let mut sessions = st.sessions_to_cleanup;
-            if let Some(active) = st.backend_session {
-                sessions.push(active);
-            }
-
-            (renamed_ok, trash_dir, ws, sessions)
-        };
-
-        let (renamed_ok, trash_dir, ws, sessions) = staged;
-        #[cfg(unix)]
-        if !renamed_ok {
-            let _ = reviewer::release_reviewer_lock_and_handoff(
-                rev_lock,
-                false,
-                data_dir,
-                &entry.conv_id,
-                &entry.dir,
-                None,
-                None,
-                true,
-            );
-            continue;
-        }
-        drop(rev_lock);
-
-        #[cfg(not(unix))]
-        let renamed_ok = renamed_ok || fs::rename(&entry.dir, &trash_dir).is_ok();
-        if !renamed_ok {
-            #[cfg(not(unix))]
-            let _ = reviewer::handoff_after_unlock(
-                data_dir,
-                &entry.conv_id,
-                &entry.dir,
-                None,
-                None,
-                true,
-            );
-            continue;
-        }
-
-        let loaded = Config::load(data_dir, Some(&ws));
-        let env_ctx = HostEnv {
-            data_dir: data_dir.to_path_buf(),
-            workspace_root: ws,
-            cfg: loaded.config,
-        };
-        let mut seen = BTreeSet::new();
-        for sess in sessions {
-            if !seen.insert((sess.backend.clone(), sess.session_id.clone())) {
+            let renamed_ok = renamed_ok
+                || convs_fd
+                    .rename_entry_to(dir_name, &trash_fd, &trash_name)
+                    .is_ok();
+            if !renamed_ok {
+                #[cfg(not(unix))]
+                let _ = reviewer::handoff_after_unlock(
+                    data_dir,
+                    &entry.conv_id,
+                    &entry.dir,
+                    None,
+                    None,
+                    true,
+                );
                 continue;
             }
-            if let Ok(be) = create_backend(&sess.backend) {
-                be.end_session(&env_ctx, &sess);
+
+            let loaded = Config::load(data_dir, Some(&ws));
+            let env_ctx = HostEnv {
+                data_dir: data_dir.to_path_buf(),
+                workspace_root: ws,
+                cfg: loaded.config,
+            };
+            let mut seen = BTreeSet::new();
+            for sess in sessions {
+                if !seen.insert((sess.backend.clone(), sess.session_id.clone())) {
+                    continue;
+                }
+                if let Ok(be) = create_backend(&sess.backend) {
+                    be.end_session(&env_ctx, &sess);
+                }
             }
-        }
-        if fs::remove_dir_all(&trash_dir).is_ok() {
-            stats.removed_convs += 1;
+            if trash_fd.is_child_non_symlink_dir(OsStr::new(&trash_name))
+                && let Ok(canon_staged) = fs::canonicalize(&trash_dir)
+                && canon_staged.parent() == Some(canon_trash.as_path())
+                && canon_staged.starts_with(&canon_data_dir)
+                && fs::remove_dir_all(&canon_staged).is_ok()
+            {
+                stats.removed_convs += 1;
+            }
         }
     }
 
-    // Also prune expired diagnostic bundles under `<data_dir>/diag/`
-    let diag_root = data_dir.join("diag");
-    if let (Ok(canon_diag), Ok(entries)) = (fs::canonicalize(&diag_root), fs::read_dir(&diag_root))
+    // Also prune expired diagnostic bundles under verified `<data_dir>/diag/`
+    if let Some((ref canon_data_dir, ref canon_diag, ref diag_fd)) = diag_root_opt
+        && let Ok(names) = diag_fd.read_entry_names()
     {
-        for entry in entries.flatten() {
-            if !entry
-                .file_type()
-                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+        for os_name in names {
+            if !diag_fd.is_child_non_symlink_dir(&os_name) {
+                continue;
+            }
+            let Some(name_str) = os_name.to_str() else {
+                continue;
+            };
+            if diag_fd.open_subdir(name_str).is_err() {
+                continue;
+            }
+            let candidate = canon_diag.join(name_str);
+            let Ok(canon_dir) = fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if canon_dir.parent() != Some(canon_diag.as_path())
+                || !canon_dir.starts_with(canon_data_dir)
             {
                 continue;
             }
-            let dir = entry.path();
-            if fs::canonicalize(&dir)
-                .ok()
-                .and_then(|c| c.parent().map(Path::to_path_buf))
-                .as_ref()
-                != Some(&canon_diag)
-            {
-                continue;
-            }
-            let mtime_ms = fs::metadata(&dir)
+            let mtime_ms = fs::metadata(&canon_dir)
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(u64::MAX);
-            if mtime_ms < cutoff_ms && fs::remove_dir_all(&dir).is_ok() {
+            if mtime_ms < cutoff_ms && fs::remove_dir_all(&canon_dir).is_ok() {
                 stats.removed_diags += 1;
             }
         }
@@ -2723,5 +2837,270 @@ exit 0
         assert_eq!(st_after.enabled_override, Some(true));
         assert!(st_after.backend_session.is_none());
         assert!(st_after.sessions_to_cleanup.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctl_reset_drains_cleanup_while_holding_reviewer_lock_and_logs_evicted_queue_cap() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        let started_flag = tmp.path().join("reset_delete_started.flag");
+        let allow_finish_flag = tmp.path().join("reset_allow_finish.flag");
+        let fake_codex = tmp.path().join("fake-codex-ctl-reset-lock");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "delete" ]; then
+  if [ ! -f "{started}" ]; then
+    : > "{started}"
+    i=0
+    while [ ! -f "{allow}" ] && [ "$i" -lt 600 ]; do
+      sleep 0.02
+      i=$((i + 1))
+    done
+  fi
+  exit 0
+fi
+exit 0
+"#,
+            started = started_flag.display(),
+            allow = allow_finish_flag.display()
+        );
+        fs::write(&fake_codex, script).unwrap();
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            data.join("advisor.toml"),
+            format!(
+                "backend = \"codex\"\n[backends.codex]\nbin = {:?}\n",
+                fake_codex.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let conv_id = "conv-sf3-8-reset-lock-evict";
+        let conv_dir = conversation_dir(&data, conv_id);
+        let mut st = State {
+            conv_id: conv_id.into(),
+            workspace_root: ws.to_string_lossy().into_owned(),
+            backend_session: Some(SessionHandle {
+                backend: "codex".into(),
+                session_id: "019b0000-0000-7000-8000-0000000000ff".into(),
+                ..SessionHandle::default()
+            }),
+            ..State::default()
+        };
+        // Fill cleanup queue to MAX_SESSIONS_TO_CLEANUP_QUEUE (32) and give sess-05 2 failed
+        // attempts so the 33rd enqueue during `ctl reset` evicts it deterministically!
+        for i in 0..MAX_SESSIONS_TO_CLEANUP_QUEUE {
+            st.enqueue_session_cleanup(SessionHandle {
+                backend: "codex".into(),
+                session_id: format!("019b0000-0000-7000-8000-0000000000{i:02}"),
+                ..SessionHandle::default()
+            });
+        }
+        let target_evict = (
+            "codex".to_string(),
+            "019b0000-0000-7000-8000-000000000005".to_string(),
+        );
+        let _ = st.record_failed_session_cleanups(std::slice::from_ref(&target_evict), 5);
+        let _ = st.record_failed_session_cleanups(std::slice::from_ref(&target_evict), 5);
+        persist_state(&conv_dir, &mut st).unwrap();
+
+        let data_bg = data.clone();
+        let target = ConvTarget {
+            conv: Some(conv_id.into()),
+            latest: false,
+            data_dir: Some(data.clone()),
+        };
+        let worker = thread::spawn(move || cmd_reset(&data_bg, &target));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        while !started_flag.exists()
+            && !worker.is_finished()
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !started_flag.exists() {
+            let _ = fs::write(&allow_finish_flag, "abort");
+            let res = worker.join();
+            panic!("expected ctl reset to invoke codex delete --force (worker result: {res:?})");
+        }
+
+        // SF3-8: `reviewer.lock` MUST remain held while `ctl reset` drains the cleanup queue!
+        let lock_probe = ReviewerLockGuard::try_acquire(&conv_dir, 1, Duration::from_millis(5))
+            .expect("try_acquire should not error");
+        assert!(
+            lock_probe.is_none(),
+            "reviewer.lock MUST remain held while ctl reset drains session cleanup queue"
+        );
+
+        fs::write(&allow_finish_flag, "go").unwrap();
+        worker.join().unwrap().expect("ctl reset should succeed");
+
+        // Verify `evicted_queue_cap` was logged to `reviewer.jsonl` with attempts=2!
+        let reviewer_log = fs::read_to_string(conv_dir.join("reviewer.jsonl")).unwrap();
+        let evict_events: Vec<Value> = reviewer_log
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["event"] == "session_cleanup" && v["reason"] == "evicted_queue_cap")
+            .collect();
+        assert_eq!(
+            evict_events.len(),
+            1,
+            "expected exactly 1 evicted_queue_cap log entry, got: {reviewer_log}"
+        );
+        assert_eq!(evict_events[0]["detail"]["backend"], "codex");
+        assert_eq!(evict_events[0]["detail"]["attempts"], 2);
+        assert_eq!(
+            evict_events[0]["detail"]["queue_cap"],
+            MAX_SESSIONS_TO_CLEANUP_QUEUE
+        );
+    }
+
+    #[test]
+    fn ctl_on_logs_evicted_queue_cap_when_cleanup_queue_is_full() {
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(data.join("advisor.toml"), "backend = \"script\"\n").unwrap();
+
+        let conv_id = "conv-sf3-8-ctl-on-evict";
+        let conv_dir = conversation_dir(&data, conv_id);
+        let mut st = State {
+            conv_id: conv_id.into(),
+            workspace_root: ws.to_string_lossy().into_owned(),
+            enabled_override: Some(false),
+            backend_session: Some(SessionHandle {
+                backend: "script".into(),
+                session_id: "sess-active-overflow".into(),
+                ..SessionHandle::default()
+            }),
+            ..State::default()
+        };
+        for i in 0..MAX_SESSIONS_TO_CLEANUP_QUEUE {
+            st.enqueue_session_cleanup(SessionHandle {
+                backend: "script".into(),
+                session_id: format!("sess-queued-{i:02}"),
+                ..SessionHandle::default()
+            });
+        }
+        persist_state(&conv_dir, &mut st).unwrap();
+
+        let transitioned = enable_conversation_with_prescan(
+            &data,
+            conv_id,
+            &conv_dir,
+            CTL_ON_PRESCAN_MAX_ATTEMPTS,
+            transcript::prescan_tail_seed,
+        )
+        .expect("ctl on should succeed");
+        assert!(transitioned);
+
+        let reviewer_log = fs::read_to_string(conv_dir.join("reviewer.jsonl")).unwrap();
+        let evict_events: Vec<Value> = reviewer_log
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["event"] == "session_cleanup" && v["reason"] == "evicted_queue_cap")
+            .collect();
+        assert_eq!(evict_events.len(), 1);
+        assert_eq!(evict_events[0]["detail"]["backend"], "script");
+        assert_eq!(evict_events[0]["detail"]["attempts"], 0);
+        assert_eq!(
+            evict_events[0]["detail"]["queue_cap"],
+            MAX_SESSIONS_TO_CLEANUP_QUEUE
+        );
+    }
+
+    #[test]
+    fn cmd_diag_uses_single_state_json_snapshot_preventing_dual_snapshot_drift() {
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        let ws_a = tmp.path().join("ws_a");
+        let ws_b = tmp.path().join("ws_b");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(ws_a.join(".agents")).unwrap();
+        fs::create_dir_all(ws_b.join(".agents")).unwrap();
+        fs::write(data.join("advisor.toml"), "backend = \"script\"\n").unwrap();
+        fs::write(
+            ws_a.join(".agents/advisor.toml"),
+            "redact_path_globs = [\"alpha_secret/**\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_b.join(".agents/advisor.toml"),
+            "redact_path_globs = [\"beta_secret/**\"]\n",
+        )
+        .unwrap();
+
+        let conv_id = "conv-sf3-9-single-snapshot";
+        let conv_dir = conversation_dir(&data, conv_id);
+        let mut st_v1 = State {
+            conv_id: conv_id.into(),
+            workspace_root: ws_a.to_string_lossy().into_owned(),
+            human_turn_seq: 11,
+            ..State::default()
+        };
+        st_v1.review_cursor.pairing.insert(
+            1,
+            crate::state::ToolRef {
+                name: "read_file".into(),
+                summary: "alpha_secret/key.txt".into(),
+                display_path: Some("alpha_secret/key.txt".into()),
+                ..crate::state::ToolRef::default()
+            },
+        );
+        persist_state(&conv_dir, &mut st_v1).unwrap();
+
+        let diag_out = tmp.path().join("diag_single_snap");
+        let target = ConvTarget {
+            conv: Some(conv_id.into()),
+            latest: false,
+            data_dir: Some(data.clone()),
+        };
+
+        // Immediately after `cmd_diag` performs its single `state.json` read, overwrite
+        // `state.json` on disk with snapshot v2 (`ws_b`, `human_turn_seq = 99`, containing a
+        // `beta_secret/leak.txt` path that `ws_a`'s globs would NOT redact!).
+        cmd_diag_with_after_state_read(&data, &target, Some(diag_out.clone()), |cdir| {
+            let mut st_v2 = State {
+                conv_id: conv_id.into(),
+                workspace_root: ws_b.to_string_lossy().into_owned(),
+                human_turn_seq: 99,
+                ..State::default()
+            };
+            st_v2.review_cursor.pairing.insert(
+                2,
+                crate::state::ToolRef {
+                    name: "read_file".into(),
+                    summary: "beta_secret/leak.txt".into(),
+                    display_path: Some("beta_secret/leak.txt".into()),
+                    ..crate::state::ToolRef::default()
+                },
+            );
+            persist_state(cdir, &mut st_v2).unwrap();
+        })
+        .expect("cmd_diag should succeed");
+
+        let exported_raw = fs::read_to_string(diag_out.join("state.json")).unwrap();
+        let exported: Value = serde_json::from_str(&exported_raw).unwrap();
+        // Exported state.json MUST come strictly from snapshot v1 (human_turn_seq=11),
+        // with `alpha_secret/key.txt` redacted and ZERO trace of snapshot v2 (`beta_secret/leak.txt` or turn 99)!
+        assert_eq!(exported["human_turn_seq"].as_u64(), Some(11));
+        assert!(!exported_raw.contains("alpha_secret/key.txt"));
+        assert!(!exported_raw.contains("beta_secret/leak.txt"));
+        assert!(exported["review_cursor"]["pairing"].get("2").is_none());
+        assert_eq!(
+            exported["review_cursor"]["pairing"]["1"]["summary"].as_str(),
+            Some("[redacted: sensitive path]")
+        );
     }
 }
