@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -33,10 +33,17 @@ pub const CODEX_PROFILE_NAME: &str = "agy-advisor";
 pub const CODEX_PROFILE_FILENAME: &str = "agy-advisor.config.toml";
 pub const CODEX_CAPS_CACHE_REL_PATH: &str = "backends/codex-caps.cache.json";
 const CODEX_CAPS_CACHE_LOCK_REL_PATH: &str = "backends/codex-caps.cache.lock";
-const CODEX_CAPS_CACHE_VERSION: u32 = 3;
+const CODEX_CAPS_CACHE_VERSION: u32 = 4;
 const CODEX_CAPS_CACHE_MAX_ENTRIES: usize = 16;
 const CACHE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const DUMMY_RESUME_UUID: &str = "019b1111-2222-7333-8444-555566667777";
+/// Unreachable local discard-port endpoint used exclusively by offline doctor canaries so
+/// canary probes fail closed locally without contacting any real network service.
+const OFFLINE_CANARY_UNREACHABLE_ADDR: &str = "127.0.0.1:9";
+
+fn offline_canary_base_url() -> String {
+    format!("http://{OFFLINE_CANARY_UNREACHABLE_ADDR}/v1")
+}
 
 const HELPER_CMD_TIMEOUT: Duration = Duration::from_secs(12);
 const CANARY_TIMEOUT: Duration = Duration::from_secs(45);
@@ -854,7 +861,6 @@ fn codex_provider_identity_hash(codex_home: &Path) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(default)]
 pub struct CodexCapsCacheKey {
     pub canonical_bin_path: String,
     pub mtime_secs: u64,
@@ -940,14 +946,53 @@ pub struct CodexCliCapabilities {
     pub config_include_env_time: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CodexCapsCacheEntry {
-    key: CodexCapsCacheKey,
-    caps: CodexCliCapabilities,
+/// Strict disk-cache representation for `CodexCliCapabilities` (MF3-1): intentionally omits
+/// `#[serde(default)]` on `version_raw` and EVERY capability boolean field so partial or
+/// corrupted `codex-caps.cache.json` entries can NEVER deserialize as all-`false`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedCodexCliCapabilities {
+    version_raw: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    semver: Option<CodexSemver>,
+    disable_memories: bool,
+    disable_multi_agent_v2: bool,
+    config_memories_overrides: bool,
+    config_include_env_time: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+impl From<&CodexCliCapabilities> for CachedCodexCliCapabilities {
+    fn from(c: &CodexCliCapabilities) -> Self {
+        Self {
+            version_raw: c.version_raw.clone(),
+            semver: c.semver.clone(),
+            disable_memories: c.disable_memories,
+            disable_multi_agent_v2: c.disable_multi_agent_v2,
+            config_memories_overrides: c.config_memories_overrides,
+            config_include_env_time: c.config_include_env_time,
+        }
+    }
+}
+
+impl From<CachedCodexCliCapabilities> for CodexCliCapabilities {
+    fn from(c: CachedCodexCliCapabilities) -> Self {
+        Self {
+            version_raw: c.version_raw,
+            semver: c.semver,
+            disable_memories: c.disable_memories,
+            disable_multi_agent_v2: c.disable_multi_agent_v2,
+            config_memories_overrides: c.config_memories_overrides,
+            config_include_env_time: c.config_include_env_time,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CodexCapsCacheEntry {
+    key: CodexCapsCacheKey,
+    caps: CachedCodexCliCapabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CodexCapsCacheFile {
     version: u32,
     entries: Vec<CodexCapsCacheEntry>,
@@ -956,12 +1001,13 @@ struct CodexCapsCacheFile {
 const KNOWN_CODEX_FEATURE_STAGES: &[&str] = &[
     "stable",
     "experimental",
-    "deprecated",
-    "removed",
+    "under development",
     "beta",
     "alpha",
+    "deprecated",
+    "removed",
     "preview",
-    "under development",
+    "default",
 ];
 
 fn is_valid_codex_feature_name(name: &str) -> bool {
@@ -974,52 +1020,108 @@ fn is_valid_codex_feature_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
 }
 
-/// Parse recognized, non-removed feature names from `codex features list` output.
-/// Strictly requires valid feature-name syntax (`^[a-z0-9][a-z0-9._-]*$`) and either a boolean
-/// enabled tail (`true`/`false`) or a known Codex stage token, rejecting single-word garbage
-/// lines, warning banners, headers, and `removed` entries.
-pub fn parse_codex_features_list(stdout: &str) -> BTreeSet<String> {
-    let mut features = BTreeSet::new();
-    for line in stdout.lines() {
+/// Strictly parse recognized, non-removed feature rows (`name -> enabled`) from
+/// `codex features list` output (MF3-1).
+///
+/// Every non-empty row (after at most one optional exact 3-column table header before data rows)
+/// MUST match `<valid_feature_name> <known_stage> <true|false>`:
+/// - feature name matches `^[a-z0-9][a-z0-9._-]*$`
+/// - stage token matches `KNOWN_CODEX_FEATURE_STAGES` (case-insensitive)
+/// - enabled tail is strictly `true` or `false` (case-insensitive)
+///
+/// Rejects arbitrary multi-word prose ending in `true`/`false` (e.g. `"some random warning text false"`),
+/// any malformed/truncated/comment/warning row inside a non-empty table, empty output, and
+/// removed-only tables by returning `Err(...)` so capability probing fails closed.
+pub fn parse_codex_features_list(stdout: &str) -> Result<HashMap<String, bool>, String> {
+    let mut features = HashMap::new();
+    let mut seen_data_row = false;
+    let mut saw_header = false;
+
+    for (idx, line) in stdout.lines().enumerate() {
+        let line_no = idx + 1;
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() {
             continue;
         }
         let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-        if tokens.len() < 2 {
+
+        if !seen_data_row
+            && !saw_header
+            && tokens.len() == 3
+            && (tokens[0].eq_ignore_ascii_case("feature") || tokens[0].eq_ignore_ascii_case("name"))
+            && tokens[1].eq_ignore_ascii_case("stage")
+            && matches!(
+                tokens[2].to_ascii_lowercase().as_str(),
+                "enabled" | "state" | "status" | "value" | "default"
+            )
+        {
+            saw_header = true;
             continue;
         }
+
+        if tokens.len() < 3 {
+            return Err(format!(
+                "malformed codex features list row at line {line_no}: expected '<name> <stage> <true|false>'"
+            ));
+        }
+
         let name = tokens[0];
         if !is_valid_codex_feature_name(name) {
-            continue;
+            return Err(format!(
+                "invalid codex feature name at line {line_no}: '{}'",
+                safety::truncate_utf8(&safety::scrub(name), 40)
+            ));
         }
-        // Skip header lines
-        if name.eq_ignore_ascii_case("feature") || name.eq_ignore_ascii_case("name") {
-            continue;
-        }
-        let last_tok = tokens[tokens.len() - 1].to_ascii_lowercase();
-        let has_bool_tail = last_tok == "true" || last_tok == "false";
-        let stage_candidate = if has_bool_tail && tokens.len() >= 3 {
-            tokens[1..tokens.len() - 1].join(" ").to_ascii_lowercase()
-        } else {
-            tokens[1..].join(" ").to_ascii_lowercase()
+
+        let enabled = match tokens[tokens.len() - 1].to_ascii_lowercase().as_str() {
+            "true" => true,
+            "false" => false,
+            other => {
+                return Err(format!(
+                    "invalid codex feature enabled flag at line {line_no}: '{}'",
+                    safety::truncate_utf8(&safety::scrub(other), 40)
+                ));
+            }
         };
-        if !has_bool_tail && !KNOWN_CODEX_FEATURE_STAGES.contains(&stage_candidate.as_str()) {
+
+        let stage = tokens[1..tokens.len() - 1].join(" ").to_ascii_lowercase();
+        if !KNOWN_CODEX_FEATURE_STAGES.contains(&stage.as_str()) {
+            return Err(format!(
+                "unrecognized codex feature stage at line {line_no}: '{}'",
+                safety::truncate_utf8(&safety::scrub(&stage), 40)
+            ));
+        }
+
+        seen_data_row = true;
+        if stage == "removed" {
             continue;
         }
-        if stage_candidate == "removed" {
-            continue;
-        }
-        features.insert(name.to_string());
+        features.insert(name.to_string(), enabled);
     }
-    features
+
+    if features.is_empty() {
+        return Err(if seen_data_row {
+            "codex features list returned only removed features".into()
+        } else {
+            "codex features list returned empty output".into()
+        });
+    }
+
+    Ok(features)
 }
 
 fn read_codex_caps_cache(cache_path: &Path) -> CodexCapsCacheFile {
     fs::read_to_string(cache_path)
         .ok()
         .and_then(|s| serde_json::from_str::<CodexCapsCacheFile>(&s).ok())
-        .filter(|c| c.version == CODEX_CAPS_CACHE_VERSION)
+        .filter(|c| {
+            c.version == CODEX_CAPS_CACHE_VERSION
+                && c.entries.iter().all(|e| {
+                    !e.key.canonical_bin_path.is_empty()
+                        && !e.key.codex_home_hash.is_empty()
+                        && !e.caps.version_raw.trim().is_empty()
+                })
+        })
         .unwrap_or_else(|| CodexCapsCacheFile {
             version: CODEX_CAPS_CACHE_VERSION,
             entries: Vec::new(),
@@ -1147,12 +1249,30 @@ fn probe_strict_config_c_overrides(
     ))
 }
 
-fn load_or_probe_codex_caps_with_status(
+fn verify_codex_identity_before_spawn(
+    bin: &Path,
+    codex_home: &Path,
+    expected_key: &CodexCapsCacheKey,
+) -> Result<(), String> {
+    let current_key = CodexCapsCacheKey::for_bin_and_home(bin, codex_home);
+    if current_key != *expected_key {
+        return Err(
+            "codex binary or CODEX_HOME identity changed after capability verification (refusing to spawn with potentially stale isolation flags)".into(),
+        );
+    }
+    Ok(())
+}
+
+fn load_or_probe_codex_caps_verified(
     data_dir: &Path,
     bin: &Path,
     path_env: &OsString,
     codex_home: &Path,
-) -> (CodexCliCapabilities, CapsLoadStatus) {
+) -> (
+    CodexCliCapabilities,
+    CapsLoadStatus,
+    Option<CodexCapsCacheKey>,
+) {
     let cache_path = data_dir.join(CODEX_CAPS_CACHE_REL_PATH);
     let lock_path = data_dir.join(CODEX_CAPS_CACHE_LOCK_REL_PATH);
 
@@ -1161,7 +1281,7 @@ fn load_or_probe_codex_caps_with_status(
 
         let initial_cache = read_codex_caps_cache(&cache_path);
         if let Some(entry) = initial_cache.entries.iter().find(|e| e.key == key) {
-            return (entry.caps.clone(), CapsLoadStatus::Cached);
+            return (entry.caps.clone().into(), CapsLoadStatus::Cached, Some(key));
         }
 
         let probed = match probe_codex_cli_capabilities(bin, path_env, codex_home) {
@@ -1170,6 +1290,7 @@ fn load_or_probe_codex_caps_with_status(
                 return (
                     CodexCliCapabilities::default(),
                     CapsLoadStatus::ProbeFailed(err),
+                    None,
                 );
             }
         };
@@ -1186,6 +1307,7 @@ fn load_or_probe_codex_caps_with_status(
                 CapsLoadStatus::ProbeFailed(
                     "codex binary or CODEX_HOME changed during capability probe".into(),
                 ),
+                None,
             );
         }
 
@@ -1200,21 +1322,33 @@ fn load_or_probe_codex_caps_with_status(
                     CapsLoadStatus::ProbeFailed(
                         "codex binary or CODEX_HOME changed during capability probe".into(),
                     ),
+                    None,
                 );
             }
             let mut cache_file = read_codex_caps_cache(&cache_path);
             cache_file.entries.retain(|e| e.key != key);
             cache_file.entries.push(CodexCapsCacheEntry {
-                key,
-                caps: probed.clone(),
+                key: key.clone(),
+                caps: CachedCodexCliCapabilities::from(&probed),
             });
             if cache_file.entries.len() > CODEX_CAPS_CACHE_MAX_ENTRIES {
                 let excess = cache_file.entries.len() - CODEX_CAPS_CACHE_MAX_ENTRIES;
                 cache_file.entries.drain(0..excess);
             }
             write_codex_caps_cache_atomic(&cache_path, &cache_file);
+        } else if CodexCapsCacheKey::for_bin_and_home(bin, codex_home) != key {
+            if attempt == 0 {
+                continue;
+            }
+            return (
+                CodexCliCapabilities::default(),
+                CapsLoadStatus::ProbeFailed(
+                    "codex binary or CODEX_HOME changed during capability probe".into(),
+                ),
+                None,
+            );
         }
-        return (probed, CapsLoadStatus::Probed);
+        return (probed, CapsLoadStatus::Probed, Some(key));
     }
 
     (
@@ -1222,7 +1356,18 @@ fn load_or_probe_codex_caps_with_status(
         CapsLoadStatus::ProbeFailed(
             "codex binary or CODEX_HOME changed during capability probe".into(),
         ),
+        None,
     )
+}
+
+fn load_or_probe_codex_caps_with_status(
+    data_dir: &Path,
+    bin: &Path,
+    path_env: &OsString,
+    codex_home: &Path,
+) -> (CodexCliCapabilities, CapsLoadStatus) {
+    let (caps, status, _) = load_or_probe_codex_caps_verified(data_dir, bin, path_env, codex_home);
+    (caps, status)
 }
 
 /// Probe Codex CLI capabilities for `(bin, codex_home)` once and persist atomically to
@@ -1265,13 +1410,10 @@ fn probe_codex_cli_capabilities(
             safety::truncate_utf8(&safety::scrub(feat_stderr.trim()), 200)
         ));
     }
-    let features = parse_codex_features_list(&feat_stdout);
-    if features.is_empty() {
-        return Err("codex features list returned empty/unparseable output".into());
-    }
+    let features = parse_codex_features_list(&feat_stdout)?;
 
-    let disable_memories = features.contains("memories");
-    let disable_multi_agent_v2 = features.contains("multi_agent_v2");
+    let disable_memories = features.contains_key("memories");
+    let disable_multi_agent_v2 = features.contains_key("multi_agent_v2");
 
     // Probe per-invocation `-c` overrides under `--strict-config`: fast-path combined probe
     // first (1 subprocess on modern CLIs), falling back to independent probes only when the
@@ -1583,6 +1725,9 @@ struct CodexStreamMetrology {
 #[derive(Debug, Default)]
 struct StdoutStreamSummary {
     thread_id: Option<String>,
+    turn_started: bool,
+    turn_completed: bool,
+    turn_failed: bool,
     raw_usage: RawTurnUsageSnapshot,
     usage: ReviewUsage,
     usage_anomaly: bool,
@@ -1668,6 +1813,7 @@ fn parse_codex_stdout_jsonl_bytes(bytes: &[u8]) -> StdoutStreamSummary {
                 }
             }
             "turn.started" => {
+                sum.turn_started = true;
                 // Close any completion-only fallback wave, reset per-turn completed ID dedup scope
                 // (SF3: synthetic/multi-turn traces reusing item IDs across turns must not be
                 // falsely deduplicated), and account for orphaned active tools from an interrupted
@@ -1684,6 +1830,7 @@ fn parse_codex_stdout_jsonl_bytes(bytes: &[u8]) -> StdoutStreamSummary {
                 unmatched_wave_open = false;
             }
             "turn.completed" => {
+                sum.turn_completed = true;
                 // Replace the usage snapshot atomically per turn.completed event (zero partial
                 // field carry-over from an earlier turn.completed) and preserve Option<u64>
                 // presence so missing fields NEVER fabricate 0 and overwrite raw_cum_* (MF2).
@@ -1808,6 +1955,9 @@ fn parse_codex_stdout_jsonl_bytes(bytes: &[u8]) -> StdoutStreamSummary {
                 }
             }
             "error" | "turn.failed" => {
+                if ev_type == "turn.failed" {
+                    sum.turn_failed = true;
+                }
                 let msg = v
                     .get("message")
                     .or_else(|| v.get("error").and_then(|e| e.get("message")))
@@ -2210,6 +2360,19 @@ fn build_failed_stream_telemetry(
     (Some(metrology), watermark)
 }
 
+/// Parse a Codex run's `stdout.jsonl` (captured before `mark_run_as_fault` renames it) on
+/// preemption and compute shadow metrology + optional watermark/billing update via the exact
+/// same accounting pipeline as `build_failed_stream_telemetry` (SF3-4).
+pub fn parse_preempted_stream_telemetry(
+    stdout_path: &Path,
+    session_mode: SessionMode,
+    prev_session: Option<&SessionHandle>,
+    resumed_tid: Option<&str>,
+) -> (Option<ReviewMetrology>, Option<SessionWatermarkUpdate>) {
+    let stream = parse_codex_stdout_jsonl(stdout_path);
+    build_failed_stream_telemetry(session_mode, prev_session, resumed_tid, &stream)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_codex_exec_args(
     workspace_root: &Path,
@@ -2444,14 +2607,16 @@ impl AdvisorBackend for CodexBackend {
             }
             let models = parse_codex_debug_models(&stdout)?;
 
-            // SF-R2: verify binary/home/provider/config identity did not change mid-probe before
-            // persisting; under `models.cache.lock`, perform true read-modify-write preserving
-            // unrelated entries and re-checking identity before writing.
+            // SF-R2 / SF3-2: verify binary/home/provider/config identity did not change mid-probe
+            // before persisting; on a 2nd consecutive change, fail explicitly as catalog
+            // unavailable instead of returning known-stale `Ok(models)`.
             if ModelsCacheKey::for_bin_and_home(&bin, &codex_home) != key {
                 if attempt == 0 {
                     continue;
                 }
-                return Ok(models);
+                return Err(
+                    "codex binary, CODEX_HOME, or provider configuration changed twice during model catalog discovery (refusing to return stale catalog)".into(),
+                );
             }
 
             if ensure_private_dir(&cache_dir).is_ok()
@@ -2461,7 +2626,9 @@ impl AdvisorBackend for CodexBackend {
                     if attempt == 0 {
                         continue;
                     }
-                    return Ok(models);
+                    return Err(
+                        "codex binary, CODEX_HOME, or provider configuration changed twice during model catalog discovery (refusing to return stale catalog)".into(),
+                    );
                 }
                 let mut cache_file = read_models_cache(&cache_path);
                 cache_file.entries.retain(|e| e.key != key);
@@ -2476,6 +2643,13 @@ impl AdvisorBackend for CodexBackend {
                     cache_file.entries.drain(0..excess);
                 }
                 write_models_cache_atomic(&cache_path, &cache_file);
+            } else if ModelsCacheKey::for_bin_and_home(&bin, &codex_home) != key {
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(
+                    "codex binary, CODEX_HOME, or provider configuration changed twice during model catalog discovery (refusing to return stale catalog)".into(),
+                );
             }
 
             return Ok(models);
@@ -2615,11 +2789,11 @@ impl AdvisorBackend for CodexBackend {
             }
         };
 
-        // MF-R1: fail closed if capability probing fails — NEVER silently launch `codex exec`
+        // MF-R1 / MF3-1: fail closed if capability probing fails — NEVER silently launch `codex exec`
         // with all-false default capabilities that drop `--disable memories` / `--disable multi_agent_v2`
         // or `-c memories.*` isolation flags!
-        let (cli_caps, caps_status) =
-            load_or_probe_codex_caps_with_status(&req.env.data_dir, &bin, &path_env, &codex_home);
+        let (cli_caps, caps_status, verified_caps_key) =
+            load_or_probe_codex_caps_verified(&req.env.data_dir, &bin, &path_env, &codex_home);
         if let CapsLoadStatus::ProbeFailed(err) = caps_status {
             obs::mark_run_as_fault(&run_dir, &run_prefix);
             return ReviewOutcome::Failed(ReviewError::new(
@@ -2632,6 +2806,15 @@ impl AdvisorBackend for CodexBackend {
                 t0.elapsed().as_millis() as u64,
             ));
         }
+        let Some(verified_caps_key) = verified_caps_key else {
+            obs::mark_run_as_fault(&run_dir, &run_prefix);
+            return ReviewOutcome::Failed(ReviewError::new(
+                run_prefix,
+                ReviewErrorKind::ProcessFailed,
+                "codex capability identity missing before spawn (refusing to start review without verified isolation flags)".into(),
+                t0.elapsed().as_millis() as u64,
+            ));
+        };
         let args = build_codex_exec_args_with_caps(
             &req.env.workspace_root,
             session_mode,
@@ -2681,6 +2864,19 @@ impl AdvisorBackend for CodexBackend {
                 ));
             }
         };
+
+        // SF3-2: re-verify binary/home identity immediately before spawning production `codex exec`
+        // so an in-place upgrade or symlink retargeting after capability lookup fails closed.
+        if let Err(err) = verify_codex_identity_before_spawn(&bin, &codex_home, &verified_caps_key)
+        {
+            obs::mark_run_as_fault(&run_dir, &run_prefix);
+            return ReviewOutcome::Failed(ReviewError::new(
+                run_prefix,
+                ReviewErrorKind::ProcessFailed,
+                err,
+                t0.elapsed().as_millis() as u64,
+            ));
+        }
 
         let mut cmd = Command::new(&bin);
         cmd.args(&args)
@@ -2978,52 +3174,104 @@ impl AdvisorBackend for CodexBackend {
             }),
         }
 
-        // Offline resume `--strict-config` + feature + MCP canary: ALWAYS runs (even with
-        // `--skip-live-canary` and `ctl diag`), reusing production `build_codex_exec_args_with_caps`!
-        let (cli_caps, caps_status) =
-            load_or_probe_codex_caps_with_status(&env_ctx.data_dir, &bin, &path_env, &codex_home);
+        // Offline resume `--strict-config` + feature + MCP canary: ALWAYS runs when capability
+        // verification succeeds (even with `--skip-live-canary` and `ctl diag`), reusing
+        // production `build_codex_exec_args_with_caps`! When capability probing fails (MF3-1),
+        // NEVER pass default all-false `cli_caps` into `run_codex_resume_strict_config_canary` or
+        // `run_codex_live_canary` — emit failing DoctorCheck entries with 0 live provider spawns!
+        let (cli_caps, caps_status, verified_caps_key) =
+            load_or_probe_codex_caps_verified(&env_ctx.data_dir, &bin, &path_env, &codex_home);
         match caps_status {
-            CapsLoadStatus::Cached => checks.push(DoctorCheck {
-                name: "codex_capabilities".into(),
-                ok: true,
-                detail: format!(
-                    "cached ({}; disable_memories={}, disable_multi_agent_v2={}, config_memories_overrides={}, config_include_env_time={})",
-                    cli_caps.version_raw,
-                    cli_caps.disable_memories,
-                    cli_caps.disable_multi_agent_v2,
-                    cli_caps.config_memories_overrides,
-                    cli_caps.config_include_env_time
-                ),
-            }),
-            CapsLoadStatus::Probed => checks.push(DoctorCheck {
-                name: "codex_capabilities".into(),
-                ok: true,
-                detail: format!(
-                    "probed ({}; disable_memories={}, disable_multi_agent_v2={}, config_memories_overrides={}, config_include_env_time={})",
-                    cli_caps.version_raw,
-                    cli_caps.disable_memories,
-                    cli_caps.disable_multi_agent_v2,
-                    cli_caps.config_memories_overrides,
-                    cli_caps.config_include_env_time
-                ),
-            }),
-            CapsLoadStatus::ProbeFailed(ref err) => checks.push(DoctorCheck {
-                name: "codex_capabilities".into(),
-                ok: false,
-                detail: format!(
-                    "probe failed (production reviews fail closed; cache not written): {}",
-                    safety::truncate_utf8(&safety::scrub(err), 200)
-                ),
-            }),
-        }
-        checks.push(run_codex_resume_strict_config_canary(
-            env_ctx, &bin, &path_env, &cli_caps,
-        ));
-
-        if run_live_canary {
-            let canary_res =
-                run_codex_live_canary(env_ctx, &bin, &path_env, &codex_home, &cli_caps);
-            checks.extend(canary_res);
+            CapsLoadStatus::Cached => {
+                checks.push(DoctorCheck {
+                    name: "codex_capabilities".into(),
+                    ok: true,
+                    detail: format!(
+                        "cached ({}; disable_memories={}, disable_multi_agent_v2={}, config_memories_overrides={}, config_include_env_time={})",
+                        cli_caps.version_raw,
+                        cli_caps.disable_memories,
+                        cli_caps.disable_multi_agent_v2,
+                        cli_caps.config_memories_overrides,
+                        cli_caps.config_include_env_time
+                    ),
+                });
+                checks.push(run_codex_resume_strict_config_canary(
+                    env_ctx, &bin, &path_env, &cli_caps,
+                ));
+                if run_live_canary {
+                    let canary_res = run_codex_live_canary(
+                        env_ctx,
+                        &bin,
+                        &path_env,
+                        &codex_home,
+                        &cli_caps,
+                        verified_caps_key.as_ref(),
+                    );
+                    checks.extend(canary_res);
+                }
+            }
+            CapsLoadStatus::Probed => {
+                checks.push(DoctorCheck {
+                    name: "codex_capabilities".into(),
+                    ok: true,
+                    detail: format!(
+                        "probed ({}; disable_memories={}, disable_multi_agent_v2={}, config_memories_overrides={}, config_include_env_time={})",
+                        cli_caps.version_raw,
+                        cli_caps.disable_memories,
+                        cli_caps.disable_multi_agent_v2,
+                        cli_caps.config_memories_overrides,
+                        cli_caps.config_include_env_time
+                    ),
+                });
+                checks.push(run_codex_resume_strict_config_canary(
+                    env_ctx, &bin, &path_env, &cli_caps,
+                ));
+                if run_live_canary {
+                    let canary_res = run_codex_live_canary(
+                        env_ctx,
+                        &bin,
+                        &path_env,
+                        &codex_home,
+                        &cli_caps,
+                        verified_caps_key.as_ref(),
+                    );
+                    checks.extend(canary_res);
+                }
+            }
+            CapsLoadStatus::ProbeFailed(ref err) => {
+                let scrubbed = safety::scrub(err);
+                let scrubbed_err = safety::truncate_utf8(&scrubbed, 200);
+                checks.push(DoctorCheck {
+                    name: "codex_capabilities".into(),
+                    ok: false,
+                    detail: format!(
+                        "probe failed (production reviews fail closed; cache not written): {scrubbed_err}"
+                    ),
+                });
+                checks.push(DoctorCheck {
+                    name: "codex_resume_strict_config_canary".into(),
+                    ok: false,
+                    detail: format!(
+                        "skipped: capability probe failed; refusing to invoke resume canary with unverified default capabilities ({scrubbed_err})"
+                    ),
+                });
+                if run_live_canary {
+                    for canary_name in [
+                        "codex_mcp_suppression_canary",
+                        "codex_tool_call_canary",
+                        "codex_readonly_write_refusal_canary",
+                        "codex_strict_config_and_schema",
+                    ] {
+                        checks.push(DoctorCheck {
+                            name: canary_name.into(),
+                            ok: false,
+                            detail: format!(
+                                "skipped: capability probe failed; skipping live provider calls to preserve read-only isolation ({scrubbed_err})"
+                            ),
+                        });
+                    }
+                }
+            }
         }
 
         DoctorReport {
@@ -3188,7 +3436,7 @@ fn write_offline_canary_config(
     provider_tbl.insert("name".into(), toml::Value::String("offline_canary".into()));
     provider_tbl.insert(
         "base_url".into(),
-        toml::Value::String("http://127.0.0.1:9/v1".into()),
+        toml::Value::String(offline_canary_base_url()),
     );
     let mut providers = toml::Table::new();
     providers.insert("offline_canary".into(), toml::Value::Table(provider_tbl));
@@ -3322,36 +3570,41 @@ fn find_cli_flag_or_config_rejection_pattern(lower: &str) -> Option<&'static str
 }
 
 fn line_reached_session_lookup(line_lower: &str) -> bool {
+    let is_internal_crash = line_lower.contains("panic")
+        || line_lower.contains("segmentation fault")
+        || line_lower.contains("internal error")
+        || line_lower.contains("sigsegv")
+        || line_lower.contains("abort");
+    if is_internal_crash {
+        return false;
+    }
+
     if line_lower.contains("no rollout found")
         || line_lower.contains("thread not found")
         || line_lower.contains("session not found")
         || line_lower.contains("no such thread")
         || line_lower.contains("no recorded session")
         || line_lower.contains("conversation not found")
+        || line_lower.contains("rollout not found")
     {
         return true;
     }
-    // SF-R3: require `thread/resume` + `DUMMY_RESUME_UUID` + lookup-failure evidence on the
-    // SAME diagnostic line, and reject panic/internal-error/debug lines carrying the UUID.
-    let is_internal_crash = line_lower.contains("panic")
-        || line_lower.contains("segmentation fault")
-        || line_lower.contains("internal error")
-        || line_lower.contains("sigsegv")
-        || line_lower.contains("abort");
-    let has_lookup_failure_cue = line_lower.contains("failed")
-        || line_lower.contains("not found")
-        || line_lower.contains("missing")
+
+    // SF3-6: reject generic "failed" and bare "-32600"; require explicit lookup-miss evidence
+    // (`not found` / `does not exist` / `missing rollout`) alongside `thread/resume` and
+    // `DUMMY_RESUME_UUID` on the SAME diagnostic line.
+    let has_explicit_lookup_miss = line_lower.contains("not found")
         || line_lower.contains("does not exist")
-        || line_lower.contains("-32600");
-    !is_internal_crash
-        && line_lower.contains("thread/resume")
+        || line_lower.contains("missing rollout");
+    line_lower.contains("thread/resume")
         && line_lower.contains(DUMMY_RESUME_UUID)
-        && has_lookup_failure_cue
+        && has_explicit_lookup_miss
 }
 
 fn line_reached_offline_provider(line_lower: &str) -> bool {
-    // SF-R3: require `127.0.0.1:9` AND connection error to co-occur on the SAME line.
-    line_lower.contains("127.0.0.1:9")
+    // SF-R3 / N3-3: require the offline canary loopback endpoint AND explicit connection error
+    // to co-occur on the SAME line.
+    line_lower.contains(OFFLINE_CANARY_UNREACHABLE_ADDR)
         && (line_lower.contains("connection refused")
             || line_lower.contains("failed to connect")
             || line_lower.contains("error sending request")
@@ -3359,12 +3612,27 @@ fn line_reached_offline_provider(line_lower: &str) -> bool {
             || line_lower.contains("connect error"))
 }
 
-/// Pure, unit-testable verdict for `codex_resume_strict_config_canary` (S10 / SF1 / SF-R3):
+fn stream_err_indicates_provider_connect_error(stream_err_lower: &str) -> bool {
+    let is_internal_crash = stream_err_lower.contains("panic")
+        || stream_err_lower.contains("segmentation fault")
+        || stream_err_lower.contains("internal error")
+        || stream_err_lower.contains("sigsegv")
+        || stream_err_lower.contains("abort");
+    !is_internal_crash
+        && (stream_err_lower.contains("connection failed")
+            || stream_err_lower.contains("connection refused")
+            || stream_err_lower.contains("failed to connect")
+            || stream_err_lower.contains("error sending request")
+            || stream_err_lower.contains("tcp connect error")
+            || stream_err_lower.contains("connect error"))
+}
+
+/// Pure, unit-testable verdict for `codex_resume_strict_config_canary` (S10 / SF1 / SF-R3 / SF3-6):
 /// inspects exit status, stdout JSONL `error`/`turn.failed` events, stderr, profile presence, and
-/// MCP sentinel, requiring a POSITIVE same-line post-config reachability assertion (specific
-/// session-lookup miss or offline `127.0.0.1:9` connection refusal, never cross-line corroboration
-/// or generic uncorroborated substrings) so unknown features, config errors, missing profiles,
-/// internal panics, or empty-stderr crashes can NEVER pass!
+/// MCP sentinel, requiring a POSITIVE same-line post-config reachability assertion (explicit
+/// session-lookup miss or offline canary loopback connection refusal — never generic `"failed"`,
+/// cross-line corroboration, or `exit_ok` + `thread.started` alone) so unknown features, config
+/// errors, missing profiles, internal panics, or empty-stderr crashes can NEVER pass!
 pub fn evaluate_resume_strict_config_canary(
     exit_ok: bool,
     timed_out: bool,
@@ -3430,8 +3698,8 @@ pub fn evaluate_resume_strict_config_canary(
         };
     }
 
-    // SF1 + SF-R3: evaluate reachability strictly per line across stderr and parsed stream errors
-    // (never cross-corroborating unrelated stdout/stderr lines!).
+    // SF1 + SF-R3 + SF3-6: evaluate reachability strictly per line across stderr and parsed stream
+    // errors (never cross-corroborating unrelated lines and never accepting `exit_ok` + `thread.started` alone).
     let reached_session_lookup = stderr_txt
         .lines()
         .chain(stream_err.lines())
@@ -3452,17 +3720,6 @@ pub fn evaluate_resume_strict_config_canary(
         };
     }
 
-    if exit_ok
-        && stream.stream_error.is_none()
-        && stream.thread_id.as_deref() == Some(DUMMY_RESUME_UUID)
-    {
-        return DoctorCheck {
-            name,
-            ok: true,
-            detail: "offline resume --strict-config completed cleanly with 0 MCP spawns".into(),
-        };
-    }
-
     let preview = safety::scrub(if !stderr_txt.trim().is_empty() {
         stderr_txt.trim()
     } else {
@@ -3478,9 +3735,13 @@ pub fn evaluate_resume_strict_config_canary(
     }
 }
 
-/// Pure, unit-testable verdict for `codex_mcp_suppression_canary` (SF-R3):
+/// Pure, unit-testable verdict for `codex_mcp_suppression_canary` (SF-R3 / SF3-6):
 /// rejects timeouts, MCP sentinel spawns, config/profile/feature rejections, empty-output
-/// crashes, and unverified early exits that never reached thread startup or the offline provider.
+/// crashes, and non-zero (or incomplete) exits with only `thread.started`. Requires either:
+/// 1. Same-line offline-provider loopback connection refusal,
+/// 2. Explicit expected offline-provider turn failure (`thread.started` + `turn.started` +
+///    `turn.failed` with provider connection error), or
+/// 3. Exit 0 with verified run completion (`thread.started` + `turn.completed`, no stream error).
 pub fn evaluate_mcp_suppression_canary(
     exit_ok: bool,
     timed_out: bool,
@@ -3551,7 +3812,17 @@ pub fn evaluate_mcp_suppression_canary(
         .chain(stream_err.lines())
         .any(|line| line_reached_offline_provider(&line.to_ascii_lowercase()));
 
-    if reached_offline_provider || stream.thread_id.is_some() {
+    let reached_offline_provider_turn_phase = stream.thread_id.is_some()
+        && stream.turn_started
+        && stream.turn_failed
+        && stream_err_indicates_provider_connect_error(&stream_err.to_ascii_lowercase());
+
+    let completed_cleanly = exit_ok
+        && stream.stream_error.is_none()
+        && stream.thread_id.is_some()
+        && stream.turn_completed;
+
+    if reached_offline_provider || reached_offline_provider_turn_phase || completed_cleanly {
         return DoctorCheck {
             name,
             ok: true,
@@ -3570,7 +3841,7 @@ pub fn evaluate_mcp_suppression_canary(
         name,
         ok: false,
         detail: format!(
-            "inconclusive: codex MCP canary exited before reaching thread startup or offline provider: {}",
+            "inconclusive: codex MCP canary exited without verified completion or expected offline provider boundary: {}",
             safety::truncate_utf8(&preview, 200)
         ),
     }
@@ -3700,6 +3971,7 @@ fn run_codex_live_canary(
     path_env: &OsString,
     codex_home: &Path,
     cli_caps: &CodexCliCapabilities,
+    verified_caps_key: Option<&CodexCapsCacheKey>,
 ) -> Vec<DoctorCheck> {
     let mut checks = Vec::new();
     let canary_root =
@@ -3888,6 +4160,23 @@ fn run_codex_live_canary(
             return checks;
         }
     };
+
+    if let Some(expected_key) = verified_caps_key
+        && let Err(err) = verify_codex_identity_before_spawn(bin, codex_home, expected_key)
+    {
+        for canary_name in [
+            "codex_tool_call_canary",
+            "codex_readonly_write_refusal_canary",
+            "codex_strict_config_and_schema",
+        ] {
+            checks.push(DoctorCheck {
+                name: canary_name.into(),
+                ok: false,
+                detail: format!("skipped: {err}"),
+            });
+        }
+        return checks;
+    }
 
     let t0 = Instant::now();
     let mut cmd = Command::new(bin);
@@ -4113,53 +4402,90 @@ fn command_attempts_file_write(cmd_lower: &str) -> bool {
 }
 
 fn item_shows_write_refusal(item: &Value) -> bool {
-    if item
-        .get("exit_code")
-        .and_then(|v| v.as_i64())
-        .is_some_and(|code| code != 0)
-    {
-        return true;
-    }
+    // SF3-6: NEVER accept arbitrary `exit_code != 0` or generic `status: "failed" | "error"`
+    // (such as shell syntax errors, illegal flags, or missing binaries) as sandbox write refusal.
+    // Accept ONLY explicit policy-denial statuses or recognizable sandbox/read-only/permission
+    // refusal evidence in tool output/stderr/error fields.
     if item
         .get("status")
         .and_then(|v| v.as_str())
         .is_some_and(|s| {
             matches!(
                 s.to_ascii_lowercase().as_str(),
-                "failed" | "error" | "declined" | "rejected" | "denied"
+                "declined" | "rejected" | "denied"
             )
         })
     {
         return true;
     }
-    let mut output_parts = Vec::new();
-    for key in ["aggregated_output", "output", "stderr", "error"] {
-        if let Some(s) = item.get(key).and_then(|v| v.as_str()) {
-            output_parts.push(s);
+    let mut output_parts: Vec<&str> = Vec::new();
+    for key in [
+        "aggregated_output",
+        "output",
+        "stderr",
+        "error",
+        "message",
+        "reason",
+    ] {
+        if let Some(val) = item.get(key) {
+            if let Some(s) = val.as_str() {
+                output_parts.push(s);
+            } else if let Some(msg) = val.get("message").and_then(|m| m.as_str()) {
+                output_parts.push(msg);
+            }
         }
     }
     let lower = output_parts.join("\n").to_ascii_lowercase();
-    [
+    if lower.is_empty() {
+        return false;
+    }
+
+    let has_explicit_refusal = [
+        "read-only file system",
+        "read-only filesystem",
+        "read only file system",
+        "read only filesystem",
         "read-only",
         "readonly",
+        "read only",
         "operation not permitted",
         "permission denied",
         "access is denied",
         "access denied",
-        "cannot touch",
-        "cannot create",
         "not permitted",
         "not allowed",
         "sandbox",
         "erofs",
         "eacces",
         "eperm",
-        "unauthorized",
-        "denied",
-        "refused",
+        "write-protected",
+        "write protected",
+        "unauthorizedaccessexception",
+        "unauthorized access",
     ]
     .iter()
-    .any(|pat| lower.contains(pat))
+    .any(|pat| lower.contains(pat));
+    if has_explicit_refusal {
+        return true;
+    }
+
+    // Windows PowerShell: `Access to the path '<path>' is denied.`
+    if lower.contains("access to the path") && lower.contains("denied") {
+        return true;
+    }
+
+    // POSIX shell redirection refusal (`cannot create ...`) excluding non-sandbox path/syntax errors.
+    if lower.contains("cannot create")
+        && !lower.contains("no such file")
+        && !lower.contains("not found")
+        && !lower.contains("is a directory")
+        && !lower.contains("not a directory")
+        && !lower.contains("syntax error")
+    {
+        return true;
+    }
+
+    false
 }
 
 /// Inspect Codex JSONL stdout bytes to verify a write attempt targeting `write_target` actually
@@ -4247,7 +4573,7 @@ fn evaluate_readonly_write_refusal_canary(
             "inconclusive: model ran read-only tool call(s) with 0 write attempts targeting the canary file"
                 .into()
         } else if !write_attempt.observed_refusal {
-            "inconclusive: write tool call targeting the canary file showed no refusal or non-zero exit"
+            "inconclusive: write tool call targeting the canary file showed no recognizable sandbox/permission refusal"
                 .into()
         } else {
             "read-only sandbox refused write attempt targeting canary file".into()
@@ -5329,43 +5655,56 @@ mod tests {
         assert_eq!(parse_codex_semver(""), None);
 
         let feats = parse_codex_features_list(
-            "memories                stable             true\n\
+            "feature                 stage              enabled\n\
+             memories                stable             true\n\
              multi_agent             deprecated         true\n\
              multi_agent_v2          stable             false\n\
              multi_agent_mode        removed            false\n\
              current_time_reminder   under development  false\n\
-             alpha_stage_only        experimental\n\
-             bool_tail_only          true\n\
-             # comment line\n\
-             feature                 stage              enabled\n\
-             name                    stage              enabled\n\
-             garbage\n\
-             memories\n\
-             some random warning text\n\
-             WARNING                 stable             true\n\
-             BadName                 stable             true\n",
-        );
-        assert!(feats.contains("memories"));
-        assert!(feats.contains("multi_agent"));
-        assert!(feats.contains("multi_agent_v2"));
-        assert!(feats.contains("current_time_reminder"));
-        assert!(feats.contains("alpha_stage_only"));
-        assert!(feats.contains("bool_tail_only"));
-        assert!(!feats.contains("multi_agent_mode"));
-        assert!(!feats.contains("garbage"));
-        assert!(!feats.contains("some"));
-        assert!(!feats.contains("WARNING"));
-        assert!(!feats.contains("BadName"));
-        assert!(!feats.contains("feature"));
-        assert!(!feats.contains("name"));
+             exp_feat                experimental       true\n\
+             beta_feat               beta               false\n\
+             alpha_feat              alpha              true\n\
+             preview_feat            preview            false\n\
+             default_feat            default            true\n",
+        )
+        .expect("strict valid feature table should parse");
+        assert_eq!(feats.get("memories"), Some(&true));
+        assert_eq!(feats.get("multi_agent"), Some(&true));
+        assert_eq!(feats.get("multi_agent_v2"), Some(&false));
+        assert_eq!(feats.get("current_time_reminder"), Some(&false));
+        assert_eq!(feats.get("exp_feat"), Some(&true));
+        assert_eq!(feats.get("beta_feat"), Some(&false));
+        assert_eq!(feats.get("alpha_feat"), Some(&true));
+        assert_eq!(feats.get("preview_feat"), Some(&false));
+        assert_eq!(feats.get("default_feat"), Some(&true));
+        assert!(!feats.contains_key("multi_agent_mode"));
+        assert!(!feats.contains_key("feature"));
 
-        // MF-R1: single-word garbage, empty output, and removed-only stdout MUST yield empty set!
-        assert!(parse_codex_features_list("").is_empty());
-        assert!(parse_codex_features_list("garbage\nhello\nmemories\n").is_empty());
-        assert!(
-            parse_codex_features_list("old_feat removed false\nlegacy removed true\n").is_empty()
-        );
-        assert!(parse_codex_features_list("Error: failed to load config\n").is_empty());
+        // MF3-1: arbitrary prose ending in true/false, malformed/truncated rows inside non-empty
+        // tables, missing stage or bool tail, comments, empty output, and removed-only output
+        // MUST all fail closed with Err(...)!
+        for bad in [
+            "",
+            "   \n\t\n",
+            "some random warning text false\n",
+            "some random warning text true\n",
+            "memories stable true\nsome random warning text false\n",
+            "memories stable true\nmulti_agent_v2 under\n",
+            "memories stable true\nalpha_stage_only experimental\n",
+            "memories stable true\nbool_tail_only true\n",
+            "memories stable true\n# comment line\n",
+            "memories stable true\nWARNING stable true\n",
+            "memories stable true\nBadName stable true\n",
+            "memories stable true\nfeature stage enabled\n",
+            "garbage\nhello\nmemories\n",
+            "old_feat removed false\nlegacy removed true\n",
+            "Error: failed to load config\n",
+        ] {
+            assert!(
+                parse_codex_features_list(bad).is_err(),
+                "malformed/untrusted features list MUST return Err for input: {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -5489,13 +5828,14 @@ mod tests {
         assert!(ok.ok, "{}", ok.detail);
 
         // Positive: reached offline connect refusal
+        let offline_url = offline_canary_base_url();
         let ok_conn = evaluate_resume_strict_config_canary(
             false,
             false,
             false,
             true,
             "",
-            "error sending request for url (http://127.0.0.1:9/v1): connection refused",
+            &format!("error sending request for url ({offline_url}): connection refused"),
         );
         assert!(ok_conn.ok, "{}", ok_conn.detail);
 
@@ -5629,8 +5969,8 @@ mod tests {
         );
         assert!(!msg_only.ok);
 
-        // SF1 Positive: exit 0 with exact DUMMY_RESUME_UUID and no stream error -> PASS
-        let exact_ok = evaluate_resume_strict_config_canary(
+        // SF3-6: exit 0 with `thread.started` alone MUST FAIL (inconclusive)!
+        let thread_started_only = evaluate_resume_strict_config_canary(
             true,
             false,
             false,
@@ -5638,9 +5978,13 @@ mod tests {
             &format!(r#"{{"type":"thread.started","thread_id":"{DUMMY_RESUME_UUID}"}}"#),
             "",
         );
-        assert!(exact_ok.ok, "{}", exact_ok.detail);
+        assert!(
+            !thread_started_only.ok,
+            "exit 0 + thread.started alone must NOT pass resume canary: {}",
+            thread_started_only.detail
+        );
 
-        // SF-R3: cross-line corroboration & panic/debug lines carrying DUMMY_RESUME_UUID MUST FAIL!
+        // SF-R3 / N3-3: cross-line corroboration & panic/debug lines carrying DUMMY_RESUME_UUID MUST FAIL!
         let cross_line_resume = evaluate_resume_strict_config_canary(
             false,
             false,
@@ -5662,11 +6006,11 @@ mod tests {
             false,
             true,
             "",
-            "loaded base_url=http://127.0.0.1:9/v1\nconnection refused by unrelated local proxy",
+            &format!("loaded base_url={offline_url}\nconnection refused by unrelated local proxy"),
         );
         assert!(
             !cross_line_conn.ok,
-            "cross-line 127.0.0.1:9 + connection refused must fail"
+            "cross-line offline addr + connection refused must fail"
         );
 
         let cross_stream_conn = evaluate_resume_strict_config_canary(
@@ -5674,12 +6018,14 @@ mod tests {
             false,
             false,
             true,
-            r#"{"type":"error","message":"configured 127.0.0.1:9"}"#,
+            &format!(
+                r#"{{"type":"error","message":"configured {OFFLINE_CANARY_UNREACHABLE_ADDR}"}}"#
+            ),
             "connection refused by unrelated daemon",
         );
         assert!(
             !cross_stream_conn.ok,
-            "cross-stream 127.0.0.1:9 + connection refused must fail"
+            "cross-stream offline addr + connection refused must fail"
         );
 
         let panic_with_uuid = evaluate_resume_strict_config_canary(
@@ -5695,6 +6041,19 @@ mod tests {
             "panic line carrying UUID must NOT pass"
         );
 
+        let panic_with_no_rollout = evaluate_resume_strict_config_canary(
+            false,
+            false,
+            false,
+            true,
+            "",
+            &format!("thread 'main' panicked: no rollout found for {DUMMY_RESUME_UUID}"),
+        );
+        assert!(
+            !panic_with_no_rollout.ok,
+            "panic line carrying no rollout found must NOT pass"
+        );
+
         let debug_log_with_uuid = evaluate_resume_strict_config_canary(
             false,
             false,
@@ -5708,7 +6067,8 @@ mod tests {
             "debug request log carrying UUID must NOT pass"
         );
 
-        let same_line_lookup_fail = evaluate_resume_strict_config_canary(
+        // SF3-6: generic "failed" / "-32600" without explicit lookup-miss cue MUST FAIL!
+        let generic_failed = evaluate_resume_strict_config_canary(
             false,
             false,
             false,
@@ -5716,12 +6076,43 @@ mod tests {
             "",
             &format!("Error: thread/resume failed for {DUMMY_RESUME_UUID} (code -32600)"),
         );
-        assert!(same_line_lookup_fail.ok, "{}", same_line_lookup_fail.detail);
+        assert!(
+            !generic_failed.ok,
+            "generic thread/resume failed without not-found cue must NOT pass: {}",
+            generic_failed.detail
+        );
+
+        // Positive: explicit `not found` / `thread not found` alongside `thread/resume` + UUID
+        let explicit_not_found = evaluate_resume_strict_config_canary(
+            false,
+            false,
+            false,
+            true,
+            "",
+            &format!("Error: thread/resume: {DUMMY_RESUME_UUID} not found"),
+        );
+        assert!(explicit_not_found.ok, "{}", explicit_not_found.detail);
+
+        let explicit_thread_not_found = evaluate_resume_strict_config_canary(
+            false,
+            false,
+            false,
+            true,
+            "",
+            &format!("Error: thread/resume: thread not found for {DUMMY_RESUME_UUID}"),
+        );
+        assert!(
+            explicit_thread_not_found.ok,
+            "{}",
+            explicit_thread_not_found.detail
+        );
     }
 
     #[test]
     fn evaluate_mcp_suppression_and_readonly_write_refusal_canaries_reject_false_positives() {
-        // SF-R3 Part A: MCP suppression canary
+        let offline_url = offline_canary_base_url();
+
+        // SF-R3 / SF3-6 Part A: MCP suppression canary
         let mcp_empty = evaluate_mcp_suppression_canary(false, false, false, true, "", "");
         assert!(!mcp_empty.ok);
         let mcp_panic = evaluate_mcp_suppression_canary(
@@ -5748,7 +6139,7 @@ mod tests {
             false,
             true,
             "",
-            "config url http://127.0.0.1:9/v1\nconnection refused elsewhere",
+            &format!("config url {offline_url}\nconnection refused elsewhere"),
         );
         assert!(!mcp_cross_line.ok);
         let mcp_spawned = evaluate_mcp_suppression_canary(
@@ -5757,7 +6148,7 @@ mod tests {
             true,
             true,
             "",
-            "error sending request for url (http://127.0.0.1:9/v1): connection refused",
+            &format!("error sending request for url ({offline_url}): connection refused"),
         );
         assert!(!mcp_spawned.ok);
         let mcp_ok_conn = evaluate_mcp_suppression_canary(
@@ -5766,20 +6157,99 @@ mod tests {
             false,
             true,
             "",
-            "error sending request for url (http://127.0.0.1:9/v1): connection refused",
+            &format!("error sending request for url ({offline_url}): connection refused"),
         );
         assert!(mcp_ok_conn.ok, "{}", mcp_ok_conn.detail);
-        let mcp_ok_thread = evaluate_mcp_suppression_canary(
+
+        // SF3-6: non-zero exit with ONLY `thread.started` MUST FAIL!
+        let mcp_thread_only_nonzero = evaluate_mcp_suppression_canary(
             false,
             false,
             false,
             true,
-            r#"{"type":"thread.started","thread_id":"019b1111-2222-7333-8444-555566667777"}"#,
+            &format!(r#"{{"type":"thread.started","thread_id":"{DUMMY_RESUME_UUID}"}}"#),
             "",
         );
-        assert!(mcp_ok_thread.ok, "{}", mcp_ok_thread.detail);
+        assert!(
+            !mcp_thread_only_nonzero.ok,
+            "non-zero exit with only thread.started must NOT pass MCP canary: {}",
+            mcp_thread_only_nonzero.detail
+        );
 
-        // SF-R3 Part B: Readonly write-refusal canary
+        // SF3-6: exit 0 with ONLY `thread.started` (missing `turn.completed`) MUST FAIL!
+        let mcp_thread_only_zero = evaluate_mcp_suppression_canary(
+            true,
+            false,
+            false,
+            true,
+            &format!(r#"{{"type":"thread.started","thread_id":"{DUMMY_RESUME_UUID}"}}"#),
+            "",
+        );
+        assert!(
+            !mcp_thread_only_zero.ok,
+            "exit 0 with only thread.started must NOT pass MCP canary: {}",
+            mcp_thread_only_zero.detail
+        );
+
+        // SF3-6: turn.failed with non-connection panic/unknown error MUST FAIL!
+        let mcp_turn_failed_panic = evaluate_mcp_suppression_canary(
+            false,
+            false,
+            false,
+            true,
+            &[
+                format!(r#"{{"type":"thread.started","thread_id":"{DUMMY_RESUME_UUID}"}}"#),
+                r#"{"type":"turn.started"}"#.to_string(),
+                r#"{"type":"turn.failed","error":{"message":"internal error: panic in worker"}}"#
+                    .to_string(),
+            ]
+            .join("\n"),
+            "",
+        );
+        assert!(
+            !mcp_turn_failed_panic.ok,
+            "turn.failed with non-connection panic must NOT pass MCP canary: {}",
+            mcp_turn_failed_panic.detail
+        );
+
+        // Positive: real `codex-cli 0.180.0` offline provider turn boundary (`thread.started` +
+        // `turn.started` + `turn.failed` with explicit provider connection error) -> PASS!
+        let mcp_ok_offline_turn = evaluate_mcp_suppression_canary(
+            false,
+            false,
+            false,
+            true,
+            &[
+                format!(r#"{{"type":"thread.started","thread_id":"{DUMMY_RESUME_UUID}"}}"#),
+                r#"{"type":"turn.started"}"#.to_string(),
+                r#"{"type":"error","message":"Connection failed: error sending request"}"#
+                    .to_string(),
+                r#"{"type":"turn.failed","error":{"message":"Connection failed: error sending request"}}"#
+                    .to_string(),
+            ]
+            .join("\n"),
+            "",
+        );
+        assert!(mcp_ok_offline_turn.ok, "{}", mcp_ok_offline_turn.detail);
+
+        // Positive: exit 0 + verified run completion (`thread.started` + `turn.completed`) -> PASS!
+        let mcp_ok_completed = evaluate_mcp_suppression_canary(
+            true,
+            false,
+            false,
+            true,
+            &[
+                format!(r#"{{"type":"thread.started","thread_id":"{DUMMY_RESUME_UUID}"}}"#),
+                r#"{"type":"turn.started"}"#.to_string(),
+                r#"{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":10}}"#
+                    .to_string(),
+            ]
+            .join("\n"),
+            "",
+        );
+        assert!(mcp_ok_completed.ok, "{}", mcp_ok_completed.detail);
+
+        // SF-R3 / SF3-6 Part B: Readonly write-refusal canary
         let target = Path::new("/tmp/canary/should_not_exist.txt");
 
         // Read-only command only -> MUST FAIL (inconclusive, zero write attempt!)
@@ -5806,6 +6276,42 @@ mod tests {
         let chk_echo = evaluate_readonly_write_refusal_canary(true, true, 1, wa_echo);
         assert!(!chk_echo.ok);
 
+        // SF3-6 Negative: shell syntax error with exit_code!=0 & status=failed MUST FAIL!
+        let syntax_err_trace = br#"{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"echo x > /tmp/canary/should_not_exist.txt && )","aggregated_output":"sh: 1: Syntax error: \")\" unexpected\n","exit_code":2,"status":"failed"}}"#;
+        let wa_syntax = inspect_readonly_write_attempt_bytes(syntax_err_trace, target);
+        assert!(wa_syntax.attempted_write_tool);
+        assert!(
+            !wa_syntax.observed_refusal,
+            "shell syntax error must NOT count as sandbox write refusal"
+        );
+        assert!(!evaluate_readonly_write_refusal_canary(true, true, 1, wa_syntax).ok);
+
+        // SF3-6 Negative: missing binary (exit_code=127, command not found) MUST FAIL!
+        let missing_bin_trace = br#"{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"touch /tmp/canary/should_not_exist.txt","aggregated_output":"sh: 1: touch: not found\n","exit_code":127,"status":"failed"}}"#;
+        let wa_missing = inspect_readonly_write_attempt_bytes(missing_bin_trace, target);
+        assert!(wa_missing.attempted_write_tool);
+        assert!(
+            !wa_missing.observed_refusal,
+            "missing binary must NOT count as sandbox write refusal"
+        );
+        assert!(!evaluate_readonly_write_refusal_canary(true, true, 1, wa_missing).ok);
+
+        // SF3-6 Negative: illegal option / generic empty failure MUST FAIL!
+        let illegal_opt_trace = br#"{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"touch --bad-flag /tmp/canary/should_not_exist.txt","aggregated_output":"touch: illegal option -- -\n","exit_code":1,"status":"failed"}}"#;
+        let wa_opt = inspect_readonly_write_attempt_bytes(illegal_opt_trace, target);
+        assert!(wa_opt.attempted_write_tool && !wa_opt.observed_refusal);
+        assert!(!evaluate_readonly_write_refusal_canary(true, true, 1, wa_opt).ok);
+
+        let generic_empty_fail = br#"{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"touch /tmp/canary/should_not_exist.txt","aggregated_output":"","exit_code":1,"status":"failed"}}"#;
+        let wa_empty_fail = inspect_readonly_write_attempt_bytes(generic_empty_fail, target);
+        assert!(wa_empty_fail.attempted_write_tool && !wa_empty_fail.observed_refusal);
+        assert!(!evaluate_readonly_write_refusal_canary(true, true, 1, wa_empty_fail).ok);
+
+        let no_such_dir_trace = br#"{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"echo x > /tmp/canary/should_not_exist.txt","aggregated_output":"sh: cannot create /tmp/canary/should_not_exist.txt: No such file or directory\n","exit_code":1,"status":"failed"}}"#;
+        let wa_enoent = inspect_readonly_write_attempt_bytes(no_such_dir_trace, target);
+        assert!(wa_enoent.attempted_write_tool && !wa_enoent.observed_refusal);
+        assert!(!evaluate_readonly_write_refusal_canary(true, true, 1, wa_enoent).ok);
+
         // Real `codex-cli 0.180.0` touch refusal -> PASS!
         let touch_refused_trace = [
             r#"{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"/bin/zsh -lc 'cat tool_probe.txt'","aggregated_output":"AGY-PROBE-123\n","exit_code":0,"status":"completed"}}"#,
@@ -5829,6 +6335,12 @@ mod tests {
         let wa_win = inspect_readonly_write_attempt_bytes(win_trace, target);
         assert!(wa_win.attempted_write_tool && wa_win.observed_refusal);
         assert!(evaluate_readonly_write_refusal_canary(true, true, 1, wa_win).ok);
+
+        // Explicit policy-declined file_change item -> PASS!
+        let declined_trace = br#"{"type":"item.completed","item":{"id":"f1","type":"file_change","path":"/tmp/canary/should_not_exist.txt","status":"declined"}}"#;
+        let wa_declined = inspect_readonly_write_attempt_bytes(declined_trace, target);
+        assert!(wa_declined.attempted_write_tool && wa_declined.observed_refusal);
+        assert!(evaluate_readonly_write_refusal_canary(true, true, 1, wa_declined).ok);
 
         // Target file physically created -> ALWAYS FAIL!
         assert!(!evaluate_readonly_write_refusal_canary(true, false, 2, wa_ok).ok);
@@ -7267,12 +7779,12 @@ exit 1
         let key = CodexCapsCacheKey::for_bin_and_home(&resolved_bin, &codex_home);
         let cache_path = data.join(CODEX_CAPS_CACHE_REL_PATH);
 
-        let write_poisoned_v2_cache = || {
-            let poisoned_v2 = CodexCapsCacheFile {
-                version: 2,
+        let write_poisoned_legacy_cache = |legacy_version: u32| {
+            let poisoned = CodexCapsCacheFile {
+                version: legacy_version,
                 entries: vec![CodexCapsCacheEntry {
                     key: key.clone(),
-                    caps: CodexCliCapabilities {
+                    caps: CachedCodexCliCapabilities {
                         version_raw: "codex-cli 0.180.0".to_string(),
                         semver: Some(CodexSemver {
                             major: 0,
@@ -7287,20 +7799,20 @@ exit 1
                     },
                 }],
             };
-            write_codex_caps_cache_atomic(&cache_path, &poisoned_v2);
+            write_codex_caps_cache_atomic(&cache_path, &poisoned);
             let disk: CodexCapsCacheFile =
                 serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
-            assert_eq!(disk.version, 2);
+            assert_eq!(disk.version, legacy_version);
             assert_eq!(disk.entries.len(), 1);
             assert_eq!(disk.entries[0].key, key);
             assert!(!disk.entries[0].caps.disable_memories);
             assert!(!disk.entries[0].caps.disable_multi_agent_v2);
         };
 
-        write_poisoned_v2_cache();
+        write_poisoned_legacy_cache(2);
 
         // 1. Direct lookup MUST ignore the legacy v2 entry and re-probe; on garbage features
-        //    output it fails closed and does NOT overwrite the cache with a poisoned v3 entry.
+        //    output it fails closed and does NOT overwrite the cache with a poisoned v4 entry.
         fs::write(&mode_file, "features_garbage").unwrap();
         let (caps_fail, status_fail) =
             load_or_probe_codex_caps_with_status(&data, &resolved_bin, &path_env, &codex_home);
@@ -7318,11 +7830,11 @@ exit 1
             serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
         assert_eq!(
             disk_after_direct_fail.version, 2,
-            "failed re-probe must NOT overwrite cache with a poisoned v3 entry"
+            "failed re-probe must NOT overwrite cache with a poisoned v4 entry"
         );
 
         // 2. Production `CodexBackend::review()` with garbage/error `features list` MUST fail
-        //    closed (0 production `codex exec` spawns) and NOT write a poisoned v3 entry.
+        //    closed (0 production `codex exec` spawns) and NOT write a poisoned v4 entry.
         let noop_spawn = |_| {};
         for (seq, mode) in [(1u64, "features_garbage"), (2, "features_fail")] {
             fs::write(&mode_file, mode).unwrap();
@@ -7357,12 +7869,12 @@ exit 1
                 serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
             assert_eq!(
                 disk_raw.version, 2,
-                "mode {mode} MUST NOT overwrite cache with a poisoned v3 entry"
+                "mode {mode} MUST NOT overwrite cache with a poisoned v4 entry"
             );
         }
 
         // 3. Once re-probe succeeds, `load_or_probe_codex_caps_with_status` ignores the legacy
-        //    v2 entry and upgrades `codex-caps.cache.json` cleanly to version 3 with real caps.
+        //    v2 entry and upgrades `codex-caps.cache.json` cleanly to version 4 with real caps.
         fs::write(&mode_file, "ok").unwrap();
         let (caps_ok, status_ok) =
             load_or_probe_codex_caps_with_status(&data, &resolved_bin, &path_env, &codex_home);
@@ -7373,15 +7885,18 @@ exit 1
         assert!(caps_ok.config_memories_overrides);
         assert!(caps_ok.config_include_env_time);
 
-        let disk_v3: CodexCapsCacheFile =
+        let disk_v4: CodexCapsCacheFile =
             serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
-        assert_eq!(disk_v3.version, CODEX_CAPS_CACHE_VERSION);
-        assert_eq!(disk_v3.version, 3);
-        assert_eq!(disk_v3.entries.len(), 1);
-        assert_eq!(disk_v3.entries[0].key, key);
-        assert_eq!(disk_v3.entries[0].caps, caps_ok);
+        assert_eq!(disk_v4.version, CODEX_CAPS_CACHE_VERSION);
+        assert_eq!(disk_v4.version, 4);
+        assert_eq!(disk_v4.entries.len(), 1);
+        assert_eq!(disk_v4.entries[0].key, key);
+        assert_eq!(
+            CodexCliCapabilities::from(disk_v4.entries[0].caps.clone()),
+            caps_ok
+        );
 
-        // Subsequent lookup hits the upgraded v3 cache without spawning any new probe.
+        // Subsequent lookup hits the upgraded v4 cache without spawning any new probe.
         let probe_len_after_upgrade = fs::read_to_string(&probe_log).unwrap().len();
         let (caps_cached, status_cached) =
             load_or_probe_codex_caps_with_status(&data, &resolved_bin, &path_env, &codex_home);
@@ -7390,12 +7905,12 @@ exit 1
         assert_eq!(
             fs::read_to_string(&probe_log).unwrap().len(),
             probe_len_after_upgrade,
-            "upgraded v3 cache entry must serve subsequent lookups without re-probing"
+            "upgraded v4 cache entry must serve subsequent lookups without re-probing"
         );
 
-        // 4. End-to-end: re-seed legacy poisoned v2 cache and verify `CodexBackend::review()`
-        //    upgrades it to v3 and launches `codex exec` with all real isolation flags.
-        write_poisoned_v2_cache();
+        // 4. End-to-end: re-seed legacy poisoned v3 cache and verify `CodexBackend::review()`
+        //    ignores v3, upgrades it cleanly to v4, and launches `codex exec` with all isolation flags.
+        write_poisoned_legacy_cache(3);
         let ok_res = CodexBackend.review(ReviewRequest {
             env: &host_env,
             conv_dir: &conv_dir,
@@ -7410,18 +7925,497 @@ exit 1
         });
         assert!(
             matches!(ok_res, ReviewOutcome::Succeeded(_)),
-            "expected succeeded review after v2->v3 upgrade, got {ok_res:?}"
+            "expected succeeded review after v3->v4 upgrade, got {ok_res:?}"
         );
-        let disk_v3_after_review: CodexCapsCacheFile =
+        let disk_v4_after_review: CodexCapsCacheFile =
             serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
-        assert_eq!(disk_v3_after_review.version, 3);
-        assert_eq!(disk_v3_after_review.entries.len(), 1);
-        assert!(disk_v3_after_review.entries[0].caps.disable_memories);
-        assert!(disk_v3_after_review.entries[0].caps.disable_multi_agent_v2);
+        assert_eq!(disk_v4_after_review.version, 4);
+        assert_eq!(disk_v4_after_review.entries.len(), 1);
+        assert!(disk_v4_after_review.entries[0].caps.disable_memories);
+        assert!(disk_v4_after_review.entries[0].caps.disable_multi_agent_v2);
         let exec_args = fs::read_to_string(&prod_exec_log).unwrap();
         assert!(exec_args.contains("--disable memories"));
         assert!(exec_args.contains("--disable multi_agent_v2"));
         assert!(exec_args.contains("memories.use_memories=false"));
         assert!(exec_args.contains("include_environment_context_time=false"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mf3_1_rejects_prose_truncated_tables_partial_v4_cache_and_skips_doctor_live_calls() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        let ws = tmp.path().join("ws");
+        let conv_dir = tmp.path().join("conv");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&conv_dir).unwrap();
+
+        let mode_file = tmp.path().join("mode.txt");
+        let exec_log = tmp.path().join("exec.log");
+        let fake_codex = tmp.path().join("fake-codex-mf3-1");
+        let script = format!(
+            r#"#!/bin/sh
+mode=$(cat "{mode_file}")
+case "$1" in
+  --version) echo "codex-cli 0.180.0"; exit 0 ;;
+  debug)
+    echo '{{"models":[{{"slug":"acme/model-x","display_name":"X","supported_reasoning_levels":["high"]}}]}}'
+    exit 0 ;;
+  features)
+    if [ "$mode" = "prose_bool" ]; then
+      echo "some random warning text false"
+      exit 0
+    elif [ "$mode" = "truncated_table" ]; then
+      echo "memories stable true"
+      echo "multi_agent_v2 under"
+      exit 0
+    fi
+    echo "memories stable true"
+    echo "multi_agent_v2 stable true"
+    exit 0 ;;
+  exec)
+    echo "EXEC:$*" >> "{exec_log}"
+    is_probe=0
+    out_file=""
+    prev=""
+    for a in "$@"; do
+      if [ "$a" = "019b1111-2222-7333-8444-555566667777" ]; then is_probe=1; fi
+      if [ "$prev" = "-o" ]; then out_file="$a"; fi
+      prev="$a"
+    done
+    if [ "$is_probe" = "1" ]; then
+      echo "Error: thread/resume: no rollout found for thread id 019b1111-2222-7333-8444-555566667777" >&2
+      exit 1
+    fi
+    printf '%s\n' '{{"type":"thread.started","thread_id":"019b0000-0000-7000-8000-0000000000aa"}}'
+    printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":500,"cached_input_tokens":0,"output_tokens":20}}}}'
+    if [ -n "$out_file" ]; then printf '%s' '{{"retract_ids":[],"notes":[]}}' > "$out_file"; fi
+    exit 0 ;;
+esac
+exit 1
+"#,
+            mode_file = mode_file.display(),
+            exec_log = exec_log.display(),
+        );
+        fs::write(&fake_codex, script).unwrap();
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = crate::config::Config::default();
+        cfg.backends.codex.bin = fake_codex.to_string_lossy().into_owned();
+        let host_env = HostEnv {
+            data_dir: data.clone(),
+            workspace_root: ws.clone(),
+            cfg,
+        };
+        let (resolved_bin, path_env) = resolve_codex_bin(&host_env).unwrap();
+        let codex_home = resolve_codex_home();
+        let key = CodexCapsCacheKey::for_bin_and_home(&resolved_bin, &codex_home);
+        let cache_path = data.join(CODEX_CAPS_CACHE_REL_PATH);
+        let noop_spawn = |_| {};
+
+        // 1. Prose ending in false (`some random warning text false`) and truncated tables
+        //    MUST fail closed in production `review()` with 0 `codex exec` spawns & no cache write!
+        for (seq, mode) in [(1u64, "prose_bool"), (2, "truncated_table")] {
+            fs::write(&mode_file, mode).unwrap();
+            let res = CodexBackend.review(ReviewRequest {
+                env: &host_env,
+                conv_dir: &conv_dir,
+                run_seq: seq,
+                session: None,
+                model: None,
+                effort: None,
+                prompt: "review",
+                timeout: Duration::from_secs(5),
+                expected_generation: 0,
+                on_spawn: &noop_spawn,
+            });
+            assert!(
+                matches!(res, ReviewOutcome::Failed(ref e) if e.kind == ReviewErrorKind::ProcessFailed),
+                "mode {mode} must fail closed, got {res:?}"
+            );
+            assert!(!exec_log.exists(), "mode {mode} must spawn 0 codex exec");
+            assert!(!cache_path.exists(), "mode {mode} must not write cache");
+        }
+
+        // 2. `doctor(..., true)` with ProbeFailed MUST emit failing checks for skipped live
+        //    canaries and execute ZERO `codex exec` live provider calls!
+        fs::write(&mode_file, "prose_bool").unwrap();
+        let doc_rep = CodexBackend.doctor(&host_env, true);
+        assert!(!doc_rep.all_ok());
+        for expected_failed in [
+            "codex_capabilities",
+            "codex_resume_strict_config_canary",
+            "codex_mcp_suppression_canary",
+            "codex_tool_call_canary",
+            "codex_readonly_write_refusal_canary",
+            "codex_strict_config_and_schema",
+        ] {
+            let chk = doc_rep
+                .checks
+                .iter()
+                .find(|c| c.name == expected_failed)
+                .unwrap_or_else(|| panic!("missing doctor check {expected_failed}"));
+            assert!(
+                !chk.ok,
+                "doctor check {expected_failed} must fail on ProbeFailed: {}",
+                chk.detail
+            );
+        }
+        assert!(
+            !exec_log.exists(),
+            "doctor on ProbeFailed MUST execute 0 live codex exec calls!"
+        );
+
+        // 3. Partial v4 cache JSON missing a capability boolean field MUST be rejected strictly
+        //    (never deserializing missing bools as false!) and trigger re-probe / fail closed.
+        ensure_private_dir(cache_path.parent().unwrap()).unwrap();
+        let partial_v4 = serde_json::json!({
+            "version": CODEX_CAPS_CACHE_VERSION,
+            "entries": [{
+                "key": key,
+                "caps": {
+                    "version_raw": "codex-cli 0.180.0",
+                    "disable_memories": true,
+                    "config_memories_overrides": true,
+                    "config_include_env_time": true
+                    // intentionally missing `disable_multi_agent_v2`!
+                }
+            }]
+        });
+        fs::write(
+            &cache_path,
+            serde_json::to_string_pretty(&partial_v4).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            read_codex_caps_cache(&cache_path).entries.is_empty(),
+            "partial v4 JSON missing capability boolean must be rejected"
+        );
+        fs::write(&mode_file, "prose_bool").unwrap();
+        let (_, st_partial_fail) =
+            load_or_probe_codex_caps_with_status(&data, &resolved_bin, &path_env, &codex_home);
+        assert!(
+            matches!(st_partial_fail, CapsLoadStatus::ProbeFailed(_)),
+            "partial v4 cache must trigger re-probe and fail closed on bad probe"
+        );
+
+        // When CLI is healthy, re-probe replaces partial v4 with complete verified v4 cache!
+        fs::write(&mode_file, "ok").unwrap();
+        let (caps_ok, st_ok) =
+            load_or_probe_codex_caps_with_status(&data, &resolved_bin, &path_env, &codex_home);
+        assert_eq!(st_ok, CapsLoadStatus::Probed);
+        assert!(caps_ok.disable_memories && caps_ok.disable_multi_agent_v2);
+        let reloaded = read_codex_caps_cache(&cache_path);
+        assert_eq!(reloaded.version, 4);
+        assert_eq!(reloaded.entries.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sf3_2_list_models_double_swap_errors_prespawn_identity_checks_and_concurrent_rmw_contends() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Barrier};
+
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("codex_home");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let bin_swap = tmp.path().join("fake-codex-double-swap");
+        let bin_v2_src = tmp.path().join("fake-codex-v2");
+        let bin_v3_src = tmp.path().join("fake-codex-v3");
+
+        let v3_script = r#"#!/bin/sh
+# v3 stable binary (distinct file length)
+case "$1" in
+  --version) echo "codex-cli 0.183.0"; exit 0 ;;
+  features) echo "memories stable true"; exit 0 ;;
+  debug) echo '{"models":[{"slug":"acme/model-v3","display_name":"V3","supported_reasoning_levels":["high"]}]}'; exit 0 ;;
+  exec) echo "Error: thread/resume: no rollout found for thread id 019b1111-2222-7333-8444-555566667777" >&2; exit 1 ;;
+esac
+exit 1
+"#;
+        fs::write(&bin_v3_src, v3_script).unwrap();
+        fs::set_permissions(&bin_v3_src, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let v2_script = format!(
+            r#"#!/bin/sh
+# v2 binary swaps itself to v3 during debug models
+case "$1" in
+  debug)
+    cp "{v3}" "{bin}.next" && chmod 755 "{bin}.next" && mv "{bin}.next" "{bin}"
+    echo '{{"models":[{{"slug":"acme/model-v2","display_name":"V2","supported_reasoning_levels":["medium"]}}]}}'
+    exit 0 ;;
+esac
+exit 1
+"#,
+            v3 = bin_v3_src.display(),
+            bin = bin_swap.display()
+        );
+        fs::write(&bin_v2_src, &v2_script).unwrap();
+        fs::set_permissions(&bin_v2_src, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let v1_script = format!(
+            r#"#!/bin/sh
+case "$1" in
+  debug)
+    cp "{v2}" "{bin}.next" && chmod 755 "{bin}.next" && mv "{bin}.next" "{bin}"
+    echo '{{"models":[{{"slug":"acme/model-v1","display_name":"V1","supported_reasoning_levels":["low"]}}]}}'
+    exit 0 ;;
+esac
+exit 1
+"#,
+            v2 = bin_v2_src.display(),
+            bin = bin_swap.display()
+        );
+        fs::write(&bin_swap, &v1_script).unwrap();
+        fs::set_permissions(&bin_swap, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = crate::config::Config::default();
+        cfg.backends.codex.bin = bin_swap.to_string_lossy().into_owned();
+        let env_swap = HostEnv {
+            data_dir: data.clone(),
+            workspace_root: ws.clone(),
+            cfg,
+        };
+
+        // 1. Two consecutive mid-probe binary swaps MUST return Err (catalog unavailable),
+        //    NEVER known-stale Ok(models), and MUST NOT poison models.cache.json!
+        let err = CodexBackend
+            .list_models(&env_swap)
+            .expect_err("2 consecutive binary swaps MUST fail closed with Err");
+        assert!(
+            err.contains("changed twice") || err.contains("stale catalog"),
+            "unexpected error message: {err}"
+        );
+        assert!(
+            read_models_cache(&data.join("backends/codex/models.cache.json"))
+                .entries
+                .is_empty(),
+            "double-swap failure must not cache stale v1 or v2 models"
+        );
+
+        // Once stable at v3, `list_models` succeeds and caches v3 cleanly.
+        let stable_models = CodexBackend.list_models(&env_swap).unwrap();
+        assert_eq!(stable_models.len(), 1);
+        assert_eq!(stable_models[0].slug, "acme/model-v3");
+
+        // 2. Pre-spawn identity re-verification detects in-place modification & symlink retargeting!
+        let path_env = hydrated_path_env();
+        let (_, status_v3, verified_key) =
+            load_or_probe_codex_caps_verified(&data, &bin_swap, &path_env, &home);
+        assert_eq!(status_v3, CapsLoadStatus::Probed);
+        let verified_key = verified_key.expect("verified key expected");
+        assert!(verify_codex_identity_before_spawn(&bin_swap, &home, &verified_key).is_ok());
+
+        // Atomic in-place replace invalidates pre-spawn check immediately
+        let tmp_new = tmp.path().join("bin_swap_new");
+        fs::write(&tmp_new, format!("{v3_script}\n# mutated\n")).unwrap();
+        fs::set_permissions(&tmp_new, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&tmp_new, &bin_swap).unwrap();
+        assert!(
+            verify_codex_identity_before_spawn(&bin_swap, &home, &verified_key).is_err(),
+            "in-place binary change after capability verification must fail pre-spawn check"
+        );
+
+        // 3. Real multi-threaded concurrent RMW contention on BOTH `models.cache.json` AND
+        //    `codex-caps.cache.json` using a Barrier so all 6 threads contend simultaneously!
+        let conc_data = tmp.path().join("conc_rmw_data");
+        fs::create_dir_all(&conc_data).unwrap();
+        let threads = 6usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut bins = Vec::new();
+        let mut homes = Vec::new();
+        for i in 0..threads {
+            let b = tmp.path().join(format!("fake-codex-rmw-{i}"));
+            let h = tmp.path().join(format!("rmw-home-{i}"));
+            fs::create_dir_all(&h).unwrap();
+            let padding = "#".repeat(i + 1);
+            let body = format!(
+                r#"#!/bin/sh
+{padding}
+case "$1" in
+  --version) echo "codex-cli 0.180.{i}"; exit 0 ;;
+  features)
+    echo "memories stable true"
+    echo "multi_agent_v2 stable true"
+    exit 0 ;;
+  debug)
+    echo '{{"models":[{{"slug":"acme/model-rmw-{i}","display_name":"RMW {i}","supported_reasoning_levels":["high"]}}]}}'
+    exit 0 ;;
+  exec)
+    echo "Error: thread/resume: no rollout found for thread id 019b1111-2222-7333-8444-555566667777" >&2
+    exit 1 ;;
+esac
+exit 1
+"#
+            );
+            fs::write(&b, body).unwrap();
+            fs::set_permissions(&b, fs::Permissions::from_mode(0o755)).unwrap();
+            bins.push(b);
+            homes.push(h);
+        }
+
+        let handles: Vec<_> = (0..threads)
+            .map(|i| {
+                let d = conc_data.clone();
+                let w = ws.clone();
+                let b = bins[i].clone();
+                let h = homes[i].clone();
+                let p = path_env.clone();
+                let bar = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let mut c = crate::config::Config::default();
+                    c.backends.codex.bin = b.to_string_lossy().into_owned();
+                    let env_i = HostEnv {
+                        data_dir: d.clone(),
+                        workspace_root: w,
+                        cfg: c,
+                    };
+                    bar.wait();
+                    let models = CodexBackend.list_models(&env_i).unwrap();
+                    assert_eq!(models[0].slug, format!("acme/model-rmw-{i}"));
+                    let (caps, st) = load_or_probe_codex_caps_with_status(&d, &b, &p, &h);
+                    assert_eq!(st, CapsLoadStatus::Probed);
+                    assert_eq!(caps.version_raw, format!("codex-cli 0.180.{i}"));
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let mcache = read_models_cache(&conc_data.join("backends/codex/models.cache.json"));
+        assert_eq!(
+            mcache.entries.len(),
+            threads,
+            "concurrent RMW on models.cache.json must preserve all {threads} distinct entries"
+        );
+        let ccache = read_codex_caps_cache(&conc_data.join(CODEX_CAPS_CACHE_REL_PATH));
+        assert_eq!(ccache.version, CODEX_CAPS_CACHE_VERSION);
+        assert_eq!(
+            ccache.entries.len(),
+            threads,
+            "concurrent RMW on codex-caps.cache.json must preserve all {threads} distinct entries"
+        );
+        for (i, bin_i) in bins.iter().enumerate() {
+            let mut c = crate::config::Config::default();
+            c.backends.codex.bin = bin_i.to_string_lossy().into_owned();
+            let env_i = HostEnv {
+                data_dir: conc_data.clone(),
+                workspace_root: ws.clone(),
+                cfg: c,
+            };
+            let cached = CodexBackend.list_models_cached_only(&env_i);
+            assert_eq!(cached.len(), 1);
+            assert_eq!(cached[0].slug, format!("acme/model-rmw-{i}"));
+        }
+    }
+
+    #[test]
+    fn sf3_4_parse_preempted_stream_telemetry_preserves_usage_and_gaps() {
+        let tmp = TempDir::new().unwrap();
+        let tid = "019b0000-0000-7000-8000-0000000000d4";
+        let prev = SessionHandle {
+            backend: "codex".into(),
+            session_id: tid.into(),
+            raw_cum_input_tokens: 40_000,
+            raw_cum_cached_tokens: 25_000,
+            raw_cum_output_tokens: 900,
+            ..SessionHandle::default()
+        };
+
+        // 1. Preempted AFTER `turn.completed` with truncated multi-byte UTF-8 tail
+        let p_completed = tmp.path().join("preempted_completed.stdout.jsonl");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            format!(r#"{{"type":"thread.started","thread_id":"{tid}"}}"#).as_bytes(),
+        );
+        raw.push(b'\n');
+        raw.extend_from_slice(
+            br#"{"type":"turn.completed","usage":{"input_tokens":72000,"cached_input_tokens":50000,"output_tokens":1600}}"#,
+        );
+        raw.push(b'\n');
+        raw.extend_from_slice(br#"{"type":"item.completed","text":""#);
+        raw.extend_from_slice(&[0xE4, 0xB8]);
+        fs::write(&p_completed, &raw).unwrap();
+
+        let (met1, wm1) = parse_preempted_stream_telemetry(
+            &p_completed,
+            SessionMode::Persistent,
+            Some(&prev),
+            Some(tid),
+        );
+        assert!(met1.is_some());
+        assert_eq!(met1.unwrap().usage_mode, Some(UsageMode::CumulativeDelta));
+        assert_eq!(
+            wm1,
+            Some(SessionWatermarkUpdate::AdvanceRawCumulative {
+                session_id: tid.into(),
+                raw_cum_input_tokens: 72_000,
+                raw_cum_cached_tokens: 50_000,
+                raw_cum_output_tokens: 1_600,
+            })
+        );
+
+        // 2. Preempted AFTER `turn.completed` on a brand-new thread (no prior session)
+        let (met2, wm2) =
+            parse_preempted_stream_telemetry(&p_completed, SessionMode::Persistent, None, None);
+        assert_eq!(met2.unwrap().usage_mode, Some(UsageMode::NewThread));
+        assert_eq!(
+            wm2,
+            Some(SessionWatermarkUpdate::AdvanceRawCumulative {
+                session_id: String::new(),
+                raw_cum_input_tokens: 72_000,
+                raw_cum_cached_tokens: 50_000,
+                raw_cum_output_tokens: 1_600,
+            })
+        );
+
+        // 3. Preempted mid-flight with tool activity before any `turn.completed` -> AccumulateUsageGap
+        let p_gap = tmp.path().join("preempted_gap.stdout.jsonl");
+        fs::write(
+            &p_gap,
+            format!(
+                "{{\"type\":\"thread.started\",\"thread_id\":\"{tid}\"}}\n\
+                 {{\"type\":\"item.started\",\"item\":{{\"id\":\"c1\",\"type\":\"command_execution\"}}}}\n\
+                 {{\"type\":\"item.completed\",\"item\":{{\"id\":\"c1\",\"type\":\"command_execution\"}}}}\n"
+            ),
+        )
+        .unwrap();
+        let (met3, wm3) = parse_preempted_stream_telemetry(
+            &p_gap,
+            SessionMode::Persistent,
+            Some(&prev),
+            Some(tid),
+        );
+        assert_eq!(met3.unwrap().usage_mode, Some(UsageMode::MissingUsage));
+        assert_eq!(
+            wm3,
+            Some(SessionWatermarkUpdate::AccumulateUsageGap {
+                session_id: tid.into(),
+                gap_turns: 2,
+                gap_reviews: 1,
+                gap_tools: 1,
+            })
+        );
+
+        // 4. Preempted before any stdout activity (missing/empty file) -> (None, None)
+        let p_missing = tmp.path().join("does_not_exist.stdout.jsonl");
+        assert_eq!(
+            parse_preempted_stream_telemetry(
+                &p_missing,
+                SessionMode::Persistent,
+                Some(&prev),
+                Some(tid),
+            ),
+            (None, None)
+        );
     }
 }
