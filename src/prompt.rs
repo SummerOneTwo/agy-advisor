@@ -315,13 +315,38 @@ pub fn render_quarantine_evidence(
 }
 
 pub fn render_update_prompt(input: &UpdateRenderInput<'_>) -> String {
+    render_update_prompt_with_max_step(input, None)
+}
+
+/// Like `render_update_prompt`, accepting an explicit `prepared_max_step` (e.g. `FinalTarget.through_step`
+/// or the prepared page's bounded max step) so empty batches and historical pages never fall back to
+/// a future turn's `state.branch_max_step` (SF-R4), and scrubbing all re-injected receipts, pending
+/// notes, and inflight notes BEFORE truncation (MF-R8).
+pub fn render_update_prompt_with_max_step(
+    input: &UpdateRenderInput<'_>,
+    prepared_max_step: Option<i64>,
+) -> String {
     let mut out = String::new();
+    let fallback_step = prepared_max_step
+        .or_else(|| (input.batch.max_step >= 0).then_some(input.batch.max_step))
+        .or_else(|| (input.batch.last_step >= 0).then_some(input.batch.last_step))
+        .or_else(|| {
+            (input.state.review_cursor.max_reviewed_step >= 0)
+                .then_some(input.state.review_cursor.max_reviewed_step)
+        })
+        .unwrap_or(0)
+        .max(0);
     let first_step = if input.batch.first_step >= 0 {
         input.batch.first_step
     } else {
-        input.state.branch_max_step.max(0)
+        fallback_step
     };
-    let last_step = input.batch.last_step.max(first_step);
+    let batch_hi = input.batch.max_step.max(input.batch.last_step);
+    let last_step = if input.batch.first_step >= 0 {
+        batch_hi.max(first_step)
+    } else {
+        fallback_step
+    };
 
     out.push_str(&format!(
         "### Session update\nturn {} · steps {}–{}\n",
@@ -333,7 +358,13 @@ pub fn render_update_prompt(input: &UpdateRenderInput<'_>) -> String {
             .receipts
             .iter()
             .map(|r| match &r.detail {
-                Some(d) => format!("{}={}({})@step{}", r.note_id, r.action, d, r.step),
+                Some(d) => {
+                    // MF-R8: Scrub BEFORE truncating so secrets spanning truncation boundaries
+                    // can never leak half-masked into re-injected prompts.
+                    let scrubbed = safety::scrub(d);
+                    let bounded = safety::truncate_utf8_strict(&scrubbed, 160, "...");
+                    format!("{}={}({})@step{}", r.note_id, r.action, bounded, r.step)
+                }
                 None => format!("{}={}@step{}", r.note_id, r.action, r.step),
             })
             .collect();
@@ -341,7 +372,7 @@ pub fn render_update_prompt(input: &UpdateRenderInput<'_>) -> String {
     }
 
     if let Some(note) = input.reconcile_note {
-        out.push_str(&format!("[Host note: {}]\n", note));
+        out.push_str(&format!("[Host note: {}]\n", safety::scrub(note)));
     }
 
     if let Some(rw) = input.rewind {
@@ -378,19 +409,24 @@ pub fn render_update_prompt(input: &UpdateRenderInput<'_>) -> String {
     }
 
     if !input.pending_notes.is_empty() {
+        let ref_step = prepared_max_step.unwrap_or_else(|| {
+            if input.prepared_source_turn < input.state.human_turn_seq {
+                last_step
+            } else {
+                input.state.branch_max_step.max(last_step)
+            }
+        });
         out.push_str("\n[undelivered deferred notes — the primary agent has NOT seen these yet]\n");
         for item in input.pending_notes {
-            let ago = input
-                .state
-                .branch_max_step
-                .saturating_sub(item.note.source_step)
-                .max(0);
+            let ago = ref_step.saturating_sub(item.note.source_step).max(0);
+            // MF-R8: Always scrub pending note text before injecting into prompt.
+            let scrubbed_note = safety::scrub(&item.note.note);
             out.push_str(&format!(
                 "- id=\"{}\" ({}, {} steps ago): {}\n",
                 item.note.id,
                 item.note.severity.as_str(),
                 ago,
-                item.note.note
+                scrubbed_note
             ));
         }
         out.push_str(
@@ -403,11 +439,13 @@ pub fn render_update_prompt(input: &UpdateRenderInput<'_>) -> String {
             "\n[currently inflight to primary agent — being shown right now, do not repeat]\n",
         );
         for item in input.inflight_notes {
+            // MF-R8: Always scrub inflight note text BEFORE truncating to 200 bytes.
+            let scrubbed_note = safety::scrub(&item.note.note);
             out.push_str(&format!(
                 "- id=\"{}\" ({}): {}\n",
                 item.note.id,
                 item.note.severity.as_str(),
-                safety::truncate_utf8(&item.note.note, 200)
+                safety::truncate_utf8(&scrubbed_note, 200)
             ));
         }
     }
@@ -473,7 +511,23 @@ pub fn compose_full_prompt(
     ctx: &LoadedContext,
     update_input: &UpdateRenderInput<'_>,
 ) -> String {
-    let update = render_update_prompt(update_input);
+    compose_full_prompt_with_max_step(
+        include_system,
+        verification_tools_prompt,
+        ctx,
+        update_input,
+        None,
+    )
+}
+
+pub fn compose_full_prompt_with_max_step(
+    include_system: bool,
+    verification_tools_prompt: &str,
+    ctx: &LoadedContext,
+    update_input: &UpdateRenderInput<'_>,
+    prepared_max_step: Option<i64>,
+) -> String {
+    let update = render_update_prompt_with_max_step(update_input, prepared_max_step);
     if include_system {
         let sys = render_system_prompt(
             verification_tools_prompt,
@@ -541,6 +595,8 @@ mod tests {
             capped_mid_stream: false,
             page_facts: Default::default(),
             rendered_text: text.into(),
+            batch_modified_paths: Default::default(),
+            batch_modified_paths_overflowed: false,
             next_cursor: Default::default(),
         }
     }
@@ -748,5 +804,191 @@ mod tests {
         let hist_out = render_update_prompt(&hist_in);
         assert!(hist_out.contains("turn 5 · steps"));
         assert!(!hist_out.contains("[workspace] git status"));
+    }
+
+    #[test]
+    fn mf_r8_scrubs_pending_inflight_and_receipt_secrets_before_truncation() {
+        use crate::config::Severity;
+        use crate::outbox::OutboxNote;
+        use crate::state::NoteProvenance;
+        use std::path::PathBuf;
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = Config::default();
+        let state = State {
+            human_turn_seq: 2,
+            branch_max_step: 12,
+            ..State::default()
+        };
+        let batch = sample_batch("[step 10] AGENT:\n  Normal update.");
+
+        // Place secrets right across the 160 B receipt truncation boundary AND the 200 B inflight
+        // truncation boundary, plus in a legacy pending note and reconcile note!
+        let pad_145 = "p".repeat(145);
+        let pad_185 = "q".repeat(185);
+        let receipt_secret = "sk-proj-receiptboundary1234567890abcdef";
+        let inflight_secret = "ghp_inflightboundary1234567890abcdef";
+        let pending_secret = "AKIAIOSFODNN7EXAMPLE";
+        let reconcile_secret = "Bearer supersecrettoken1234567890abcdef";
+
+        let pending_note = SelectedNote {
+            note: OutboxNote {
+                id: "n_legacy_1".into(),
+                generation: 0,
+                source_step: 8,
+                created_inv: 1,
+                seq: 1,
+                severity: Severity::Concern,
+                note: format!("Legacy note leaked key {pending_secret} in body."),
+                created_at_ms: 1000,
+                is_card: false,
+                created_turn: Some(2),
+                provenance: NoteProvenance::Legacy,
+                unknown_origin_turn: false,
+            },
+            path: PathBuf::from("/tmp/n_legacy_1.json"),
+        };
+        let inflight_note = SelectedNote {
+            note: OutboxNote {
+                id: "n_inflight_1".into(),
+                generation: 0,
+                source_step: 9,
+                created_inv: 1,
+                seq: 2,
+                severity: Severity::Blocker,
+                note: format!("{pad_185} {inflight_secret} trailing"),
+                created_at_ms: 1001,
+                is_card: false,
+                created_turn: Some(2),
+                provenance: NoteProvenance::WipOrPaused,
+                unknown_origin_turn: false,
+            },
+            path: PathBuf::from("/tmp/n_inflight_1.json"),
+        };
+        let receipts = vec![Receipt {
+            note_id: "suppressed".into(),
+            action: "suppressed_duplicate".into(),
+            step: 7,
+            detail: Some(format!("{pad_145} {receipt_secret} tail")),
+        }];
+        let reconcile_text = format!("Prior note mentioned {reconcile_secret}");
+
+        let input = UpdateRenderInput {
+            batch: &batch,
+            boundary: BatchBoundary::InProgress,
+            prepared_source_turn: 2,
+            remaining_live_concerns: 2,
+            pending_notes: &[pending_note],
+            inflight_notes: &[inflight_note],
+            receipts: &receipts,
+            reconcile_note: Some(&reconcile_text),
+            rewind: None,
+            digest: None,
+            focus: None,
+            state: &state,
+            workspace_root: tmp.path(),
+            cfg: &cfg,
+        };
+        let full = compose_full_prompt_with_max_step(
+            true,
+            "read-only shell",
+            &LoadedContext::default(),
+            &input,
+            Some(12),
+        );
+
+        // ZERO raw secrets or half-truncated secret prefixes may appear!
+        assert!(!full.contains("receiptboundary"), "{full}");
+        assert!(!full.contains("sk-proj-receipt"), "{full}");
+        assert!(!full.contains("inflightboundary"), "{full}");
+        assert!(!full.contains("ghp_inflight"), "{full}");
+        assert!(!full.contains(pending_secret), "{full}");
+        assert!(!full.contains("supersecrettoken"), "{full}");
+        assert!(full.contains("[REDACTED:AWS_KEY]"), "{full}");
+        assert!(full.contains("[REDACTED:BEARER]"), "{full}");
+        // Receipt and inflight secrets spanned the truncation boundary; scrubbing first guarantees
+        // the raw tokens were replaced with `[REDACTED:...` before truncation cut the line!
+        assert!(full.contains("[REDACTED:A"), "{full}");
+        assert!(full.contains("[REDACTED:GH_"), "{full}");
+    }
+
+    #[test]
+    fn sf_r4_empty_batch_header_uses_prepared_max_step_never_future_branch_max_step() {
+        use crate::config::Severity;
+        use crate::outbox::OutboxNote;
+        use crate::state::{NoteProvenance, ReviewCursor};
+        use std::path::PathBuf;
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = Config::default();
+        let state = State {
+            human_turn_seq: 3,
+            branch_max_step: 99,
+            review_cursor: ReviewCursor {
+                max_reviewed_step: 15,
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+        let mut empty_batch = sample_batch("");
+        empty_batch.first_step = -1;
+        empty_batch.last_step = 15;
+        empty_batch.max_step = 15;
+        empty_batch.meaningful_steps = 0;
+
+        let hist_note = SelectedNote {
+            note: OutboxNote {
+                id: "n_hist".into(),
+                generation: 0,
+                source_step: 12,
+                created_inv: 1,
+                seq: 1,
+                severity: Severity::Concern,
+                note: "Historical concern at step 12.".into(),
+                created_at_ms: 1000,
+                is_card: true,
+                created_turn: Some(1),
+                provenance: NoteProvenance::WipOrPaused,
+                unknown_origin_turn: false,
+            },
+            path: PathBuf::from("/tmp/n_hist.json"),
+        };
+
+        let input = UpdateRenderInput {
+            batch: &empty_batch,
+            boundary: BatchBoundary::Final,
+            prepared_source_turn: 1,
+            remaining_live_concerns: 0,
+            pending_notes: &[hist_note],
+            inflight_notes: &[],
+            receipts: &[],
+            reconcile_note: None,
+            rewind: None,
+            digest: None,
+            focus: None,
+            state: &state,
+            workspace_root: tmp.path(),
+            cfg: &cfg,
+        };
+
+        // Explicit prepared_max_step = Some(20) -> header shows 20–20, ago = 8 (never 99!)
+        let out_explicit = render_update_prompt_with_max_step(&input, Some(20));
+        assert!(
+            out_explicit.contains("### Session update\nturn 1 · steps 20–20\n"),
+            "{out_explicit}"
+        );
+        assert!(
+            out_explicit.contains("(concern, 8 steps ago)"),
+            "{out_explicit}"
+        );
+        assert!(!out_explicit.contains("99"), "{out_explicit}");
+
+        // Even with prepared_max_step = None -> falls back to batch.max_step (15), never future 99!
+        let out_default = render_update_prompt(&input);
+        assert!(
+            out_default.contains("### Session update\nturn 1 · steps 15–15\n"),
+            "{out_default}"
+        );
+        assert!(!out_default.contains("99"), "{out_default}");
     }
 }

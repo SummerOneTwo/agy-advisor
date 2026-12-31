@@ -4901,14 +4901,31 @@ if [ "$1" = "features" ] && [ "$2" = "list" ]; then
   echo "multi_agent_v2 stable true"
   exit 0
 fi
+if [ "$1" = "debug" ]; then
+  echo '{"models":[{"slug":"acme/model-x","display_name":"Model X","supported_reasoning_levels":["low","high"]}]}'
+  exit 0
+fi
 OUT=""
+RESUME_ID=""
+PREV=""
 while [ $# -gt 0 ]; do
+  if [ "$PREV" = "resume" ]; then
+    RESUME_ID="$1"
+  fi
   if [ "$1" = "-o" ]; then
+    PREV=""
     shift
     OUT="$1"
+    shift
+    continue
   fi
+  PREV="$1"
   shift
 done
+if [ "$RESUME_ID" = "019b1111-2222-7333-8444-555566667777" ]; then
+  echo "Error: thread/resume: no rollout found for thread id $RESUME_ID" >&2
+  exit 1
+fi
 cat >/dev/null
 printf '{"retract_ids":[],"notes":[]}\n' > "$OUT"
 printf '{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":0,"output_tokens":20}}\n'
@@ -5601,5 +5618,274 @@ fn mf5_guard_save_failure_retains_needs_guard_reset_and_blocks_stale_prior_advic
     assert!(
         rev_log.contains("guard_save_error"),
         "failed guard.save MUST log guard_save_error to reviewer.jsonl:\n{rev_log}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mf_r2_config_change_during_model_resolve_rerenders_batch_and_drops_reasoning_and_redacted_file()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    let codex_home = tmp.path().join("codex-home");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(ws.join("vault")).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+
+    let vault_file = ws.join("vault/payroll.txt");
+    fs::write(&vault_file, "PAYROLL_PLAIN_SENTINEL_12345").unwrap();
+
+    let conv_id = "conv-mfr2-e2e";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    ob.ensure_dirs().unwrap();
+    let tr = tmp.path().join("transcript.jsonl");
+    let lines = [
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nReview payroll reader\n</USER_REQUEST>"}"#.to_string(),
+        format!(
+            r#"{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","thinking":"E2E_PRIVATE_THINKING_SENTINEL","tool_calls":[{{"name":"read_file","args":{{"Path":{}}}}}]}}"#,
+            serde_json::to_string(&serde_json::to_string(&vault_file.to_string_lossy()).unwrap())
+                .unwrap()
+        ),
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"PAYROLL_PLAIN_SENTINEL_12345"}"#.to_string(),
+    ];
+    fs::write(&tr, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let flag_file = tmp.path().join("cfg_flipped");
+    let fake_codex = tmp.path().join("fake-codex-mfr2.sh");
+    let global_cfg = data.join("advisor.toml");
+    // Mock Codex binary: on the first `debug models` call (after initial Config::load & read_batch,
+    // before state.lock!), tightens global advisor.toml to `include_reasoning = false` and adds
+    // `redact_path_globs = ["vault/**"]`.
+    let script = format!(
+        r#"#!/bin/sh
+CFG="{}"
+FLAG="{}"
+BIN="{}"
+case "$1" in
+  --version)
+    echo "codex-cli 0.180.0"
+    exit 0
+    ;;
+  features)
+    echo "memories stable true"
+    echo "multi_agent_v2 stable true"
+    exit 0
+    ;;
+  debug)
+    if [ ! -f "$FLAG" ]; then
+      touch "$FLAG"
+      cat > "$CFG" <<EOF
+backend = "codex"
+min_batch_steps = 1
+include_reasoning = false
+redact_path_globs = ["vault/**"]
+[backends.codex]
+bin = "$BIN"
+session_mode = "ephemeral"
+EOF
+    fi
+    echo '{{"models":[{{"slug":"acme/model-x","display_name":"Model X","supported_reasoning_levels":["low","high"]}}]}}'
+    exit 0
+    ;;
+  exec)
+    OUT=""
+    RESUME_ID=""
+    PREV=""
+    for a in "$@"; do
+      if [ "$PREV" = "resume" ]; then RESUME_ID="$a"; fi
+      if [ "$PREV" = "-o" ]; then OUT="$a"; fi
+      PREV="$a"
+    done
+    if [ "$RESUME_ID" = "019b1111-2222-7333-8444-555566667777" ]; then
+      echo "Error: thread/resume: no rollout found for thread id $RESUME_ID" >&2
+      exit 1
+    fi
+    cat >/dev/null
+    if [ -n "$OUT" ]; then printf '{{"retract_ids":[],"notes":[]}}\n' > "$OUT"; fi
+    printf '{{"type":"turn.completed","usage":{{"input_tokens":500,"cached_input_tokens":0,"output_tokens":20}}}}\n'
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+        global_cfg.display(),
+        flag_file.display(),
+        fake_codex.display(),
+    );
+    fs::write(&fake_codex, script).unwrap();
+    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        &global_cfg,
+        format!(
+            "backend = \"codex\"\nmin_batch_steps = 1\ninclude_reasoning = true\n[backends.codex]\nbin = {:?}\nsession_mode = \"ephemeral\"\n",
+            fake_codex.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let mut st = agy_advisor::state::State {
+        conv_id: conv_id.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        transcript_path: tr.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    agy_advisor::transcript::sync_transcript(&mut st, &ob, &tr).unwrap();
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    let ask = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("CODEX_HOME", &codex_home)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        ask.status.success(),
+        "ctl ask failed: {}",
+        String::from_utf8_lossy(&ask.stderr)
+    );
+    assert!(
+        flag_file.exists(),
+        "mock codex debug models must have mutated advisor.toml"
+    );
+
+    let prompt = fs::read_dir(conv_dir.join("run"))
+        .unwrap()
+        .flatten()
+        .find_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            (n.starts_with("000001-") && n.ends_with(".prompt.md"))
+                .then(|| fs::read_to_string(e.path()).unwrap())
+        })
+        .expect("missing 000001 prompt");
+
+    assert!(
+        !prompt.contains("E2E_PRIVATE_THINKING_SENTINEL"),
+        "MF-R2 E2E: re-rendered prompt MUST NOT contain thinking after include_reasoning=false:\n{prompt}"
+    );
+    assert!(
+        !prompt.contains("PAYROLL_PLAIN_SENTINEL_12345"),
+        "MF-R2 E2E: re-rendered prompt MUST NOT contain newly redacted vault file contents:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("[redacted: sensitive path]"),
+        "MF-R2 E2E: re-rendered prompt must show redaction marker:\n{prompt}"
+    );
+    let rev_log = fs::read_to_string(conv_dir.join("reviewer.jsonl")).unwrap();
+    assert!(rev_log.contains("config_change_rerender"), "{rev_log}");
+}
+
+#[test]
+fn sf_r6_rotation_digest_downgrades_history_read_edited_in_live_batch() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("src/engine.rs"), "updated disk state after edit\n").unwrap();
+
+    let conv_id = "conv-sfr6-e2e";
+    let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
+    let ob = agy_advisor::outbox::Outbox::new(&conv_dir);
+    ob.ensure_dirs().unwrap();
+    let tr = tmp.path().join("transcript.jsonl");
+
+    let old_read = format!("OLD_ENGINE_HEAD_{}_OLD_ENGINE_TAIL", "e".repeat(3000));
+    let hist_lines = [
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nFix engine.rs\n</USER_REQUEST>"}"#.to_string(),
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"src/engine.rs\""}}]}"#.to_string(),
+        format!(
+            r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":{}}}"#,
+            serde_json::to_string(&old_read).unwrap()
+        ),
+    ];
+    let live_lines = [
+        r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/engine.rs\"","Target":"\"old\"","Replacement":"\"new\""}}]}"#.to_string(),
+        r#"{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#.to_string(),
+    ];
+    let hist_prefix = format!("{}\n", hist_lines.join("\n"));
+    let full = format!("{hist_prefix}{}\n", live_lines.join("\n"));
+    fs::write(&tr, &full).unwrap();
+
+    let spec = tmp.path().join("spec.json");
+    fs::write(
+        &spec,
+        serde_json::to_vec(&json!({ "responses": [{ "retract_ids": [], "notes": [] }] })).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        data.join("advisor.toml"),
+        format!(
+            "backend = \"script\"\nmin_batch_steps = 1\nread_file_render = \"locator\"\n[backends.script]\nspec_path = {:?}\n",
+            spec.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let mut st = agy_advisor::state::State {
+        conv_id: conv_id.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        transcript_path: tr.to_string_lossy().into_owned(),
+        needs_context_digest: true,
+        ..Default::default()
+    };
+    agy_advisor::transcript::sync_transcript(&mut st, &ob, &tr).unwrap();
+    st.review_cursor = agy_advisor::state::ReviewCursor {
+        byte_offset: hist_prefix.len() as u64,
+        line_no: hist_lines.len() as u64,
+        max_reviewed_step: 2,
+        current_turn_seq: 1,
+        ..Default::default()
+    };
+    agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
+
+    let ask = Command::new(bin_path())
+        .args([
+            "ctl",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--conv",
+            conv_id,
+            "ask",
+        ])
+        .env("AGY_ADVISOR_SCRIPT_SPEC", &spec)
+        .env_remove("AGY_ADVISOR_CHILD")
+        .output()
+        .unwrap();
+    assert!(
+        ask.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ask.stderr)
+    );
+
+    let prompt = fs::read_dir(conv_dir.join("run"))
+        .unwrap()
+        .flatten()
+        .find_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            (n.starts_with("000001-") && n.ends_with(".prompt.md"))
+                .then(|| fs::read_to_string(e.path()).unwrap())
+        })
+        .expect("missing 000001 prompt");
+
+    assert!(prompt.contains("[Context digest"), "{prompt}");
+    assert!(
+        !prompt.contains("content omitted"),
+        "SF-R6 E2E: history read of live-edited file must downgrade from Locator to Compact:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("OLD_ENGINE_HEAD_") && prompt.contains("OLD_ENGINE_TAIL"),
+        "SF-R6 E2E: downgraded Compact rendering must keep historical read excerpt:\n{prompt}"
     );
 }

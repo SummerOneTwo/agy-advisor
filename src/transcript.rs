@@ -101,6 +101,14 @@ pub struct TranscriptBatch {
     pub capped_mid_stream: bool,
     pub page_facts: PageFacts,
     pub rendered_text: String,
+    /// Non-sensitive paths edited anywhere inside this live batch (even across an in-batch
+    /// `USER_INPUT` boundary), passed to `build_structured_digest_with_live_edits` so rotation
+    /// digests never emit stale on-disk `Locator` pointers for files edited in the live batch
+    /// (SF-R6).
+    pub batch_modified_paths: BTreeSet<String>,
+    /// True if `batch_modified_paths` reached `MAX_TURN_MODIFIED_PATHS` or any sensitive edit
+    /// occurred in this live batch (disabling `Locator` masking in the paired rotation digest).
+    pub batch_modified_paths_overflowed: bool,
     pub next_cursor: ReviewCursor,
 }
 
@@ -521,6 +529,11 @@ pub fn prescan_tail_seed(
         };
         let mut local_turn_seq = 0u64;
         let mut meta_tool_steps: std::collections::BTreeSet<i64> = Default::default();
+        // MF-R3: When starting mid-file (`chosen_start > 0`), `in_ctrl` is UNVERIFIED until an
+        // explicit `USER_INPUT` is observed inside the scan window. Track observed `(step, is_ctrl)`
+        // user-turn anchors so rewinds also restore `ctrl_verified` accurately.
+        let mut ctrl_verified = chosen_start == 0;
+        let mut seen_user_turns: Vec<(i64, bool)> = Vec::new();
 
         if has_line {
             let slice_lines = chosen_slice.iter().filter(|&&b| b == b'\n').count() as u64;
@@ -564,9 +577,16 @@ pub fn prescan_tail_seed(
                         res.user_turn_steps.retain(|&s| s < idx);
                         let popped = before - res.user_turn_steps.len();
                         local_turn_seq = local_turn_seq.saturating_sub(popped as u64);
+                        seen_user_turns.retain(|&(s, _)| s < idx);
                         res.branch_max = idx.saturating_sub(1);
                         res.in_plan = res.two_phase;
-                        res.in_ctrl = false;
+                        if let Some(&(_, was_ctrl)) = seen_user_turns.last() {
+                            res.in_ctrl = was_ctrl;
+                            ctrl_verified = true;
+                        } else {
+                            res.in_ctrl = false;
+                            ctrl_verified = chosen_start == 0;
+                        }
                         res.trailing_open_user_turn = None;
                         res.awaiting_host_stop_step = None;
                         res.turn_substantive_tools = 0;
@@ -610,11 +630,14 @@ pub fn prescan_tail_seed(
 
                     if step.step_type == "USER_INPUT" {
                         let req = extract_user_request(&step.content);
+                        ctrl_verified = true;
                         if is_control_command(&req) {
                             res.in_ctrl = true;
+                            seen_user_turns.push((idx, true));
                             res.trailing_open_user_turn = None;
                         } else {
                             res.in_ctrl = false;
+                            seen_user_turns.push((idx, false));
                             if res.two_phase {
                                 res.in_plan = true;
                             }
@@ -685,6 +708,7 @@ pub fn prescan_tail_seed(
                                         is_non_read_only: sig.is_non_read_only,
                                         is_edit: sig.is_edit,
                                         is_priority: sig.is_priority,
+                                        ctrl_verified: ctrl_verified && !res.in_ctrl,
                                     },
                                 );
                             }
@@ -712,6 +736,7 @@ pub fn prescan_tail_seed(
                                     is_non_read_only: sig.is_non_read_only,
                                     is_edit: sig.is_edit,
                                     is_priority: sig.is_priority,
+                                    ctrl_verified: ctrl_verified && !res.in_ctrl,
                                 },
                             );
                         }
@@ -1244,6 +1269,45 @@ fn is_still_running_system_msg(content: &str) -> bool {
     content.to_ascii_lowercase().contains("still running")
 }
 
+/// True ONLY when a `SYSTEM_MESSAGE` carries an explicit host terminal task envelope (rather than
+/// a mid-run progress update that merely quotes a subprocess `exit 0` — SF-R8).
+fn has_terminal_task_envelope(content: &str) -> bool {
+    if is_still_running_system_msg(content) {
+        return false;
+    }
+    let low = content.to_ascii_lowercase();
+    if low.contains("task finished with result:")
+        || low.contains("task finished:")
+        || low.contains("command finished")
+    {
+        return true;
+    }
+    if let Some(pos) = low.find("content=") {
+        let after = low[pos + "content=".len()..].trim_start();
+        for prefix in [
+            "command failed with exit",
+            "command exited with",
+            "process exited with",
+            "exited with exit ",
+            "exited with code",
+            "exited with status",
+            "exit code",
+            "exit status",
+            "command timed out",
+            "task timed out",
+            "command killed by signal",
+            "command terminated by signal",
+            "process killed by signal",
+            "process terminated by signal",
+        ] {
+            if after.starts_with(prefix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// True ONLY for explicit structured host task-completion headers (never bare `"completed"` or
 /// `"exited"` in arbitrary progress output) without failure/error indicators (MF6).
 /// Used solely to transition a matched `Running` background task to `Unknown` (finished with
@@ -1317,6 +1381,35 @@ pub fn build_structured_digest_with_budget(
     state: &State,
     target: DigestTarget,
     prior_advice: &[PriorDeliveredAdvice],
+    max_bytes: usize,
+    cfg: &Config,
+    reader_budget: FullReaderBudget,
+) -> StructuredDigest {
+    build_structured_digest_with_live_edits(
+        transcript_path,
+        state,
+        target,
+        prior_advice,
+        None,
+        false,
+        max_bytes,
+        cfg,
+        reader_budget,
+    )
+}
+
+/// Like `build_structured_digest_with_budget`, also accepting the prepared live batch's
+/// `live_modified_paths` and `live_modified_paths_overflowed` so files read in history and
+/// modified later in the live batch on a rotation turn never emit stale disk `Locator` pointers
+/// (SF-R6).
+#[allow(clippy::too_many_arguments)]
+pub fn build_structured_digest_with_live_edits(
+    transcript_path: &Path,
+    state: &State,
+    target: DigestTarget,
+    prior_advice: &[PriorDeliveredAdvice],
+    live_modified_paths: Option<&BTreeSet<String>>,
+    live_modified_paths_overflowed: bool,
     max_bytes: usize,
     cfg: &Config,
     reader_budget: FullReaderBudget,
@@ -1471,7 +1564,7 @@ pub fn build_structured_digest_with_budget(
                 state
                     .step_meta
                     .get(&step_idx)
-                    .is_some_and(|m| m.start_offset == line_offset)
+                    .is_some_and(|m| m.start_offset == line_offset && m.ctrl_verified)
             };
 
             let mut ctrl_verified = !window_clipped || single_turn_non_ctrl_proven;
@@ -1487,11 +1580,25 @@ pub fn build_structured_digest_with_budget(
             let redact_globs = cfg.build_redact_globset();
 
             // Pass 1 (in-memory over parsed_rows): pre-collect non-sensitive edited paths across
-            // verified live rows (plus current-turn modified paths from cursor) so files edited
-            // anywhere in the digest window are NEVER replaced with stale disk `Locator` pointers!
+            // verified live rows (plus current-turn modified paths from cursor and the prepared
+            // live batch — SF-R6) so files edited anywhere in the digest window or live batch
+            // are NEVER replaced with stale disk `Locator` pointers!
             let mut modified_paths: BTreeSet<String> =
                 state.review_cursor.turn_modified_paths.clone();
-            let mut modified_paths_overflowed = state.review_cursor.turn_modified_paths_overflowed;
+            let mut modified_paths_overflowed = state.review_cursor.turn_modified_paths_overflowed
+                || live_modified_paths_overflowed;
+            if let Some(live_paths) = live_modified_paths {
+                for p in live_paths {
+                    if !modified_paths.contains(p) {
+                        if modified_paths.len() < MAX_TURN_MODIFIED_PATHS {
+                            modified_paths.insert(p.clone());
+                        } else {
+                            modified_paths_overflowed = true;
+                            break;
+                        }
+                    }
+                }
+            }
             {
                 let mut pre_ctrl_verified = !window_clipped || single_turn_non_ctrl_proven;
                 let mut pre_in_ctrl = false;
@@ -1913,10 +2020,14 @@ pub fn build_structured_digest_with_budget(
                                 });
                             if let Some(cidx) = matched_idx {
                                 let entry = &mut cmd_entries[cidx];
+                                // SF-R8: Check `is_still_running_system_msg` and explicit terminal
+                                // task envelope BEFORE `detect_command_body_verdict` so progress
+                                // updates mentioning a subprocess `exit 0` never prematurely close
+                                // the parent `Running` task as `Succeeded`.
                                 if is_still_running_system_msg(&step.content) {
                                     // NotificationTimeoutSeconds progress update: task is still running.
                                     entry.outcome = CmdOutcome::Running;
-                                } else {
+                                } else if has_terminal_task_envelope(&step.content) {
                                     match render::detect_command_body_verdict(&step.content) {
                                         CommandBodyVerdict::Failed { exit_code } => {
                                             entry.outcome = CmdOutcome::Failed;
@@ -2546,6 +2657,7 @@ pub fn sync_transcript(
                     is_non_read_only: false,
                     is_edit: false,
                     is_priority: false,
+                    ctrl_verified: true,
                 },
             );
             continue;
@@ -2561,6 +2673,9 @@ pub fn sync_transcript(
                 is_control_turn: false,
             });
         }
+
+        let sync_ctrl_verified =
+            state.trusted_dead_range_floor_offset == 0 || !state.user_turn_steps.is_empty();
 
         if step.step_type == "PLANNER_RESPONSE" && step.status == "DONE" {
             for (i, tc) in step.tool_calls.iter().enumerate() {
@@ -2600,6 +2715,7 @@ pub fn sync_transcript(
                         is_non_read_only: false,
                         is_edit: false,
                         is_priority: false,
+                        ctrl_verified: sync_ctrl_verified,
                     },
                 );
             } else if !step_is_meta_only_planner(&step) {
@@ -2648,6 +2764,7 @@ pub fn sync_transcript(
                         is_non_read_only: sig.is_non_read_only,
                         is_edit: sig.is_edit,
                         is_priority: sig.is_priority,
+                        ctrl_verified: sync_ctrl_verified,
                     },
                 );
             }
@@ -2686,6 +2803,7 @@ pub fn sync_transcript(
                         is_non_read_only: sig.is_non_read_only,
                         is_edit: sig.is_edit,
                         is_priority: sig.is_priority,
+                        ctrl_verified: sync_ctrl_verified,
                     },
                 );
             }
@@ -2828,6 +2946,8 @@ pub fn read_batch_with_ceiling_in_workspace(
             ..PageFacts::default()
         },
         rendered_text: String::new(),
+        batch_modified_paths: BTreeSet::new(),
+        batch_modified_paths_overflowed: false,
         next_cursor: cursor.clone(),
     };
 
@@ -2975,6 +3095,7 @@ pub fn read_batch_with_ceiling_in_workspace(
                         &redact_globs,
                     ) {
                         next_cursor.turn_modified_paths_overflowed = true;
+                        batch.batch_modified_paths_overflowed = true;
                     } else {
                         for p in render::extract_non_sensitive_edit_paths(
                             tc,
@@ -2982,6 +3103,13 @@ pub fn read_batch_with_ceiling_in_workspace(
                             &redact_globs,
                         ) {
                             next_cursor.record_turn_modified_path(p.clone());
+                            if !batch.batch_modified_paths.contains(&p) {
+                                if batch.batch_modified_paths.len() < MAX_TURN_MODIFIED_PATHS {
+                                    batch.batch_modified_paths.insert(p.clone());
+                                } else {
+                                    batch.batch_modified_paths_overflowed = true;
+                                }
+                            }
                             edited_keys.push(p);
                         }
                     }
@@ -5009,6 +5137,358 @@ mod tests {
                 && b_sens.rendered_text.contains("SIBLING_HEAD_"),
             "sensitive apply_patch must conservatively downgrade earlier Locator chunk:\n{}",
             b_sens.rendered_text
+        );
+    }
+
+    #[test]
+    fn mf_r3_clipped_tail_seed_control_turn_sets_ctrl_verified_false_and_never_leaks_into_digest() {
+        let tmp = TempDir::new().unwrap();
+        let conv_dir = tmp.path().join("conv");
+        fs::create_dir_all(&conv_dir).unwrap();
+        let tr = tmp.path().join("transcript_mfr3.jsonl");
+        let cfg = Config::default();
+
+        // Case A: A >350 KiB `/advisor status` control turn whose USER_INPUT falls BEFORE the
+        // initial 320 KiB tail-seed window, followed by a real non-control USER_INPUT.
+        let mut lines = vec![
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n/advisor status\n</USER_REQUEST>"}"#.to_string(),
+        ];
+        let pad_4k = "c".repeat(4000);
+        let mut step = 1i64;
+        // Push ~360 KiB of `/advisor` control-turn rows so step 0 falls before the 320 KiB window
+        for _ in 0..90 {
+            lines.push(format!(
+                r#"{{"step_index":{step},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"CLIPPED_CTRL_PLANNER_SECRET {pad_4k}","tool_calls":[{{"name":"run_command","args":{{"CommandLine":"\"agy-advisor ctl status\""}}}}]}}"#
+            ));
+            lines.push(format!(
+                r#"{{"step_index":{},"source":"MODEL","type":"GENERIC","status":"DONE","content":"CLIPPED_CTRL_GENERIC_SECRET"}}"#,
+                step + 1
+            ));
+            step += 2;
+        }
+        let real_user_step = step;
+        lines.push(format!(
+            r#"{{"step_index":{real_user_step},"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nReal user goal after clipped control turn\n</USER_REQUEST>"}}"#
+        ));
+        step += 1;
+        let real_planner_step = step;
+        lines.push(format!(
+            r#"{{"step_index":{real_planner_step},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Real post-control reply","tool_calls":[{{"name":"edit_file","args":{{"Path":"\"src/real_change.rs\""}}}}]}}"#
+        ));
+        lines.push(format!(
+            r#"{{"step_index":{},"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}}"#,
+            step + 1
+        ));
+        step += 2;
+
+        let body = format!("{}\n", lines.join("\n"));
+        assert!(body.len() as u64 > 340 * 1024);
+        fs::write(&tr, &body).unwrap();
+
+        // Real pipeline: prescan_tail_seed -> apply_prescanned_tail_seed -> persist/load -> build_structured_digest
+        let scanned = prescan_tail_seed(&tr, false, "").unwrap().unwrap();
+        assert!(
+            scanned.chosen_start > 0,
+            "tail seed must start mid-file after step 0 USER_INPUT"
+        );
+        let mut st = State {
+            conv_id: "conv-mfr3".into(),
+            transcript_path: tr.to_string_lossy().into_owned(),
+            ..State::default()
+        };
+        apply_prescanned_tail_seed(&mut st, scanned);
+        // Every step_meta before real_user_step MUST have ctrl_verified == false; after -> true!
+        let mut saw_unverified = false;
+        for (&s, meta) in &st.step_meta {
+            if s < real_user_step {
+                assert!(
+                    !meta.ctrl_verified,
+                    "pre-USER_INPUT mid-file tail-seeded step {s} must have ctrl_verified=false"
+                );
+                saw_unverified = true;
+            } else {
+                assert!(
+                    meta.ctrl_verified,
+                    "post-USER_INPUT step {s} must have ctrl_verified=true"
+                );
+            }
+        }
+        assert!(saw_unverified, "expected pre-USER_INPUT step_meta entries");
+
+        crate::state::persist_state(&conv_dir, &mut st).unwrap();
+        let loaded = crate::state::load_state(&conv_dir).unwrap().unwrap();
+
+        let digest = build_structured_digest(
+            &tr,
+            &loaded,
+            DigestTarget {
+                target_turn_seq: loaded.human_turn_seq,
+                before_offset: body.len() as u64,
+                batch_first_step: Some(step),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            &[],
+            DIGEST_MAX_BYTES,
+            &cfg,
+        );
+        assert!(
+            !digest.text.contains("CLIPPED_CTRL_PLANNER_SECRET")
+                && !digest.text.contains("CLIPPED_CTRL_GENERIC_SECRET")
+                && !digest.text.contains("agy-advisor ctl status"),
+            "clipped /advisor control-turn steps MUST NEVER leak into digest:\n{}",
+            digest.text
+        );
+        assert!(
+            digest
+                .text
+                .contains("Real user goal after clipped control turn"),
+            "real turn goal after control turn must be recovered:\n{}",
+            digest.text
+        );
+        assert!(
+            digest.text.contains("src/real_change.rs [succeeded]"),
+            "real turn edits must appear in ledger:\n{}",
+            digest.text
+        );
+
+        // Case B: Clipped >1.1 MiB /advisor control turn with ZERO USER_INPUT in any tail window!
+        let tr_huge = tmp.path().join("transcript_mfr3_huge.jsonl");
+        let mut huge_lines = vec![
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n/advisor logs\n</USER_REQUEST>"}"#.to_string(),
+        ];
+        let pad_8k = "x".repeat(8000);
+        let mut hstep = 1i64;
+        for _ in 0..150 {
+            huge_lines.push(format!(
+                r#"{{"step_index":{hstep},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"HUGE_CTRL_SECRET {pad_8k}","tool_calls":[{{"name":"run_command","args":{{"CommandLine":"\"agy-advisor ctl logs\""}}}}]}}"#
+            ));
+            huge_lines.push(format!(
+                r#"{{"step_index":{},"source":"MODEL","type":"GENERIC","status":"DONE","content":"HUGE_CTRL_OUT"}}"#,
+                hstep + 1
+            ));
+            hstep += 2;
+        }
+        let huge_body = format!("{}\n", huge_lines.join("\n"));
+        assert!(huge_body.len() as u64 > 1024 * 1024);
+        fs::write(&tr_huge, &huge_body).unwrap();
+
+        let scanned_huge = prescan_tail_seed(&tr_huge, false, "").unwrap().unwrap();
+        assert!(scanned_huge.chosen_start > 0);
+        let mut st_huge = State {
+            conv_id: "conv-mfr3-huge".into(),
+            transcript_path: tr_huge.to_string_lossy().into_owned(),
+            ..State::default()
+        };
+        apply_prescanned_tail_seed(&mut st_huge, scanned_huge);
+        assert!(st_huge.user_turn_steps.is_empty());
+        assert!(st_huge.step_meta.values().all(|m| !m.ctrl_verified));
+        let d_huge = build_structured_digest(
+            &tr_huge,
+            &st_huge,
+            DigestTarget {
+                target_turn_seq: 0,
+                before_offset: huge_body.len() as u64,
+                batch_first_step: Some(hstep),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            &[],
+            DIGEST_MAX_BYTES,
+            &cfg,
+        );
+        assert!(
+            !d_huge.text.contains("HUGE_CTRL_SECRET")
+                && !d_huge.text.contains("HUGE_CTRL_OUT")
+                && !d_huge.text.contains("agy-advisor ctl logs"),
+            "huge clipped /advisor turn with no in-window USER_INPUT must leak nothing:\n{}",
+            d_huge.text
+        );
+    }
+
+    #[test]
+    fn sf_r6_live_batch_edit_downgrades_history_read_from_locator_to_compact() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/hot.rs"), "new edited disk content\n").unwrap();
+
+        let tr = tmp.path().join("transcript_sfr6.jsonl");
+        let old_read_body = format!("HISTORY_READ_HEAD_{}_HISTORY_READ_TAIL", "h".repeat(3000));
+        let hist_lines = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nRefactor hot.rs\n</USER_REQUEST>"}"#.to_string(),
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"src/hot.rs\""}}]}"#.to_string(),
+            format!(
+                r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":{}}}"#,
+                serde_json::to_string(&old_read_body).unwrap()
+            ),
+        ];
+        let live_lines = [
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"src/hot.rs\"","Target":"\"old\"","Replacement":"\"new\""}}]}"#.to_string(),
+            r#"{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}"#.to_string(),
+            // Even if a subsequent USER_INPUT appears in the SAME live batch (clearing next_cursor.turn_modified_paths),
+            // batch.batch_modified_paths still retains `src/hot.rs` for the paired rotation digest!
+            r#"{"step_index":5,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nFollow up\n</USER_REQUEST>"}"#.to_string(),
+        ];
+        let hist_text = format!("{}\n", hist_lines.join("\n"));
+        let full_text = format!("{hist_text}{}\n", live_lines.join("\n"));
+        fs::write(&tr, &full_text).unwrap();
+
+        let cfg = Config {
+            read_file_render: crate::config::ReadFileRenderMode::Locator,
+            ..Config::default()
+        };
+        let st = State {
+            workspace_root: ws.to_string_lossy().into_owned(),
+            human_turn_seq: 1,
+            user_turn_steps: vec![0],
+            review_cursor: ReviewCursor {
+                byte_offset: hist_text.len() as u64,
+                line_no: hist_lines.len() as u64,
+                max_reviewed_step: 2,
+                current_turn_seq: 1,
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+
+        let live_batch = read_batch_with_ceiling_in_workspace(
+            &st.review_cursor,
+            &[],
+            &tr,
+            &cfg,
+            None,
+            None,
+            Some(&ws),
+        )
+        .unwrap();
+        assert!(
+            live_batch.batch_modified_paths.contains("src/hot.rs"),
+            "live batch must retain edited path even after subsequent in-batch USER_INPUT: {:?}",
+            live_batch.batch_modified_paths
+        );
+
+        let target = DigestTarget {
+            target_turn_seq: 1,
+            before_offset: hist_text.len() as u64,
+            batch_first_step: Some(3),
+            batch_contains_user_input: false,
+            is_historical_final: false,
+        };
+        // Sanity check: without live edits, history read emits Locator
+        let d_without = build_structured_digest(&tr, &st, target, &[], DIGEST_MAX_BYTES, &cfg);
+        assert!(
+            d_without.text.contains("content omitted"),
+            "baseline unchanged history read should emit Locator:\n{}",
+            d_without.text
+        );
+
+        // With live batch edits propagated, history read MUST downgrade from Locator to Compact!
+        let d_with_live = build_structured_digest_with_live_edits(
+            &tr,
+            &st,
+            target,
+            &[],
+            Some(&live_batch.batch_modified_paths),
+            live_batch.batch_modified_paths_overflowed,
+            DIGEST_MAX_BYTES,
+            &cfg,
+            FullReaderBudget::default(),
+        );
+        assert!(
+            !d_with_live.text.contains("content omitted"),
+            "SF-R6: history read edited in current live batch MUST NOT emit stale Locator:\n{}",
+            d_with_live.text
+        );
+        assert!(
+            d_with_live.text.contains("HISTORY_READ_HEAD_")
+                && d_with_live.text.contains("HISTORY_READ_TAIL"),
+            "SF-R6: downgraded Compact rendering must preserve historical read excerpt:\n{}",
+            d_with_live.text
+        );
+    }
+
+    #[test]
+    fn sf_r8_bg_task_progress_with_subprocess_exit_zero_stays_running_until_terminal_failure() {
+        let tmp = TempDir::new().unwrap();
+        let tr = tmp.path().join("transcript_sfr8.jsonl");
+        let cfg = Config::default();
+
+        // Prefix: task-4 starts RUNNING, receives TWO progress updates mentioning subprocess exit 0
+        // (one with "still running" + standalone `Command exited with code 0`, and one progress
+        // notification without "still running" quoting subprocess exit 0)
+        let prefix_lines = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nRun long integration job\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"./run_pipeline.sh\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: conv/task-2"}"#,
+            r#"{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=conv/task-2 content=Task is still running after 30s\nCommand exited with code 0\nstill executing stage 2"}"#,
+            r#"{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=conv/task-2 content=Progress update: helper subprocess exited with code 0\nExit code: 0\ncontinuing stage 2"}"#,
+        ];
+        let prefix_text = format!("{}\n", prefix_lines.join("\n"));
+        let terminal_line = r#"{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] sender=conv/task-2 content=Task finished with result: Command exited with code 1\nerror: stage 2 crashed"}"#;
+        let full_text = format!("{prefix_text}{terminal_line}\n");
+        fs::write(&tr, &full_text).unwrap();
+
+        let st_mid = State {
+            human_turn_seq: 1,
+            user_turn_steps: vec![0],
+            review_cursor: ReviewCursor {
+                byte_offset: prefix_text.len() as u64,
+                line_no: prefix_lines.len() as u64,
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+        let d_mid = build_structured_digest(
+            &tr,
+            &st_mid,
+            DigestTarget {
+                target_turn_seq: 1,
+                before_offset: prefix_text.len() as u64,
+                batch_first_step: Some(5),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            &[],
+            DIGEST_MAX_BYTES,
+            &cfg,
+        );
+        assert!(
+            d_mid.text.contains("`./run_pipeline.sh` [running]"),
+            "progress excerpts mentioning subprocess exit 0 MUST keep parent task [running]:\n{}",
+            d_mid.text
+        );
+        assert!(!d_mid.text.contains("`./run_pipeline.sh` [succeeded]"));
+
+        // Now terminal failure arrives at step 5 -> transitions cleanly from Running -> Failed (exit 1)!
+        let st_end = State {
+            human_turn_seq: 1,
+            user_turn_steps: vec![0],
+            review_cursor: ReviewCursor {
+                byte_offset: full_text.len() as u64,
+                line_no: prefix_lines.len() as u64 + 1,
+                ..ReviewCursor::default()
+            },
+            ..State::default()
+        };
+        let d_end = build_structured_digest(
+            &tr,
+            &st_end,
+            DigestTarget {
+                target_turn_seq: 1,
+                before_offset: full_text.len() as u64,
+                batch_first_step: Some(6),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            &[],
+            DIGEST_MAX_BYTES,
+            &cfg,
+        );
+        assert!(
+            d_end.text.contains("`./run_pipeline.sh` [failed (exit 1):"),
+            "subsequent real terminal failure MUST record [failed (exit 1)] accurately:\n{}",
+            d_end.text
         );
     }
 }

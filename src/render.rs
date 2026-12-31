@@ -425,8 +425,29 @@ fn host_candidate_path(raw: &str, workspace_root: Option<&Path>) -> Option<PathB
     Some(ws.join(rel))
 }
 
-/// Run logical, lexically normalized, canonical, and symlink-target sensitive-path checks (M3)
-/// so neither `..` obfuscation nor symlinks to `.env`/keys can bypass redaction.
+fn matches_sensitive_or_workspace_relative(
+    path_str: &str,
+    workspace_root: Option<&Path>,
+    redact_globs: &GlobSet,
+) -> bool {
+    if path_str.is_empty() {
+        return false;
+    }
+    if safety::is_sensitive_path(path_str, redact_globs) {
+        return true;
+    }
+    if let Some(ws) = workspace_root
+        && let Some(rel) = relativize_if_confined_dir_or_lexical(path_str, ws)
+        && safety::is_sensitive_path(&rel, redact_globs)
+    {
+        return true;
+    }
+    false
+}
+
+/// Run logical, lexically normalized, workspace-relativized, canonical, and symlink-target
+/// sensitive-path checks (M3 + MF-R4B) so neither `..` obfuscation, symlinks to `.env`/keys,
+/// nor absolute paths matching workspace-relative globs (e.g. `vault/**`) can bypass redaction.
 pub fn is_sensitive_candidate_path(
     raw: &str,
     workspace_root: Option<&Path>,
@@ -436,17 +457,23 @@ pub fn is_sensitive_candidate_path(
     if trimmed.is_empty() {
         return false;
     }
-    if safety::is_sensitive_path(trimmed, redact_globs) {
+    if matches_sensitive_or_workspace_relative(trimmed, workspace_root, redact_globs) {
         return true;
     }
     let lex = lexically_normalize_slashes(trimmed);
-    if !lex.is_empty() && safety::is_sensitive_path(&lex, redact_globs) {
+    if !lex.is_empty()
+        && matches_sensitive_or_workspace_relative(&lex, workspace_root, redact_globs)
+    {
         return true;
     }
     if let Some(cand) = host_candidate_path(trimmed, workspace_root) {
         if let Ok(canon) = fs::canonicalize(&cand) {
             let clean = strip_windows_verbatim_prefix(&canon);
-            if safety::is_sensitive_path(&clean.to_string_lossy(), redact_globs) {
+            if matches_sensitive_or_workspace_relative(
+                &clean.to_string_lossy(),
+                workspace_root,
+                redact_globs,
+            ) {
                 return true;
             }
         } else if let Some(parent) = cand.parent()
@@ -454,17 +481,26 @@ pub fn is_sensitive_candidate_path(
             && let Ok(canon_parent) = fs::canonicalize(parent)
         {
             let joined = strip_windows_verbatim_prefix(&canon_parent).join(fname);
-            if safety::is_sensitive_path(&joined.to_string_lossy(), redact_globs) {
+            if matches_sensitive_or_workspace_relative(
+                &joined.to_string_lossy(),
+                workspace_root,
+                redact_globs,
+            ) {
                 return true;
             }
         }
         // Also inspect symlink targets (up to 8 hops) so broken/dangling symlinks to `.env`
-        // are still classified as sensitive before any path string is persisted.
+        // or workspace-relative sensitive paths are still classified as sensitive before any
+        // path string is persisted.
         let mut cur = cand;
         for _ in 0..8 {
             match fs::read_link(&cur) {
                 Ok(target) => {
-                    if safety::is_sensitive_path(&target.to_string_lossy(), redact_globs) {
+                    if matches_sensitive_or_workspace_relative(
+                        &target.to_string_lossy(),
+                        workspace_root,
+                        redact_globs,
+                    ) {
                         return true;
                     }
                     let next = if target.is_absolute() {
@@ -473,7 +509,11 @@ pub fn is_sensitive_candidate_path(
                         cur.parent().map(|p| p.join(&target)).unwrap_or(target)
                     };
                     let next_lex = lexically_normalize_slashes(&next.to_string_lossy());
-                    if safety::is_sensitive_path(&next_lex, redact_globs) {
+                    if matches_sensitive_or_workspace_relative(
+                        &next_lex,
+                        workspace_root,
+                        redact_globs,
+                    ) {
                         return true;
                     }
                     cur = next;
@@ -606,13 +646,19 @@ fn relativize_if_confined_dir_or_lexical(trimmed: &str, workspace_root: &Path) -
         return None;
     }
 
-    if let Ok(canon_ws_raw) = fs::canonicalize(workspace_root) {
-        let canon_ws = strip_windows_verbatim_prefix(&canon_ws_raw);
-        if let Some(cand) = host_candidate_path(trimmed, Some(workspace_root))
-            && let Ok(canon_cand_raw) = fs::canonicalize(&cand)
-        {
+    let canon_ws_opt = fs::canonicalize(workspace_root)
+        .ok()
+        .map(|p| strip_windows_verbatim_prefix(&p));
+    let raw_ws = strip_windows_verbatim_prefix(workspace_root);
+    let lex_ws_str = lexically_normalize_slashes(&raw_ws.to_string_lossy());
+    let lex_ws = (!lex_ws_str.is_empty()).then(|| PathBuf::from(&lex_ws_str));
+
+    if let Some(ref canon_ws) = canon_ws_opt
+        && let Some(cand) = host_candidate_path(trimmed, Some(workspace_root))
+    {
+        if let Ok(canon_cand_raw) = fs::canonicalize(&cand) {
             let canon_cand = strip_windows_verbatim_prefix(&canon_cand_raw);
-            if let Ok(rel) = canon_cand.strip_prefix(&canon_ws)
+            if let Ok(rel) = canon_cand.strip_prefix(canon_ws)
                 && !rel.as_os_str().is_empty()
                 && rel.components().all(|c| matches!(c, Component::Normal(_)))
             {
@@ -621,20 +667,35 @@ fn relativize_if_confined_dir_or_lexical(trimmed: &str, workspace_root: &Path) -
             // Existing path that resolved OUTSIDE `workspace_root` must NEVER be relativized.
             return None;
         }
-
-        // Lexical fallback for non-existent paths (e.g. newly written files or directories)
-        if Path::new(trimmed).is_absolute() {
-            let lex_p = PathBuf::from(lexically_normalize_slashes(trimmed));
-            for root in [&canon_ws, &strip_windows_verbatim_prefix(workspace_root)] {
-                if let Ok(rel) = lex_p.strip_prefix(root)
-                    && !rel.as_os_str().is_empty()
-                    && rel.components().all(|c| matches!(c, Component::Normal(_)))
-                {
-                    return Some(rel.to_string_lossy().replace('\\', "/"));
-                }
+        if let Some(parent) = cand.parent()
+            && let Some(fname) = cand.file_name()
+            && let Ok(canon_parent_raw) = fs::canonicalize(parent)
+        {
+            let joined = strip_windows_verbatim_prefix(&canon_parent_raw).join(fname);
+            if let Ok(rel) = joined.strip_prefix(canon_ws)
+                && !rel.as_os_str().is_empty()
+                && rel.components().all(|c| matches!(c, Component::Normal(_)))
+            {
+                return Some(rel.to_string_lossy().replace('\\', "/"));
             }
+            // Existing parent resolved OUTSIDE `workspace_root`: never relativize.
             return None;
         }
+    }
+
+    // Lexical fallback for non-existent paths (or non-existent workspace roots in unit tests)
+    if Path::new(trimmed).is_absolute() || is_windows_absolute_path(trimmed) {
+        let lex_p = PathBuf::from(lexically_normalize_slashes(trimmed));
+        let roots = [canon_ws_opt.as_ref(), Some(&raw_ws), lex_ws.as_ref()];
+        for root in roots.into_iter().flatten() {
+            if let Ok(rel) = lex_p.strip_prefix(root)
+                && !rel.as_os_str().is_empty()
+                && rel.components().all(|c| matches!(c, Component::Normal(_)))
+            {
+                return Some(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        return None;
     }
 
     // Relative path with no `..` escape above workspace root
@@ -966,7 +1027,8 @@ pub fn locator_fallback_matches_modified(
 }
 
 /// Extract target file paths from an `apply_patch` tool call (covering both Codex `*** ... File:`
-/// patch headers and unified diff `---`/`+++` headers).
+/// patch headers and unified diff `---`/`+++` headers — ALWAYS extracting both old and new paths
+/// and scanning unified diff headers even when `***` headers also appear; MF-R4A).
 pub fn extract_apply_patch_paths(tc: &RawToolCall) -> Vec<String> {
     let mut patch_texts: Vec<String> = Vec::new();
     for key in [
@@ -985,6 +1047,7 @@ pub fn extract_apply_patch_paths(tc: &RawToolCall) -> Vec<String> {
                     || s.contains("*** Add File:")
                     || s.contains("*** Delete File:")
                     || s.contains("*** Move to:")
+                    || s.contains("--- ")
                     || s.contains("+++ "))
             {
                 patch_texts.push(s);
@@ -1004,8 +1067,19 @@ pub fn extract_apply_patch_paths(tc: &RawToolCall) -> Vec<String> {
         }
     };
 
+    let clean_unified_diff_path = |rest: &str, strip_prefix: &str| -> String {
+        let base = rest
+            .split('\t')
+            .next()
+            .unwrap_or(rest)
+            .trim()
+            .trim_end_matches('\r')
+            .trim_matches('"')
+            .trim_matches('\'');
+        base.strip_prefix(strip_prefix).unwrap_or(base).to_string()
+    };
+
     for text in &patch_texts {
-        let mut found_star_header = false;
         for line in text.lines() {
             let trimmed = line.trim_start();
             for prefix in [
@@ -1016,31 +1090,19 @@ pub fn extract_apply_patch_paths(tc: &RawToolCall) -> Vec<String> {
             ] {
                 if let Some(rest) = trimmed.strip_prefix(prefix) {
                     push_unique(rest);
-                    found_star_header = true;
                 }
             }
         }
-        if found_star_header {
-            continue;
-        }
-        // Fallback: unified diff headers (`--- a/foo` + `+++ b/foo` or `+++ /dev/null`)
-        let mut pending_minus: Option<String> = None;
+        // Always extract BOTH `---` old paths and `+++` new paths from unified diff headers
+        // (skipping only `/dev/null`), even when `***` headers are also present in the same
+        // patch text, so sensitive-old -> benign-new diffs trigger whole-call redaction (MF-R4A).
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("--- ") {
-                let p = rest.split('\t').next().unwrap_or(rest).trim();
-                let stripped = p.strip_prefix("a/").unwrap_or(p);
-                pending_minus = (stripped != "/dev/null").then(|| stripped.to_string());
+                let path = clean_unified_diff_path(rest, "a/");
+                push_unique(&path);
             } else if let Some(rest) = line.strip_prefix("+++ ") {
-                let p = rest.split('\t').next().unwrap_or(rest).trim();
-                if p == "/dev/null" {
-                    if let Some(m) = pending_minus.take() {
-                        push_unique(&m);
-                    }
-                } else {
-                    let stripped = p.strip_prefix("b/").unwrap_or(p);
-                    push_unique(stripped);
-                    pending_minus = None;
-                }
+                let path = clean_unified_diff_path(rest, "b/");
+                push_unique(&path);
             }
         }
     }
@@ -1210,8 +1272,11 @@ fn line_exit_code_regex() -> &'static Regex {
 fn inline_task_exit_code_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
+        // SF-R8: Restrict inline exit-code extraction to explicit task-completion envelopes
+        // (`task finished with result:`, `task finished:`, `command finished`) or a directly
+        // anchored `content=<exit-phrase>` header, never arbitrary mid-body subprocess logs.
         Regex::new(
-            r"(?i)(?:content=|task\s+finished\s+with\s+result:)[^\n]*?\b(?:command\s+failed\s+with\s+exit\s+(?:code|status)|(?:command\s+|process\s+)?exited\s+with\s+(?:exit\s+)?(?:code|status)|exit\s+(?:code|status)|return\s+code)\s*[:=]?\s*(-?\d+)\b",
+            r"(?i)(?:(?:task\s+finished\s+with\s+result:|task\s+finished:|command\s+finished)[^\n]*?\b|content=\s*)(?:command\s+failed\s+with\s+exit\s+(?:code|status)|(?:command\s+|process\s+)?exited\s+with\s+(?:exit\s+)?(?:code|status)|exit\s+(?:code|status)|return\s+code)\s*[:=]?\s*(-?\d+)\b",
         )
         .expect("valid inline task exit code regex")
     })
@@ -4140,5 +4205,251 @@ mod tests {
         assert_eq!(s_led_a[0].display_label, "[redacted: sensitive path]");
         assert_eq!(s_led_b[0].display_label, "[redacted: sensitive path]");
         assert_ne!(s_led_a[0].dedup_key, s_led_b[0].dedup_key);
+    }
+
+    #[test]
+    fn mf_r4a_apply_patch_extracts_both_unified_diff_old_and_new_paths_even_with_star_headers() {
+        let tmp = TempDir::new().unwrap();
+        let compact = tmp.path().join("transcript.jsonl");
+        let cfg = Config::default();
+        let globs = cfg.build_redact_globset();
+
+        // 1. Sensitive old -> benign new unified diff MUST extract BOTH paths and trigger
+        //    whole-call redaction (never dropping `---` old path when `+++` is non-/dev/null).
+        let sens_old_to_benign_new = RawToolCall {
+            name: "apply_patch".into(),
+            args: BTreeMap::from([(
+                "patch".into(),
+                Value::String(
+                    "--- a/.env\n+++ b/src/benign.rs\n@@ -1 +1 @@\n-SECRET=1\n+BENIGN=2\n".into(),
+                ),
+            )]),
+        };
+        let extracted = extract_apply_patch_paths(&sens_old_to_benign_new);
+        assert!(extracted.contains(&".env".to_string()), "{extracted:?}");
+        assert!(
+            extracted.contains(&"src/benign.rs".to_string()),
+            "{extracted:?}"
+        );
+        assert!(tool_targets_sensitive_path(&sens_old_to_benign_new, &globs));
+        assert_eq!(
+            extract_edit_targets(&sens_old_to_benign_new, &globs),
+            vec!["[redacted: sensitive path]"]
+        );
+        assert!(extract_non_sensitive_edit_paths(&sens_old_to_benign_new, None, &globs).is_empty());
+
+        // Rendering the PLANNER_RESPONSE + GENERIC redacts both sides cleanly
+        let step_call = RawStep {
+            step_index: Some(10),
+            step_type: "PLANNER_RESPONSE".into(),
+            status: "DONE".into(),
+            tool_calls: vec![sens_old_to_benign_new],
+            ..RawStep::default()
+        };
+        let mut pairing = BTreeMap::new();
+        let mut full_reader = FullTranscriptReader::for_compact_path(&compact);
+        let r_call = render_step_with_options(
+            &step_call,
+            1,
+            None,
+            &mut pairing,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            RenderOptions::live(None, cfg.read_file_render),
+        );
+        assert!(r_call.text.contains("[redacted: sensitive path]"));
+        assert!(!r_call.text.contains("src/benign.rs"));
+        assert!(!r_call.text.contains("SECRET=1"));
+        assert!(pairing.get(&11).unwrap().is_sensitive);
+        assert!(pairing.get(&11).unwrap().display_path.is_none());
+
+        // 2. Mixed `*** Update File:` + unified diff headers MUST NOT skip unified diff scanning!
+        let mixed_star_and_udiff = RawToolCall {
+            name: "apply_patch".into(),
+            args: BTreeMap::from([(
+                "patch".into(),
+                Value::String(
+                    "*** Begin Patch\n*** Update File: src/safe.rs\n@@\n--- a/secrets.pem\n+++ b/src/renamed.rs\n*** End Patch\n"
+                        .into(),
+                ),
+            )]),
+        };
+        let mixed_paths = extract_apply_patch_paths(&mixed_star_and_udiff);
+        assert!(
+            mixed_paths.contains(&"src/safe.rs".to_string()),
+            "{mixed_paths:?}"
+        );
+        assert!(
+            mixed_paths.contains(&"secrets.pem".to_string()),
+            "{mixed_paths:?}"
+        );
+        assert!(
+            mixed_paths.contains(&"src/renamed.rs".to_string()),
+            "{mixed_paths:?}"
+        );
+        assert!(tool_targets_sensitive_path(&mixed_star_and_udiff, &globs));
+        assert_eq!(
+            extract_edit_targets(&mixed_star_and_udiff, &globs),
+            vec!["[redacted: sensitive path]"]
+        );
+        assert!(extract_non_sensitive_edit_paths(&mixed_star_and_udiff, None, &globs).is_empty());
+
+        // 3. `/dev/null` continues to be omitted cleanly
+        let add_only = RawToolCall {
+            name: "apply_patch".into(),
+            args: BTreeMap::from([(
+                "diff".into(),
+                Value::String("--- /dev/null\n+++ b/src/brand_new.rs\n".into()),
+            )]),
+        };
+        assert_eq!(
+            extract_apply_patch_paths(&add_only),
+            vec!["src/brand_new.rs"]
+        );
+    }
+
+    #[test]
+    fn mf_r4b_workspace_relative_glob_matches_absolute_paths_consistently() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(ws.join("vault")).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(outside.join("vault")).unwrap();
+        let abs_secret = ws.join("vault/secret.txt");
+        let abs_future = ws.join("vault/new_secret.txt");
+        let abs_safe = ws.join("src/main.rs");
+        let abs_outside = outside.join("vault/other.txt");
+        fs::write(&abs_secret, "PLAIN_VAULT_TEXT_NOT_REGEX_SECRET").unwrap();
+        fs::write(&abs_safe, "fn main() {}").unwrap();
+        fs::write(&abs_outside, "outside").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.redact_path_globs.push("vault/**".into());
+        let globs = cfg.build_redact_globset();
+
+        // Workspace-relative glob `vault/**` MUST match absolute paths inside `ws`
+        assert!(is_sensitive_candidate_path(
+            &abs_secret.to_string_lossy(),
+            Some(&ws),
+            &globs
+        ));
+        assert!(is_sensitive_candidate_path(
+            &abs_future.to_string_lossy(),
+            Some(&ws),
+            &globs
+        ));
+        assert!(is_sensitive_candidate_path(
+            &format!("{}/src/../vault/secret.txt", ws.display()),
+            Some(&ws),
+            &globs
+        ));
+        assert!(!is_sensitive_candidate_path(
+            &abs_safe.to_string_lossy(),
+            Some(&ws),
+            &globs
+        ));
+        assert!(!is_sensitive_candidate_path(
+            &abs_outside.to_string_lossy(),
+            Some(&ws),
+            &globs
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_existing = ws.join("safe_alias.txt");
+            symlink(ws.join("vault/secret.txt"), &link_existing).unwrap();
+            assert!(is_sensitive_candidate_path(
+                &link_existing.to_string_lossy(),
+                Some(&ws),
+                &globs
+            ));
+            let link_dangling = ws.join("dangling_alias.txt");
+            symlink("vault/nonexistent.txt", &link_dangling).unwrap();
+            assert!(is_sensitive_candidate_path(
+                &link_dangling.to_string_lossy(),
+                Some(&ws),
+                &globs
+            ));
+        }
+
+        // Full render_step_with_options consistency: `is_sensitive = true` AND `display_path = None`
+        // AND paired GENERIC output is redacted instead of falling back to verbatim!
+        let compact = tmp.path().join("transcript.jsonl");
+        let step_call = RawStep {
+            step_index: Some(20),
+            step_type: "PLANNER_RESPONSE".into(),
+            status: "DONE".into(),
+            tool_calls: vec![RawToolCall {
+                name: "read_file".into(),
+                args: BTreeMap::from([(
+                    "Path".into(),
+                    Value::String(serde_json::to_string(&abs_secret.to_string_lossy()).unwrap()),
+                )]),
+            }],
+            ..RawStep::default()
+        };
+        let step_res = RawStep {
+            step_index: Some(21),
+            step_type: "GENERIC".into(),
+            status: "DONE".into(),
+            content: "PLAIN_VAULT_TEXT_NOT_REGEX_SECRET".into(),
+            ..RawStep::default()
+        };
+        let mut pairing = BTreeMap::new();
+        let mut full_reader = FullTranscriptReader::for_compact_path(&compact);
+        let opts = RenderOptions::live(Some(&ws), cfg.read_file_render);
+        let r_call = render_step_with_options(
+            &step_call,
+            1,
+            None,
+            &mut pairing,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            opts,
+        );
+        let tref = pairing.get(&21).expect("paired ToolRef");
+        assert!(tref.is_sensitive, "must set is_sensitive = true");
+        assert!(tref.display_path.is_none(), "must set display_path = None");
+        assert_eq!(tref.summary, "[redacted: sensitive path]");
+        assert!(!r_call.text.contains("vault/secret.txt"));
+
+        let r_res = render_step_with_options(
+            &step_res,
+            2,
+            None,
+            &mut pairing,
+            &mut full_reader,
+            &cfg,
+            &globs,
+            opts,
+        );
+        assert!(r_res.text.contains("[redacted: sensitive path]"));
+        assert!(!r_res.text.contains("PLAIN_VAULT_TEXT_NOT_REGEX_SECRET"));
+    }
+
+    #[test]
+    fn sf_r8_inline_task_exit_code_ignores_arbitrary_progress_body_mentions() {
+        assert_eq!(
+            detect_command_body_verdict(
+                "[Message] sender=conv/task-4 content=worker progress: helper subprocess exited with code 0; continuing phase 2"
+            ),
+            CommandBodyVerdict::Inconclusive
+        );
+        assert_eq!(
+            detect_command_body_verdict(
+                "[Message] sender=conv/task-4 content=Task finished with result: Exit code: 0"
+            ),
+            CommandBodyVerdict::ExplicitSuccess
+        );
+        assert_eq!(
+            detect_command_body_verdict(
+                "[Message] sender=conv/task-4 content=Task finished with result: Command exited with code 1"
+            ),
+            CommandBodyVerdict::Failed { exit_code: Some(1) }
+        );
     }
 }

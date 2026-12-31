@@ -24,10 +24,11 @@ use crate::prompt::{
 use crate::safety;
 use crate::state::{
     AwaitingHostStop, FinalStatus, FinalTarget, HostAsyncKind, MAX_SESSION_CLEANUP_ATTEMPTS,
-    NoteProvenance, ProcRef, Receipt, RetiredFinalReason, ReviewCursor, ReviewerLockGuard, Rewind,
-    SessionSelectionIntent, State, StateLockGuard, conversation_dir, current_proc_ref,
-    is_reviewer_running, load_state, now_ms, persist_state, remove_heartbeat, safe_kill_proc_group,
-    sync_generation_file_if_stale, touch_heartbeat,
+    MAX_SESSIONS_TO_CLEANUP_QUEUE, NoteProvenance, ProcRef, Receipt, RetiredFinalReason,
+    ReviewCursor, ReviewerLockGuard, Rewind, SessionSelectionIntent, State, StateLockGuard,
+    conversation_dir, current_proc_ref, is_reviewer_running, load_state, now_ms, persist_state,
+    remove_heartbeat, safe_kill_proc_group, sha256_hex, sync_generation_file_if_stale,
+    touch_heartbeat,
 };
 use crate::transcript::{
     self, DIGEST_HISTORY_WINDOW_BYTES, DIGEST_MAX_BYTES, DIGEST_MAX_PRIOR_ADVICE, DigestTarget,
@@ -626,10 +627,12 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
             };
 
             let ws_root = PathBuf::from(&snap.workspace_root);
-            let loaded_cfg = Config::load(
-                data_dir,
-                (!snap.workspace_root.is_empty()).then_some(ws_root.as_path()),
-            );
+            let ws_opt = (!snap.workspace_root.is_empty()).then_some(ws_root.as_path());
+            // MF-R2: Capture config file fingerprint BEFORE `Config::load` and batch rendering so
+            // any concurrent tightening of `include_reasoning`, `redact_path_globs`, or
+            // `read_file_render` during load/render/model-resolve triggers a full re-render.
+            let initial_cfg_fp = config_files_fingerprint(data_dir, ws_opt);
+            let loaded_cfg = Config::load(data_dir, ws_opt);
             let cfg = &loaded_cfg.config;
             let host_env = HostEnv {
                 data_dir: data_dir.to_path_buf(),
@@ -686,6 +689,7 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                 cursor_version: snap.review_cursor.cursor_version,
                 session_epoch: snap.session_epoch,
                 invocation_count: snap.invocation_count,
+                initial_cfg_fp,
             };
 
             let transcript_path = PathBuf::from(&snap.transcript_path);
@@ -711,7 +715,6 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                 }
             }
 
-            let ws_opt = (!snap.workspace_root.is_empty()).then_some(ws_root.as_path());
             let mut batch = transcript::read_batch_with_ceiling_in_workspace(
                 &snap.review_cursor,
                 &snap.dead_ranges,
@@ -944,10 +947,10 @@ pub fn run_on_demand_review(
             };
 
             let ws_root = PathBuf::from(&snap.workspace_root);
-            let loaded_cfg = Config::load(
-                data_dir,
-                (!snap.workspace_root.is_empty()).then_some(ws_root.as_path()),
-            );
+            let ws_opt_for_cfg = (!snap.workspace_root.is_empty()).then_some(ws_root.as_path());
+            // MF-R2: Capture config fingerprint BEFORE `Config::load` and batch rendering.
+            let initial_cfg_fp = config_files_fingerprint(data_dir, ws_opt_for_cfg);
+            let loaded_cfg = Config::load(data_dir, ws_opt_for_cfg);
             let cfg = &loaded_cfg.config;
             let host_env = HostEnv {
                 data_dir: data_dir.to_path_buf(),
@@ -1022,6 +1025,7 @@ pub fn run_on_demand_review(
                     cursor_version: snap.review_cursor.cursor_version,
                     session_epoch: snap.session_epoch,
                     invocation_count: snap.invocation_count,
+                    initial_cfg_fp: initial_cfg_fp.clone(),
                 };
                 let outcome = execute_single_review(
                     &conv_dir,
@@ -1071,6 +1075,7 @@ pub fn run_on_demand_review(
                 cursor_version: snap.review_cursor.cursor_version,
                 session_epoch: snap.session_epoch,
                 invocation_count: snap.invocation_count,
+                initial_cfg_fp,
             };
             let manual_decision = ScheduleDecision {
                 runnable: true,
@@ -1106,7 +1111,7 @@ pub fn run_on_demand_review(
     res
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct BatchSnapshot {
     generation: u64,
     branch_epoch: u64,
@@ -1114,6 +1119,7 @@ struct BatchSnapshot {
     cursor_version: u64,
     session_epoch: u64,
     invocation_count: u64,
+    initial_cfg_fp: ConfigFilesFingerprint,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1129,7 +1135,13 @@ struct PreReviewSessionDecision {
     rotation_reason: Option<&'static str>,
     reset_guard: bool,
     preserved_model: Option<Option<String>>,
+    /// SF-R1: True when `preserved_model` carried forward a verified catalog-fallback model
+    /// during a catalog outage, so newly adopted cold-rotated sessions retain `model_was_fallback`.
+    preserved_model_was_fallback: bool,
     preserved_effort: Option<Option<String>>,
+    /// SF-R1: True when `preserved_effort` carried forward a verified catalog-clamped effort
+    /// during a catalog outage.
+    preserved_effort_was_clamped: bool,
     idle_ms: Option<u64>,
     future_clock_skew_ms: Option<u64>,
 }
@@ -1176,7 +1188,9 @@ fn evaluate_pre_review_session_decision(
             rotation_reason,
             reset_guard,
             preserved_model: None,
+            preserved_model_was_fallback: false,
             preserved_effort: None,
+            preserved_effort_was_clamped: false,
             idle_ms,
             future_clock_skew_ms,
         };
@@ -1188,7 +1202,9 @@ fn evaluate_pre_review_session_decision(
             rotation_reason: None,
             reset_guard: false,
             preserved_model: None,
+            preserved_model_was_fallback: false,
             preserved_effort: None,
+            preserved_effort_was_clamped: false,
             idle_ms: None,
             future_clock_skew_ms: None,
         };
@@ -1200,7 +1216,9 @@ fn evaluate_pre_review_session_decision(
             rotation_reason: Some("backend_switch"),
             reset_guard: true,
             preserved_model: None,
+            preserved_model_was_fallback: false,
             preserved_effort: None,
+            preserved_effort_was_clamped: false,
             idle_ms,
             future_clock_skew_ms,
         };
@@ -1211,7 +1229,9 @@ fn evaluate_pre_review_session_decision(
             rotation_reason: Some("invalid_session_id"),
             reset_guard: false,
             preserved_model: None,
+            preserved_model_was_fallback: false,
             preserved_effort: None,
+            preserved_effort_was_clamped: false,
             idle_ms,
             future_clock_skew_ms,
         };
@@ -1222,7 +1242,9 @@ fn evaluate_pre_review_session_decision(
             rotation_reason: Some("prompt_version_upgrade"),
             reset_guard: false,
             preserved_model: None,
+            preserved_model_was_fallback: false,
             preserved_effort: None,
+            preserved_effort_was_clamped: false,
             idle_ms,
             future_clock_skew_ms,
         };
@@ -1232,11 +1254,13 @@ fn evaluate_pre_review_session_decision(
         session_intent.filter(|i| i.backend == sess.backend && i.session_id == sess.session_id);
 
     let mut preserved_model = None;
+    let mut preserved_model_was_fallback = false;
     let effective_model = if !caps.model_switch_on_resume && sess.model != resolved.model {
-        // SF5: When the catalog is temporarily unavailable and the active session was running
-        // a catalog-fallback model for the SAME requested model intent (and not `--allow-unlisted`),
-        // preserve the fallback model instead of flapping back to the missing slug. Explicit user
-        // `ctl model` / config changes alter `requested_model` and still rotate immediately!
+        // SF5 + SF-R1: When the catalog is temporarily unavailable and the active session was
+        // running a catalog-fallback model for the SAME requested model intent (and not
+        // `--allow-unlisted`), preserve the fallback model and carry `model_was_fallback = true`
+        // forward even across cold rotations (idle TTL / effort switch). Explicit user `ctl model`
+        // / config changes alter `requested_model` and still rotate immediately!
         let protect_fallback_model = !resolved.catalog_available
             && !resolved.requested_allow_unlisted
             && active_intent.is_some_and(|i| {
@@ -1244,6 +1268,7 @@ fn evaluate_pre_review_session_decision(
             });
         if protect_fallback_model {
             preserved_model = Some(sess.model.clone());
+            preserved_model_was_fallback = true;
             &sess.model
         } else {
             return PreReviewSessionDecision {
@@ -1251,38 +1276,63 @@ fn evaluate_pre_review_session_decision(
                 rotation_reason: Some("model_switch_no_hot_resume"),
                 reset_guard: false,
                 preserved_model: None,
+                preserved_model_was_fallback: false,
                 preserved_effort: None,
+                preserved_effort_was_clamped: false,
                 idle_ms,
                 future_clock_skew_ms,
             };
         }
     } else {
+        if !resolved.catalog_available
+            && !resolved.requested_allow_unlisted
+            && active_intent.is_some_and(|i| {
+                i.model_was_fallback && i.requested_model == resolved.requested_model
+            })
+        {
+            preserved_model_was_fallback = true;
+        }
         &resolved.model
     };
 
     let mut preserved_effort = None;
+    let mut preserved_effort_was_clamped = false;
     if !caps.effort_switch_on_resume && sess.effort != resolved.effort {
-        // SF5: Preserve session effort during transient catalog unavailability ONLY when the
-        // user's requested effort intent has NOT changed (never mask an explicit `ctl effort` or
-        // config change!). Legacy sessions without recorded intent stay conservatively protected.
+        // SF5 + SF-R1: Preserve session effort during transient catalog unavailability ONLY when
+        // the user's requested effort intent has NOT changed. For pre-existing v4 sessions lacking
+        // `session_selection_intent`, still detect explicit per-session `ctl effort` /
+        // `ctl effort inherit` overrides instead of masking them!
+        let is_explicit_session_effort_override = matches!(
+            resolved.effort_source.as_str(),
+            "session" | "inherit (session)"
+        );
         let intent_effort_unchanged = match active_intent {
             Some(i) => i.requested_effort == resolved.requested_effort,
-            None => true,
+            None => !is_explicit_session_effort_override,
         };
         if !resolved.catalog_available && sess.model == *effective_model && intent_effort_unchanged
         {
             preserved_effort = Some(sess.effort.clone());
+            preserved_effort_was_clamped = active_intent.is_some_and(|i| i.effort_was_clamped);
         } else {
             return PreReviewSessionDecision {
                 mode: EffectiveSessionMode::New,
                 rotation_reason: Some("effort_switch_no_hot_resume"),
                 reset_guard: false,
                 preserved_model,
+                preserved_model_was_fallback,
                 preserved_effort: None,
+                preserved_effort_was_clamped: false,
                 idle_ms,
                 future_clock_skew_ms,
             };
         }
+    } else if !resolved.catalog_available
+        && active_intent.is_some_and(|i| {
+            i.effort_was_clamped && i.requested_effort == resolved.requested_effort
+        })
+    {
+        preserved_effort_was_clamped = true;
     }
 
     let idle_ttl_triggered = cfg.idle_rotate_secs > 0
@@ -1295,7 +1345,9 @@ fn evaluate_pre_review_session_decision(
             rotation_reason: Some("idle_cache_ttl"),
             reset_guard: false,
             preserved_model,
+            preserved_model_was_fallback,
             preserved_effort,
+            preserved_effort_was_clamped,
             idle_ms,
             future_clock_skew_ms,
         };
@@ -1306,7 +1358,9 @@ fn evaluate_pre_review_session_decision(
         rotation_reason: None,
         reset_guard: false,
         preserved_model,
+        preserved_model_was_fallback,
         preserved_effort,
+        preserved_effort_was_clamped,
         idle_ms,
         future_clock_skew_ms,
     }
@@ -1314,7 +1368,7 @@ fn evaluate_pre_review_session_decision(
 
 /// Drain queued `sessions_to_cleanup` best-effort OUTSIDE `state.lock`, logging elapsed time and
 /// any failure. Only confirmed-deleted handles are removed immediately; failed deletes are
-/// retained up to `MAX_SESSION_CLEANUP_ATTEMPTS` (3) retries before being dropped (SF4).
+/// retained up to `MAX_SESSION_CLEANUP_ATTEMPTS` (3) total attempts before being dropped (SF4/SF-R7).
 pub fn drain_session_cleanup_queue(conv_dir: &Path, host_env: &HostEnv) {
     let pending: Vec<(crate::state::SessionHandle, u32)> = {
         let Ok(_slock) = StateLockGuard::acquire(conv_dir, STATE_LOCK_TIMEOUT) else {
@@ -1323,13 +1377,22 @@ pub fn drain_session_cleanup_queue(conv_dir: &Path, host_env: &HostEnv) {
         let Ok(Some(st)) = load_state(conv_dir) else {
             return;
         };
-        st.pending_sessions_to_cleanup()
+        let mut ranked: Vec<(usize, crate::state::SessionHandle, u32)> = st
+            .pending_sessions_to_cleanup()
+            .into_iter()
+            .enumerate()
+            .map(|(idx, h)| {
+                let prev = st.session_cleanup_attempt_count(&h.backend, &h.session_id);
+                (idx, h, prev)
+            })
+            .collect();
+        // Prioritize least-attempted handles first (FIFO tie-break) so fresh sessions are never
+        // starved behind repeatedly failing entries (SF-R7).
+        ranked.sort_by_key(|(idx, _, prev)| (*prev, *idx));
+        ranked
             .into_iter()
             .take(MAX_SESSION_CLEANUPS_PER_DRAIN)
-            .map(|h| {
-                let prev = st.session_cleanup_attempt_count(&h.backend, &h.session_id);
-                (h, prev)
-            })
+            .map(|(_, h, prev)| (h, prev))
             .collect()
     };
     if pending.is_empty() {
@@ -1398,21 +1461,96 @@ pub fn drain_session_cleanup_queue(conv_dir: &Path, host_env: &HostEnv) {
     }
 }
 
-type ConfigFileStamp = Option<(u64, Option<std::time::SystemTime>)>;
+const CONFIG_STAMP_HASH_MAX_BYTES: u64 = 256 * 1024;
 
-fn config_file_stamp(path: &Path) -> ConfigFileStamp {
-    std::fs::metadata(path)
-        .ok()
-        .map(|m| (m.len(), m.modified().ok()))
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigFileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    content_sha256: Option<String>,
+}
+
+type ConfigFilesFingerprint = (Option<ConfigFileStamp>, Option<ConfigFileStamp>);
+
+fn config_file_stamp(path: &Path) -> Option<ConfigFileStamp> {
+    use std::io::Read as _;
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let content_sha256 = std::fs::File::open(path).ok().and_then(|f| {
+        let mut buf = Vec::new();
+        f.take(CONFIG_STAMP_HASH_MAX_BYTES)
+            .read_to_end(&mut buf)
+            .ok()?;
+        Some(sha256_hex(&buf))
+    });
+    Some(ConfigFileStamp {
+        len,
+        modified,
+        content_sha256,
+    })
 }
 
 fn config_files_fingerprint(
     data_dir: &Path,
     workspace_root: Option<&Path>,
-) -> (ConfigFileStamp, ConfigFileStamp) {
+) -> ConfigFilesFingerprint {
     let global = config_file_stamp(&data_dir.join("advisor.toml"));
     let ws = workspace_root.and_then(|r| config_file_stamp(&r.join(".agents/advisor.toml")));
     (global, ws)
+}
+
+fn enqueue_cleanup_with_eviction_log(
+    conv_dir: &Path,
+    state: &mut State,
+    handle: crate::state::SessionHandle,
+) {
+    let evicted = state.enqueue_session_cleanup_returning_evicted(handle);
+    for (dropped, attempts) in evicted {
+        obs::log_reviewer(
+            conv_dir,
+            "session_cleanup",
+            "evicted_queue_cap",
+            json!({
+                "backend": dropped.backend,
+                "attempts": attempts,
+                "queue_cap": MAX_SESSIONS_TO_CLEANUP_QUEUE
+            }),
+        );
+    }
+}
+
+/// Unified historical/paginated visibility predicate (SF-R4) applied identically to
+/// `pending_notes`, `cards`, `inflight_notes`, and commit-time `pending_now`.
+fn note_visible_for_prepared_page(
+    note: &OutboxNote,
+    is_historical_turn: bool,
+    is_paginated_prefix: bool,
+    prepared_source_turn: u64,
+    prepared_max_step: i64,
+) -> bool {
+    if !is_historical_turn && !is_paginated_prefix {
+        return true;
+    }
+    if note.source_step > prepared_max_step {
+        return false;
+    }
+    if !note.unknown_origin_turn
+        && let Some(ct) = note.created_turn
+    {
+        if is_historical_turn {
+            return ct == prepared_source_turn;
+        }
+        return ct <= prepared_source_turn;
+    }
+    true
+}
+
+/// MF-R8: Always scrub BEFORE truncating note previews so secrets spanning the 140 B
+/// boundary never leak half-masked into delivery receipts or `advisor.jsonl`.
+fn scrubbed_note_preview(note: &str) -> String {
+    let scrubbed = safety::scrub(note);
+    safety::truncate_utf8(&scrubbed, 140).to_string()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1457,6 +1595,7 @@ struct PreparedTurn {
     prepared_source_turn: u64,
     prepared_max_step: i64,
     is_historical_turn: bool,
+    is_paginated_prefix: bool,
     target_final: Option<FinalTarget>,
     digest_target: DigestTarget,
     prior_advice: Vec<PriorDeliveredAdvice>,
@@ -1474,6 +1613,8 @@ struct PreparedTurn {
     pre_review_idle_ms: Option<u64>,
     pre_rotation_reason: Option<&'static str>,
     resolved_model: ResolvedModelSelection,
+    preserved_model_was_fallback: bool,
+    preserved_effort_was_clamped: bool,
     state_snapshot: State,
 }
 
@@ -1504,28 +1645,27 @@ fn execute_single_review_returning_audit(
         .then_some(host_env.workspace_root.as_path());
     let mut active_loaded_cfg = loaded_cfg.clone();
     let mut active_host_env = host_env.clone();
+    let mut active_cfg_fp = batch_snap.initial_cfg_fp.clone();
+    let mut active_batch = batch.clone();
+    let mut active_boundary = boundary;
+    let mut active_schedule_decision = schedule_decision;
     let caps = backend.caps();
-    let is_final = boundary.is_final();
 
     enum PrepareStep {
         Ready(Box<PreparedTurn>),
         ReResolveModel(Box<State>),
+        ReReadConfigAndBatch(Box<State>),
         AbortStale,
     }
 
     // Step 1: Resolve model/effort OUTSIDE `state.lock`, validate snapshot (including
     // `session_epoch`, concurrent `model_overrides` / `backend_override`, and global/workspace
-    // `advisor.toml` file stamps), compute `EffectiveSessionMode`, enqueue any rotated sessions
-    // into `sessions_to_cleanup` (drained AFTER review completes!), and pop causal signals under
-    // `state.lock`.
+    // `advisor.toml` file stamps captured BEFORE initial `Config::load` & batch rendering — MF-R2),
+    // compute `EffectiveSessionMode`, enqueue any rotated sessions into `sessions_to_cleanup`
+    // (drained AFTER review completes!), and pop causal signals under `state.lock`.
     let mut resolve_state = state_snap.clone();
     let mut prep_res: Option<PreparedTurn> = None;
     for attempt in 0..3 {
-        if attempt > 0 {
-            active_loaded_cfg = Config::load(&active_host_env.data_dir, ws_opt_for_cfg);
-            active_host_env.cfg = active_loaded_cfg.config.clone();
-        }
-        let pre_lock_cfg_fp = config_files_fingerprint(&active_host_env.data_dir, ws_opt_for_cfg);
         let cfg = &active_host_env.cfg;
         let mut resolved_model = model::resolve_for_backend(
             backend,
@@ -1541,42 +1681,17 @@ fn execute_single_review_returning_audit(
 
             let post_lock_cfg_fp =
                 config_files_fingerprint(&active_host_env.data_dir, ws_opt_for_cfg);
-            let cfg_files_changed = post_lock_cfg_fp != pre_lock_cfg_fp;
+            let cfg_files_changed = post_lock_cfg_fp != active_cfg_fp;
 
-            // Snapshot validation (generation, branch_epoch, cursor_offset, cursor_version,
-            // session_epoch, and active backend) applies to BOTH automatic reviews AND manual `ctl ask`!
-            let core_snapshot_stale = st.generation != batch_snap.generation
+            // Core state snapshot validation (generation, branch_epoch, cursor_offset,
+            // cursor_version, session_epoch) applies to BOTH automatic reviews AND manual `ctl ask`!
+            let core_state_stale = st.generation != batch_snap.generation
                 || st.branch_epoch != batch_snap.branch_epoch
                 || st.review_cursor.byte_offset != batch_snap.cursor_offset
                 || st.review_cursor.cursor_version != batch_snap.cursor_version
-                || st.session_epoch != batch_snap.session_epoch
-                || st.active_backend_id(cfg) != backend.id();
+                || st.session_epoch != batch_snap.session_epoch;
 
-            let auto_policy_stale = if force_cards {
-                false
-            } else {
-                let auth_decision = evaluate_schedule(
-                    &st,
-                    cfg,
-                    batch_snap.invocation_count,
-                    Some(&batch.page_facts),
-                );
-                let target_mismatch = match schedule_decision.target_final {
-                    Some(ft) => st.earliest_pending_final().map(|s| s.target) != Some(ft),
-                    None => st.earliest_pending_final().is_some(),
-                };
-                let awaiting_conflict = st.awaiting_host_stop.is_some_and(|aw| {
-                    aw.generation == st.generation
-                        && aw.branch_epoch == st.branch_epoch
-                        && aw.human_turn_seq == st.human_turn_seq
-                        && aw.loop_seq == st.loop_seq
-                        && batch.end_offset >= aw.through_byte_offset
-                        && schedule_decision.target_final.is_none()
-                });
-                !auth_decision.runnable || target_mismatch || awaiting_conflict
-            };
-
-            if core_snapshot_stale || auto_policy_stale {
+            if core_state_stale {
                 obs::log_reviewer(
                     conv_dir,
                     "prepare_aborted",
@@ -1597,285 +1712,368 @@ fn execute_single_review_returning_audit(
                     }),
                 );
                 PrepareStep::AbortStale
-            } else if cfg_files_changed
-                || st.model_overrides.get(backend.id())
-                    != resolve_state.model_overrides.get(backend.id())
-            {
+            } else if cfg_files_changed {
                 if attempt < 2 {
                     obs::log_reviewer(
                         conv_dir,
-                        "model_override_reread",
-                        if cfg_files_changed {
-                            "concurrent_config_file_change"
-                        } else {
-                            "concurrent_ctl_override"
-                        },
+                        "config_change_rerender",
+                        "concurrent_config_file_change",
                         json!({ "backend": backend.id(), "attempt": attempt + 1 }),
                     );
-                    PrepareStep::ReResolveModel(Box::new(st))
+                    PrepareStep::ReReadConfigAndBatch(Box::new(st))
                 } else {
                     PrepareStep::AbortStale
                 }
             } else {
-                // MF5: Retain `needs_guard_reset` and log explicitly if `guard.save` fails so
-                // stale pre-reset guard entries can never leak into `prior_advice`.
-                if st.needs_guard_reset {
-                    let mut g = AdvisorEmissionGuard::load(conv_dir);
-                    g.reset();
-                    match g.save(conv_dir) {
-                        Ok(()) => {
-                            st.needs_guard_reset = false;
-                        }
-                        Err(e) => {
-                            obs::log_reviewer(
-                                conv_dir,
-                                "guard_save_error",
-                                "needs_guard_reset_retained",
-                                json!({ "error": e }),
-                            );
-                        }
-                    }
-                }
-
-                let decision = evaluate_pre_review_session_decision(
-                    backend,
-                    cfg,
-                    st.backend_session.as_ref(),
-                    st.session_selection_intent.as_ref(),
-                    &resolved_model,
-                    now_ms(),
-                );
-                if let Some(skew_ms) = decision.future_clock_skew_ms {
-                    obs::log_reviewer(
-                        conv_dir,
-                        "clock_skew_warning",
-                        "future_session_timestamp",
-                        json!({ "skew_ms": skew_ms }),
+                let backend_stale = st.active_backend_id(cfg) != backend.id();
+                let auto_policy_stale = if force_cards {
+                    false
+                } else {
+                    let auth_decision = evaluate_schedule(
+                        &st,
+                        cfg,
+                        batch_snap.invocation_count,
+                        Some(&active_batch.page_facts),
                     );
-                }
-                if let Some(preserved_m) = decision.preserved_model {
+                    let target_mismatch = match active_schedule_decision.target_final {
+                        Some(ft) => st.earliest_pending_final().map(|s| s.target) != Some(ft),
+                        None => st.earliest_pending_final().is_some(),
+                    };
+                    let awaiting_conflict = st.awaiting_host_stop.is_some_and(|aw| {
+                        aw.generation == st.generation
+                            && aw.branch_epoch == st.branch_epoch
+                            && aw.human_turn_seq == st.human_turn_seq
+                            && aw.loop_seq == st.loop_seq
+                            && active_batch.end_offset >= aw.through_byte_offset
+                            && active_schedule_decision.target_final.is_none()
+                    });
+                    !auth_decision.runnable || target_mismatch || awaiting_conflict
+                };
+
+                if backend_stale || auto_policy_stale {
                     obs::log_reviewer(
                         conv_dir,
-                        "catalog_unavailable_model_preserved",
-                        "keep_session_fallback_model",
+                        "prepare_aborted",
+                        "stale_snapshot",
                         json!({
-                            "backend": backend.id(),
-                            "preserved_model": preserved_m,
-                            "resolved_model": resolved_model.model
+                            "expected_gen": batch_snap.generation,
+                            "current_gen": st.generation,
+                            "expected_epoch": batch_snap.branch_epoch,
+                            "current_epoch": st.branch_epoch,
+                            "expected_cursor_ver": batch_snap.cursor_version,
+                            "current_cursor_ver": st.review_cursor.cursor_version,
+                            "expected_cursor_off": batch_snap.cursor_offset,
+                            "current_cursor_off": st.review_cursor.byte_offset,
+                            "expected_session_epoch": batch_snap.session_epoch,
+                            "current_session_epoch": st.session_epoch,
+                            "force_cards": force_cards,
+                            "enabled": st.effective_enabled(cfg)
                         }),
                     );
-                    resolved_model.model = preserved_m;
-                }
-                if let Some(preserved) = decision.preserved_effort {
-                    obs::log_reviewer(
-                        conv_dir,
-                        "catalog_unavailable_effort_preserved",
-                        "keep_session_effort",
-                        json!({
-                            "backend": backend.id(),
-                            "preserved_effort": preserved,
-                            "resolved_effort": resolved_model.effort
-                        }),
-                    );
-                    resolved_model.effort = preserved;
-                }
-
-                if let Some(reason) = decision.rotation_reason {
-                    let (old_reviews, old_last_input_tokens) = st
-                        .backend_session
-                        .as_ref()
-                        .map(|s| (s.reviews, s.last_input_tokens))
-                        .unwrap_or((0, 0));
-                    if let Some(old) = st.backend_session.take() {
-                        st.enqueue_session_cleanup(old);
+                    PrepareStep::AbortStale
+                } else if st.model_overrides.get(backend.id())
+                    != resolve_state.model_overrides.get(backend.id())
+                {
+                    if attempt < 2 {
+                        obs::log_reviewer(
+                            conv_dir,
+                            "model_override_reread",
+                            "concurrent_ctl_override",
+                            json!({ "backend": backend.id(), "attempt": attempt + 1 }),
+                        );
+                        PrepareStep::ReResolveModel(Box::new(st))
+                    } else {
+                        PrepareStep::AbortStale
                     }
-                    st.session_selection_intent = None;
-                    if decision.reset_guard {
+                } else {
+                    // MF5: Retain `needs_guard_reset` and log explicitly if `guard.save` fails so
+                    // stale pre-reset guard entries can never leak into `prior_advice`.
+                    if st.needs_guard_reset {
                         let mut g = AdvisorEmissionGuard::load(conv_dir);
                         g.reset();
-                        if let Err(e) = g.save(conv_dir) {
-                            st.needs_guard_reset = true;
-                            obs::log_reviewer(
-                                conv_dir,
-                                "guard_save_error",
-                                "backend_switch_guard_reset_retained",
-                                json!({ "error": e }),
-                            );
+                        match g.save(conv_dir) {
+                            Ok(()) => {
+                                st.needs_guard_reset = false;
+                            }
+                            Err(e) => {
+                                obs::log_reviewer(
+                                    conv_dir,
+                                    "guard_save_error",
+                                    "needs_guard_reset_retained",
+                                    json!({ "error": e }),
+                                );
+                            }
                         }
                     }
-                    st.needs_context_digest = true;
-                    obs::log_reviewer(
-                        conv_dir,
-                        "session_rotate",
-                        reason,
-                        json!({
-                            "backend": backend.id(),
-                            "idle_ms": decision.idle_ms,
-                            "reviews": old_reviews,
-                            "last_input_tokens": old_last_input_tokens
-                        }),
+
+                    let decision = evaluate_pre_review_session_decision(
+                        backend,
+                        cfg,
+                        st.backend_session.as_ref(),
+                        st.session_selection_intent.as_ref(),
+                        &resolved_model,
+                        now_ms(),
                     );
-                }
-
-                let expected_gen = batch_snap.generation;
-                let expected_b_epoch = batch_snap.branch_epoch;
-                let expected_cursor_version = batch_snap.cursor_version;
-                let expected_session_epoch = st.session_epoch;
-                let target_final = schedule_decision.target_final;
-                // MF4: Align `prepared_source_turn`, `prepared_max_step`, and `digest_target`
-                // strictly with the page's actual turn/step when a multi-turn paginated prefix
-                // (`batch.capped_mid_stream` or `batch.end_offset < ft.through_byte_offset`)
-                // has not yet reached the FinalTarget boundary.
-                let reaches_target_final = target_final.is_some_and(|ft| {
-                    !batch.capped_mid_stream && batch.end_offset == ft.through_byte_offset
-                });
-                let prepared_source_turn = match target_final {
-                    Some(ft) if reaches_target_final => ft.human_turn_seq,
-                    _ => batch.source_turn,
-                };
-                let prepared_max_step = match target_final {
-                    Some(ft) if reaches_target_final => ft.through_step,
-                    _ => {
-                        if batch.max_step >= 0 {
-                            batch.max_step
-                        } else if batch.last_step >= 0 {
-                            batch.last_step
-                        } else {
-                            st.branch_max_step.max(0)
-                        }
+                    if let Some(skew_ms) = decision.future_clock_skew_ms {
+                        obs::log_reviewer(
+                            conv_dir,
+                            "clock_skew_warning",
+                            "future_session_timestamp",
+                            json!({ "skew_ms": skew_ms }),
+                        );
                     }
-                };
-                let is_historical_turn = prepared_source_turn < st.human_turn_seq;
-                let batch_first_step = (batch.first_step >= 0).then_some(batch.first_step);
-                let digest_target = DigestTarget {
-                    target_turn_seq: prepared_source_turn,
-                    before_offset: batch.start_offset,
-                    batch_first_step,
-                    batch_contains_user_input: batch.last_user_step.is_some(),
-                    is_historical_final: target_final.is_some()
-                        && reaches_target_final
-                        && is_historical_turn,
-                };
-
-                // Authoritative budget & trigger watermark update: ONLY when !force_cards && charge_turn_budget!
-                if !force_cards && schedule_decision.charge_turn_budget {
-                    st.reviews_this_turn = st.reviews_this_turn.saturating_add(1);
-                    st.last_review_trigger_inv = batch_snap.invocation_count;
-                }
-                st.run_seq = st.run_seq.saturating_add(1);
-                let run_seq = st.run_seq;
-
-                let locked_ids = st.locked_inflight_ids();
-                let raw_undelivered = outbox.list_undelivered_excluding(expected_gen, &locked_ids);
-                let (raw_cards, raw_pending): (Vec<_>, Vec<_>) =
-                    raw_undelivered.into_iter().partition(|n| n.note.is_card);
-                let (live_cards, expired_cards) = outbox.partition_expired_cards(
-                    raw_cards,
-                    st.human_turn_seq,
-                    cfg.card_ttl_turns,
-                );
-                for exp in &expired_cards {
-                    st.record_receipt(exp.note.id.clone(), "expired_ttl", st.branch_max_step, None);
-                }
-                let mut pending_notes: Vec<SelectedNote> = raw_pending
-                    .into_iter()
-                    .chain(live_cards)
-                    .filter(|item| {
-                        if !is_historical_turn {
-                            true
-                        } else if !item.note.unknown_origin_turn && item.note.created_turn.is_some()
-                        {
-                            item.note.created_turn == Some(prepared_source_turn)
-                        } else {
-                            item.note.source_step <= prepared_max_step
-                        }
-                    })
-                    .collect();
-                pending_notes.sort_by(|a, b| {
-                    b.note
-                        .source_step
-                        .cmp(&a.note.source_step)
-                        .then_with(|| b.note.severity.cmp(&a.note.severity))
-                        .then_with(|| a.note.seq.cmp(&b.note.seq))
-                });
-                let eligible_undelivered_ids: BTreeSet<String> =
-                    pending_notes.iter().map(|n| n.note.id.clone()).collect();
-                let inflight_notes = outbox.list_inflight();
-
-                // Historical turn reviews NEVER consume newer turns' receipts!
-                let receipts = if is_historical_turn {
-                    let mut keep = Vec::new();
-                    let mut take = Vec::new();
-                    for r in std::mem::take(&mut st.receipts) {
-                        if r.step <= prepared_max_step {
-                            take.push(r);
-                        } else {
-                            keep.push(r);
-                        }
+                    if let Some(preserved_m) = decision.preserved_model {
+                        obs::log_reviewer(
+                            conv_dir,
+                            "catalog_unavailable_model_preserved",
+                            "keep_session_fallback_model",
+                            json!({
+                                "backend": backend.id(),
+                                "preserved_model": preserved_m,
+                                "resolved_model": resolved_model.model
+                            }),
+                        );
+                        resolved_model.model = preserved_m;
                     }
-                    st.receipts = keep;
-                    take
-                } else {
-                    std::mem::take(&mut st.receipts)
-                };
+                    if let Some(preserved) = decision.preserved_effort {
+                        obs::log_reviewer(
+                            conv_dir,
+                            "catalog_unavailable_effort_preserved",
+                            "keep_session_effort",
+                            json!({
+                                "backend": backend.id(),
+                                "preserved_effort": preserved,
+                                "resolved_effort": resolved_model.effort
+                            }),
+                        );
+                        resolved_model.effort = preserved;
+                    }
 
-                let reconcile = st.reconcile_note.take();
-                let rewind = st.rewind.take();
-                let want_digest = std::mem::replace(&mut st.needs_context_digest, false);
-                let session_before = if decision.mode == EffectiveSessionMode::Resume {
-                    st.backend_session.clone()
-                } else {
-                    None
-                };
-                let prior_advice = if !st.needs_guard_reset
-                    && (want_digest || decision.mode != EffectiveSessionMode::Resume)
-                {
-                    let guard_snap = AdvisorEmissionGuard::load(conv_dir);
-                    let delivered_snap = outbox.list_delivered();
-                    select_prior_delivered_advice(
-                        &guard_snap,
-                        &delivered_snap,
-                        &locked_ids,
-                        digest_target.target_turn_seq,
-                        digest_target.batch_first_step,
+                    if let Some(reason) = decision.rotation_reason {
+                        let (old_reviews, old_last_input_tokens) = st
+                            .backend_session
+                            .as_ref()
+                            .map(|s| (s.reviews, s.last_input_tokens))
+                            .unwrap_or((0, 0));
+                        if let Some(old) = st.backend_session.take() {
+                            enqueue_cleanup_with_eviction_log(conv_dir, &mut st, old);
+                        }
+                        st.session_selection_intent = None;
+                        if decision.reset_guard {
+                            let mut g = AdvisorEmissionGuard::load(conv_dir);
+                            g.reset();
+                            if let Err(e) = g.save(conv_dir) {
+                                st.needs_guard_reset = true;
+                                obs::log_reviewer(
+                                    conv_dir,
+                                    "guard_save_error",
+                                    "backend_switch_guard_reset_retained",
+                                    json!({ "error": e }),
+                                );
+                            }
+                        }
+                        st.needs_context_digest = true;
+                        obs::log_reviewer(
+                            conv_dir,
+                            "session_rotate",
+                            reason,
+                            json!({
+                                "backend": backend.id(),
+                                "idle_ms": decision.idle_ms,
+                                "reviews": old_reviews,
+                                "last_input_tokens": old_last_input_tokens
+                            }),
+                        );
+                    }
+
+                    let expected_gen = batch_snap.generation;
+                    let expected_b_epoch = batch_snap.branch_epoch;
+                    let expected_cursor_version = batch_snap.cursor_version;
+                    let expected_session_epoch = st.session_epoch;
+                    let target_final = active_schedule_decision.target_final;
+                    // MF4 + SF-R4: Align `prepared_source_turn`, `prepared_max_step`, and
+                    // `digest_target` strictly with the page's actual turn/step when a multi-turn
+                    // paginated prefix (`capped_mid_stream` or `end_offset < through_byte_offset`)
+                    // has not yet reached the FinalTarget boundary.
+                    let reaches_target_final = target_final.is_some_and(|ft| {
+                        !active_batch.capped_mid_stream
+                            && active_batch.end_offset == ft.through_byte_offset
+                    });
+                    let prepared_source_turn = match target_final {
+                        Some(ft) if reaches_target_final => ft.human_turn_seq,
+                        _ => active_batch.source_turn,
+                    };
+                    let is_historical_turn = prepared_source_turn < st.human_turn_seq;
+                    let is_paginated_prefix = active_batch.capped_mid_stream
+                        || (target_final.is_some() && !reaches_target_final);
+                    let prepared_max_step = match target_final {
+                        Some(ft) if reaches_target_final => ft.through_step,
+                        _ => {
+                            if active_batch.max_step >= 0 {
+                                active_batch.max_step
+                            } else if active_batch.last_step >= 0 {
+                                active_batch.last_step
+                            } else if st.review_cursor.max_reviewed_step >= 0 {
+                                st.review_cursor.max_reviewed_step
+                            } else if is_historical_turn {
+                                0
+                            } else {
+                                st.branch_max_step.max(0)
+                            }
+                        }
+                    };
+                    let batch_first_step =
+                        (active_batch.first_step >= 0).then_some(active_batch.first_step);
+                    let digest_target = DigestTarget {
+                        target_turn_seq: prepared_source_turn,
+                        before_offset: active_batch.start_offset,
+                        batch_first_step,
+                        batch_contains_user_input: active_batch.last_user_step.is_some(),
+                        is_historical_final: target_final.is_some()
+                            && reaches_target_final
+                            && is_historical_turn,
+                    };
+
+                    // Authoritative budget & trigger watermark update: ONLY when !force_cards && charge_turn_budget!
+                    if !force_cards && active_schedule_decision.charge_turn_budget {
+                        st.reviews_this_turn = st.reviews_this_turn.saturating_add(1);
+                        st.last_review_trigger_inv = batch_snap.invocation_count;
+                    }
+                    st.run_seq = st.run_seq.saturating_add(1);
+                    let run_seq = st.run_seq;
+
+                    let locked_ids = st.locked_inflight_ids();
+                    let raw_undelivered =
+                        outbox.list_undelivered_excluding(expected_gen, &locked_ids);
+                    let (raw_cards, raw_pending): (Vec<_>, Vec<_>) =
+                        raw_undelivered.into_iter().partition(|n| n.note.is_card);
+                    let (live_cards, expired_cards) = outbox.partition_expired_cards(
+                        raw_cards,
+                        st.human_turn_seq,
+                        cfg.card_ttl_turns,
+                    );
+                    for exp in &expired_cards {
+                        st.record_receipt(
+                            exp.note.id.clone(),
+                            "expired_ttl",
+                            st.branch_max_step,
+                            None,
+                        );
+                    }
+                    let mut pending_notes: Vec<SelectedNote> = raw_pending
+                        .into_iter()
+                        .chain(live_cards)
+                        .filter(|item| {
+                            note_visible_for_prepared_page(
+                                &item.note,
+                                is_historical_turn,
+                                is_paginated_prefix,
+                                prepared_source_turn,
+                                prepared_max_step,
+                            )
+                        })
+                        .collect();
+                    pending_notes.sort_by(|a, b| {
+                        b.note
+                            .source_step
+                            .cmp(&a.note.source_step)
+                            .then_with(|| b.note.severity.cmp(&a.note.severity))
+                            .then_with(|| a.note.seq.cmp(&b.note.seq))
+                    });
+                    let eligible_undelivered_ids: BTreeSet<String> =
+                        pending_notes.iter().map(|n| n.note.id.clone()).collect();
+                    let inflight_notes: Vec<SelectedNote> = outbox
+                        .list_inflight()
+                        .into_iter()
+                        .filter(|item| {
+                            note_visible_for_prepared_page(
+                                &item.note,
+                                is_historical_turn,
+                                is_paginated_prefix,
+                                prepared_source_turn,
+                                prepared_max_step,
+                            )
+                        })
+                        .collect();
+
+                    // Historical turn & paginated prefix reviews NEVER consume future steps' receipts!
+                    let receipts = if is_historical_turn || is_paginated_prefix {
+                        let mut keep = Vec::new();
+                        let mut take = Vec::new();
+                        for r in std::mem::take(&mut st.receipts) {
+                            if r.step <= prepared_max_step {
+                                take.push(r);
+                            } else {
+                                keep.push(r);
+                            }
+                        }
+                        st.receipts = keep;
+                        take
+                    } else {
+                        std::mem::take(&mut st.receipts)
+                    };
+
+                    let reconcile = st.reconcile_note.take();
+                    let rewind = st.rewind.take();
+                    let want_digest = std::mem::replace(&mut st.needs_context_digest, false);
+                    let session_before = if decision.mode == EffectiveSessionMode::Resume {
+                        st.backend_session.clone()
+                    } else {
+                        None
+                    };
+                    let prior_advice = if !st.needs_guard_reset
+                        && (want_digest || decision.mode != EffectiveSessionMode::Resume)
+                    {
+                        let guard_snap = AdvisorEmissionGuard::load(conv_dir);
+                        let delivered_snap = outbox.list_delivered();
+                        select_prior_delivered_advice(
+                            &guard_snap,
+                            &delivered_snap,
+                            &locked_ids,
+                            digest_target.target_turn_seq,
+                            digest_target.batch_first_step,
+                            prepared_max_step,
+                            DIGEST_MAX_PRIOR_ADVICE,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    let remaining_live_concerns =
+                        st.remaining_wip_concerns(cfg.max_wip_concerns_per_turn);
+
+                    persist_state(conv_dir, &mut st)?;
+                    outbox.drop_files(&expired_cards);
+                    PrepareStep::Ready(Box::new(PreparedTurn {
+                        expected_gen,
+                        expected_b_epoch,
+                        expected_cursor_version,
+                        expected_session_epoch,
+                        prepared_source_turn,
                         prepared_max_step,
-                        DIGEST_MAX_PRIOR_ADVICE,
-                    )
-                } else {
-                    Vec::new()
-                };
-                let remaining_live_concerns =
-                    st.remaining_wip_concerns(cfg.max_wip_concerns_per_turn);
-
-                persist_state(conv_dir, &mut st)?;
-                outbox.drop_files(&expired_cards);
-                PrepareStep::Ready(Box::new(PreparedTurn {
-                    expected_gen,
-                    expected_b_epoch,
-                    expected_cursor_version,
-                    expected_session_epoch,
-                    prepared_source_turn,
-                    prepared_max_step,
-                    is_historical_turn,
-                    target_final,
-                    digest_target,
-                    prior_advice,
-                    eligible_undelivered_ids,
-                    remaining_live_concerns,
-                    run_seq,
-                    pending_notes,
-                    inflight_notes,
-                    receipts,
-                    reconcile,
-                    rewind,
-                    want_digest,
-                    effective_mode: decision.mode,
-                    session_before,
-                    pre_review_idle_ms: decision.idle_ms,
-                    pre_rotation_reason: decision.rotation_reason,
-                    resolved_model,
-                    state_snapshot: st,
-                }))
+                        is_historical_turn,
+                        is_paginated_prefix,
+                        target_final,
+                        digest_target,
+                        prior_advice,
+                        eligible_undelivered_ids,
+                        remaining_live_concerns,
+                        run_seq,
+                        pending_notes,
+                        inflight_notes,
+                        receipts,
+                        reconcile,
+                        rewind,
+                        want_digest,
+                        effective_mode: decision.mode,
+                        session_before,
+                        pre_review_idle_ms: decision.idle_ms,
+                        pre_rotation_reason: decision.rotation_reason,
+                        resolved_model,
+                        preserved_model_was_fallback: decision.preserved_model_was_fallback,
+                        preserved_effort_was_clamped: decision.preserved_effort_was_clamped,
+                        state_snapshot: st,
+                    }))
+                }
             }
         };
 
@@ -1888,12 +2086,74 @@ fn execute_single_review_returning_audit(
                 resolve_state = *updated_st;
                 continue;
             }
+            PrepareStep::ReReadConfigAndBatch(updated_st) => {
+                // MF-R2: Config file changed (e.g. `include_reasoning = false`, new
+                // `redact_path_globs`, `read_file_render`, `session_mode`, or `backend`).
+                // Capture new fingerprint BEFORE reloading config, discard the stale rendered
+                // batch completely, and re-read + re-render from the original cursor!
+                active_cfg_fp = config_files_fingerprint(&active_host_env.data_dir, ws_opt_for_cfg);
+                active_loaded_cfg = Config::load(&active_host_env.data_dir, ws_opt_for_cfg);
+                active_host_env.cfg = active_loaded_cfg.config.clone();
+                let new_cfg = &active_host_env.cfg;
+                if updated_st.active_backend_id(new_cfg) != backend.id()
+                    || (!force_cards && !updated_st.effective_enabled(new_cfg))
+                {
+                    prep_res = None;
+                    break;
+                }
+                let mut re_batch = transcript::read_batch_with_ceiling_in_workspace(
+                    &updated_st.review_cursor,
+                    &updated_st.dead_ranges,
+                    transcript_path,
+                    new_cfg,
+                    schedule_decision.read_end_cap,
+                    None,
+                    ws_opt_for_cfg,
+                )?;
+                let resolved_turn = if let Some(ft) = schedule_decision.target_final {
+                    if !re_batch.capped_mid_stream && re_batch.end_offset == ft.through_byte_offset
+                    {
+                        ft.human_turn_seq
+                    } else {
+                        updated_st
+                            .resolve_batch_turn_seq(re_batch.max_step, re_batch.last_user_step)
+                    }
+                } else {
+                    updated_st.resolve_batch_turn_seq(re_batch.max_step, re_batch.last_user_step)
+                };
+                re_batch.source_turn = resolved_turn;
+                re_batch.next_cursor.current_turn_seq = resolved_turn;
+
+                if force_cards {
+                    active_boundary = BatchBoundary::Final;
+                } else {
+                    active_schedule_decision = evaluate_schedule(
+                        &updated_st,
+                        new_cfg,
+                        batch_snap.invocation_count,
+                        Some(&re_batch.page_facts),
+                    );
+                    active_boundary = prompt::classify_batch_boundary(
+                        &re_batch,
+                        AuthoritativeMode::LiveHost,
+                        active_schedule_decision.target_final,
+                        updated_st.host_async_signal,
+                        updated_st.generation,
+                        updated_st.branch_epoch,
+                    );
+                }
+                active_batch = re_batch;
+                resolve_state = *updated_st;
+                continue;
+            }
             PrepareStep::AbortStale => {
                 prep_res = None;
                 break;
             }
         }
     }
+
+    let is_final = active_boundary.is_final();
 
     let Some(prep) = prep_res else {
         return Ok(AdvisorAudit {
@@ -1904,12 +2164,12 @@ fn execute_single_review_returning_audit(
             model: String::new(),
             effort: String::new(),
             effort_clamped_from: None,
-            turn: batch.source_turn,
+            turn: active_batch.source_turn,
             generation: batch_snap.generation,
-            step_first: batch.first_step,
-            step_last: batch.last_step,
+            step_first: active_batch.first_step,
+            step_last: active_batch.last_step,
             is_final,
-            boundary: Some(boundary.as_label().to_string()),
+            boundary: Some(active_boundary.as_label().to_string()),
             outcome: "stale_snapshot".to_string(),
             elapsed_ms: 0,
             readonly_tools: 0,
@@ -1933,18 +2193,24 @@ fn execute_single_review_returning_audit(
     // Emit structured context digest (including unified branch-valid prior advice for both
     // persistent rotations and ephemeral mode) for ANY `New` or `Ephemeral` invocation with prior
     // history or prior advice, and skip focus digest ONLY on a verified warm `Resume`!
+    // SF-R6: Pass the prepared live batch's modified paths & overflow state so files read in
+    // history and edited in the current live batch downgrade from `Locator` to `Compact`.
     let is_fresh_session = prep.effective_mode != EffectiveSessionMode::Resume;
 
     let structured_digest = if prep.want_digest
-        || (is_fresh_session && (batch.start_offset > 0 || !prep.prior_advice.is_empty()))
+        || (is_fresh_session && (active_batch.start_offset > 0 || !prep.prior_advice.is_empty()))
     {
-        Some(transcript::build_structured_digest(
+        Some(transcript::build_structured_digest_with_live_edits(
             transcript_path,
             &prep.state_snapshot,
             prep.digest_target,
             &prep.prior_advice,
+            Some(&active_batch.batch_modified_paths),
+            active_batch.batch_modified_paths_overflowed
+                || active_batch.next_cursor.turn_modified_paths_overflowed,
             DIGEST_MAX_BYTES,
             cfg,
+            transcript::FullReaderBudget::default(),
         ))
     } else {
         None
@@ -1962,14 +2228,18 @@ fn execute_single_review_returning_audit(
 
     let redact_globs = cfg.build_redact_globset();
     let loaded_ctx = if is_fresh_session {
-        context::load_context(&host_env.data_dir, &host_env.workspace_root, &redact_globs)
+        context::load_context(
+            &active_host_env.data_dir,
+            &active_host_env.workspace_root,
+            &redact_globs,
+        )
     } else {
         context::LoadedContext::default()
     };
 
     let update_in = UpdateRenderInput {
-        batch,
-        boundary,
+        batch: &active_batch,
+        boundary: active_boundary,
         prepared_source_turn: prep.prepared_source_turn,
         remaining_live_concerns: prep.remaining_live_concerns,
         pending_notes: &prep.pending_notes,
@@ -1980,19 +2250,21 @@ fn execute_single_review_returning_audit(
         digest: digest_text,
         focus,
         state: &prep.state_snapshot,
-        workspace_root: &host_env.workspace_root,
+        workspace_root: &active_host_env.workspace_root,
         cfg,
     };
 
-    let full_prompt = prompt::compose_full_prompt(
+    let full_prompt = prompt::compose_full_prompt_with_max_step(
         is_fresh_session,
         caps.verification_tools_prompt,
         &loaded_ctx,
         &update_in,
+        Some(prep.prepared_max_step),
     );
     // M5 quarantine isolation: evaluate output-only quarantine strictly against watched-trajectory
     // evidence (excluding prior advisor advice, pending/inflight notes, receipts, and system prompt).
-    let quarantine_evidence = prompt::render_quarantine_evidence(batch, digest_traj_only, focus);
+    let quarantine_evidence =
+        prompt::render_quarantine_evidence(&active_batch, digest_traj_only, focus);
 
     let model_label = prep
         .resolved_model
@@ -2023,7 +2295,7 @@ fn execute_single_review_returning_audit(
             "effort": effort_label,
             "effort_clamped_from": prep.resolved_model.effort_clamped_from,
             "prompt_bytes": full_prompt.len(),
-            "steps": [batch.first_step, batch.last_step],
+            "steps": [active_batch.first_step, active_batch.last_step],
             "is_final": is_final
         }),
     );
@@ -2068,8 +2340,8 @@ fn execute_single_review_returning_audit(
             outbox,
             outcome,
             &prep,
-            batch,
-            boundary,
+            &active_batch,
+            active_boundary,
             force_cards,
             &quarantine_evidence,
             digest_bytes,
@@ -2081,7 +2353,7 @@ fn execute_single_review_returning_audit(
         );
 
         for s in plan.extra_sessions_to_cleanup {
-            st.enqueue_session_cleanup(s);
+            enqueue_cleanup_with_eviction_log(conv_dir, &mut st, s);
         }
 
         // Phase 1: materialize all NEW outbox note files BEFORE persisting state.json so a disk-full,
@@ -2248,11 +2520,34 @@ fn restore_unconsumed_signals(state: &mut State, prep: &PreparedTurn, restore_re
 /// did not already invalidate/schedule cleanup for the session while this batch was in flight.
 /// Checking `session_epoch` also rejects brand-new sessions created mid-flight when `backend_session`
 /// was originally `None`.
+#[cfg(test)]
 fn adopt_session_unless_invalidated(
     state: &mut State,
     expected_session_epoch: u64,
     res_session: Option<crate::state::SessionHandle>,
     resolved_model: Option<&ResolvedModelSelection>,
+    extra_cleanup: &mut Vec<crate::state::SessionHandle>,
+) {
+    adopt_session_unless_invalidated_with_provenance(
+        state,
+        expected_session_epoch,
+        res_session,
+        resolved_model,
+        false,
+        false,
+        extra_cleanup,
+    );
+}
+
+/// Like `adopt_session_unless_invalidated`, also carrying forward `preserved_model_was_fallback`
+/// and `preserved_effort_was_clamped` across cold rotations during catalog outages (SF-R1).
+fn adopt_session_unless_invalidated_with_provenance(
+    state: &mut State,
+    expected_session_epoch: u64,
+    res_session: Option<crate::state::SessionHandle>,
+    resolved_model: Option<&ResolvedModelSelection>,
+    preserved_model_was_fallback: bool,
+    preserved_effort_was_clamped: bool,
     extra_cleanup: &mut Vec<crate::state::SessionHandle>,
 ) {
     let invalidated_mid_flight =
@@ -2291,9 +2586,11 @@ fn adopt_session_unless_invalidated(
                             session_id: s.session_id.clone(),
                             requested_model: rm.requested_model.clone(),
                             requested_allow_unlisted: rm.requested_allow_unlisted,
-                            model_was_fallback: rm.model_fallback_note.is_some(),
+                            model_was_fallback: rm.model_fallback_note.is_some()
+                                || preserved_model_was_fallback,
                             requested_effort: rm.requested_effort.clone(),
-                            effort_was_clamped: rm.effort_clamped_from.is_some(),
+                            effort_was_clamped: rm.effort_clamped_from.is_some()
+                                || preserved_effort_was_clamped,
                         });
                     }
                 } else if !same_session {
@@ -2335,7 +2632,7 @@ fn apply_output_only_quarantine_hit(
     for n in notes {
         plan.audit.raw_notes.push(AuditedNote {
             severity: n.severity,
-            note_preview: safety::truncate_utf8(&n.note, 140).to_string(),
+            note_preview: scrubbed_note_preview(&n.note),
             disposition: NoteDisposition::QuarantinedOutputOnly {
                 rule: rule.to_string(),
             },
@@ -2549,6 +2846,31 @@ fn apply_outcome(
                 .health
                 .record_failure(now_ms(), err.message.clone(), is_rate_limit);
 
+            // MF-R7: Handle `AdvanceRawCumulative` with empty `session_id` (failed `NewThread`,
+            // `Ephemeral`, or `ThreadChanged` runs reporting non-zero tokens) by billing directly
+            // into `state.usage` and `plan.audit` without mutating `state.backend_session`.
+            let remaining_watermark = match err.session_watermark {
+                Some(SessionWatermarkUpdate::AdvanceRawCumulative {
+                    session_id,
+                    raw_cum_input_tokens,
+                    raw_cum_cached_tokens,
+                    raw_cum_output_tokens,
+                }) if session_id.is_empty() => {
+                    reconcile_failed_raw_cumulative_usage(
+                        state,
+                        &mut plan,
+                        0,
+                        0,
+                        0,
+                        raw_cum_input_tokens,
+                        raw_cum_cached_tokens,
+                        raw_cum_output_tokens,
+                    );
+                    None
+                }
+                other => other,
+            };
+
             if rotate {
                 if let Some(old) = state.backend_session.take() {
                     if state.session_epoch == prep.expected_session_epoch
@@ -2557,7 +2879,7 @@ fn apply_outcome(
                             raw_cum_input_tokens,
                             raw_cum_cached_tokens,
                             raw_cum_output_tokens,
-                        }) = err.session_watermark
+                        }) = remaining_watermark
                         && old.session_id == session_id
                     {
                         reconcile_failed_raw_cumulative_usage(
@@ -2578,7 +2900,7 @@ fn apply_outcome(
                 plan.audit.metrology.rotation_reason = Some("context_overflow".into());
                 obs::log_reviewer(conv_dir, "session_rotate", "context_overflow", json!({}));
             } else if state.session_epoch == prep.expected_session_epoch
-                && let Some(wm) = err.session_watermark
+                && let Some(wm) = remaining_watermark
             {
                 match wm {
                     SessionWatermarkUpdate::AdvanceRawCumulative {
@@ -2611,7 +2933,8 @@ fn apply_outcome(
                             );
                             if let Some(sess) = state.backend_session.as_mut() {
                                 sess.raw_cum_input_tokens = raw_cum_input_tokens;
-                                sess.raw_cum_cached_tokens = raw_cum_cached_tokens;
+                                sess.raw_cum_cached_tokens =
+                                    raw_cum_cached_tokens.min(raw_cum_input_tokens);
                                 sess.raw_cum_output_tokens = raw_cum_output_tokens;
                                 sess.usage_gap_turns = 0;
                                 sess.usage_gap_reviews = 0;
@@ -2678,11 +3001,13 @@ fn apply_outcome(
             // Case 1: Generation changed concurrently (Stop -> continue or ctl off)
             if state.generation != prep.expected_gen {
                 plan.audit.outcome = "discarded_stale_generation".into();
-                adopt_session_unless_invalidated(
+                adopt_session_unless_invalidated_with_provenance(
                     state,
                     prep.expected_session_epoch,
                     res.session,
                     Some(&prep.resolved_model),
+                    prep.preserved_model_was_fallback,
+                    prep.preserved_effort_was_clamped,
                     &mut plan.extra_sessions_to_cleanup,
                 );
                 state.reconcile_note = Some(format!(
@@ -2692,7 +3017,7 @@ fn apply_outcome(
                 for n in res.output.notes {
                     plan.audit.raw_notes.push(AuditedNote {
                         severity: n.severity,
-                        note_preview: safety::truncate_utf8(&n.note, 140).to_string(),
+                        note_preview: scrubbed_note_preview(&n.note),
                         disposition: NoteDisposition::DiscardedStaleGeneration {
                             expected_gen: prep.expected_gen,
                             current_gen: state.generation,
@@ -2713,11 +3038,13 @@ fn apply_outcome(
                         || state.review_cursor.byte_offset > batch.start_offset));
             if overlapped_rewind {
                 plan.audit.outcome = "discarded_dead_branch_overlap".into();
-                adopt_session_unless_invalidated(
+                adopt_session_unless_invalidated_with_provenance(
                     state,
                     prep.expected_session_epoch,
                     res.session,
                     Some(&prep.resolved_model),
+                    prep.preserved_model_was_fallback,
+                    prep.preserved_effort_was_clamped,
                     &mut plan.extra_sessions_to_cleanup,
                 );
                 state.reconcile_note = Some(
@@ -2727,7 +3054,7 @@ fn apply_outcome(
                 for n in res.output.notes {
                     plan.audit.raw_notes.push(AuditedNote {
                         severity: n.severity,
-                        note_preview: safety::truncate_utf8(&n.note, 140).to_string(),
+                        note_preview: scrubbed_note_preview(&n.note),
                         disposition: NoteDisposition::DiscardedDeadBranchOverlap {
                             expected_epoch: prep.expected_b_epoch,
                             current_epoch: state.branch_epoch,
@@ -2753,11 +3080,13 @@ fn apply_outcome(
                             // SettledWake reopened the turn or Stop -> continue superseded it:
                             // discard ALL notes/retractions/replacements, DO NOT advance cursor,
                             // and reconcile persistent session so discarded context isn't hallucinated.
-                            adopt_session_unless_invalidated(
+                            adopt_session_unless_invalidated_with_provenance(
                                 state,
                                 prep.expected_session_epoch,
                                 res.session,
                                 Some(&prep.resolved_model),
+                                prep.preserved_model_was_fallback,
+                                prep.preserved_effort_was_clamped,
                                 &mut plan.extra_sessions_to_cleanup,
                             );
                             plan.audit.outcome = "discarded_reopened_final".into();
@@ -2768,7 +3097,7 @@ fn apply_outcome(
                             for n in res.output.notes {
                                 plan.audit.raw_notes.push(AuditedNote {
                                     severity: n.severity,
-                                    note_preview: safety::truncate_utf8(&n.note, 140).to_string(),
+                                    note_preview: scrubbed_note_preview(&n.note),
                                     disposition: NoteDisposition::DiscardedStaleGeneration {
                                         expected_gen: prep.expected_gen,
                                         current_gen: state.generation,
@@ -2801,11 +3130,13 @@ fn apply_outcome(
                                 return plan;
                             }
 
-                            adopt_session_unless_invalidated(
+                            adopt_session_unless_invalidated_with_provenance(
                                 state,
                                 prep.expected_session_epoch,
                                 res.session,
                                 Some(&prep.resolved_model),
+                                prep.preserved_model_was_fallback,
+                                prep.preserved_effort_was_clamped,
                                 &mut plan.extra_sessions_to_cleanup,
                             );
                             // Aged out past [current-1, current] window: advance surviving cursor
@@ -2833,8 +3164,7 @@ fn apply_outcome(
                             let guarded =
                                 guard.admit_for_review(blockers_only, &[], &inflight_cands, 0);
                             for item in guarded {
-                                let preview =
-                                    safety::truncate_utf8(&item.note.note, 140).to_string();
+                                let preview = scrubbed_note_preview(&item.note.note);
                                 let disposition = match item.decision {
                                     GuardDecision::Admitted => {
                                         let outbox_note = Outbox::make_note_with_provenance(
@@ -2896,11 +3226,13 @@ fn apply_outcome(
                 });
             if invalidated_by_async_pause {
                 plan.audit.outcome = "discarded_async_pause".into();
-                adopt_session_unless_invalidated(
+                adopt_session_unless_invalidated_with_provenance(
                     state,
                     prep.expected_session_epoch,
                     res.session,
                     Some(&prep.resolved_model),
+                    prep.preserved_model_was_fallback,
+                    prep.preserved_effort_was_clamped,
                     &mut plan.extra_sessions_to_cleanup,
                 );
                 state.reconcile_note = Some(
@@ -2910,7 +3242,7 @@ fn apply_outcome(
                 for n in res.output.notes {
                     plan.audit.raw_notes.push(AuditedNote {
                         severity: n.severity,
-                        note_preview: safety::truncate_utf8(&n.note, 140).to_string(),
+                        note_preview: scrubbed_note_preview(&n.note),
                         disposition: NoteDisposition::DiscardedAsyncPause,
                     });
                 }
@@ -2943,11 +3275,13 @@ fn apply_outcome(
             // Case 4: Valid review batch -> stage outbox mutations (executed AFTER persist_state!)
             state.consecutive_quarantines = 0;
             state.health.record_success();
-            adopt_session_unless_invalidated(
+            adopt_session_unless_invalidated_with_provenance(
                 state,
                 prep.expected_session_epoch,
                 res.session,
                 Some(&prep.resolved_model),
+                prep.preserved_model_was_fallback,
+                prep.preserved_effort_was_clamped,
                 &mut plan.extra_sessions_to_cleanup,
             );
             plan.audit.outcome = "succeeded".into();
@@ -2972,13 +3306,13 @@ fn apply_outcome(
                 .into_iter()
                 .chain(live_cards)
                 .filter(|item| {
-                    if !prep.is_historical_turn {
-                        true
-                    } else if !item.note.unknown_origin_turn && item.note.created_turn.is_some() {
-                        item.note.created_turn == Some(prep.prepared_source_turn)
-                    } else {
-                        item.note.source_step <= prep.prepared_max_step
-                    }
+                    note_visible_for_prepared_page(
+                        &item.note,
+                        prep.is_historical_turn,
+                        prep.is_paginated_prefix,
+                        prep.prepared_source_turn,
+                        prep.prepared_max_step,
+                    )
                 })
                 .collect();
             pending_now.sort_by(|a, b| {
@@ -3042,7 +3376,7 @@ fn apply_outcome(
                 force_cards || state.turn_settled || state.human_turn_seq > effective_source_turn;
 
             for item in guarded {
-                let preview = safety::truncate_utf8(&item.note.note, 140).to_string();
+                let preview = scrubbed_note_preview(&item.note.note);
                 let incoming_final_provenance =
                     is_final && matches!(item.note.severity, Severity::Concern | Severity::Blocker);
                 let disposition = match item.decision {
@@ -3404,6 +3738,7 @@ mod tests {
             prepared_source_turn: 1,
             prepared_max_step: 5,
             is_historical_turn: false,
+            is_paginated_prefix: false,
             target_final: None,
             digest_target: DigestTarget {
                 target_turn_seq: 1,
@@ -3439,6 +3774,8 @@ mod tests {
                 context_window: Some(200_000),
                 catalog_available: true,
             },
+            preserved_model_was_fallback: false,
+            preserved_effort_was_clamped: false,
             state_snapshot: st_snap.clone(),
         };
         let batch = TranscriptBatch {
@@ -3458,6 +3795,8 @@ mod tests {
             capped_mid_stream: false,
             page_facts: PageFacts::default(),
             rendered_text: "test".into(),
+            batch_modified_paths: BTreeSet::new(),
+            batch_modified_paths_overflowed: false,
             next_cursor: ReviewCursor::default(),
         };
 
@@ -4047,6 +4386,8 @@ mod tests {
             capped_mid_stream: false,
             page_facts: PageFacts::default(),
             rendered_text: "[step 10] AGENT:\n  Fixed Cargo.toml dependency version.\n".into(),
+            batch_modified_paths: BTreeSet::new(),
+            batch_modified_paths_overflowed: false,
             next_cursor: ReviewCursor::default(),
         };
         let quarantine_evidence =
@@ -4060,6 +4401,7 @@ mod tests {
             prepared_source_turn: 2,
             prepared_max_step: 12,
             is_historical_turn: false,
+            is_paginated_prefix: false,
             target_final: None,
             digest_target: DigestTarget {
                 target_turn_seq: 2,
@@ -4100,6 +4442,8 @@ mod tests {
                 context_window: Some(200_000),
                 catalog_available: true,
             },
+            preserved_model_was_fallback: false,
+            preserved_effort_was_clamped: false,
             state_snapshot: st.clone(),
         };
         let plan = apply_outcome(
@@ -4230,6 +4574,7 @@ mod tests {
                 prepared_source_turn: 1,
                 prepared_max_step: 5,
                 is_historical_turn: false,
+                is_paginated_prefix: false,
                 target_final: None,
                 digest_target: DigestTarget {
                     target_turn_seq: 1,
@@ -4265,6 +4610,8 @@ mod tests {
                     context_window: Some(200_000),
                     catalog_available: true,
                 },
+                preserved_model_was_fallback: false,
+                preserved_effort_was_clamped: false,
                 state_snapshot: st.clone(),
             };
             (st, prep)
@@ -4286,6 +4633,8 @@ mod tests {
             capped_mid_stream: false,
             page_facts: PageFacts::default(),
             rendered_text: "test".into(),
+            batch_modified_paths: BTreeSet::new(),
+            batch_modified_paths_overflowed: false,
             next_cursor: ReviewCursor::default(),
         };
 
@@ -4703,6 +5052,8 @@ mod tests {
             capped_mid_stream: false,
             page_facts: PageFacts::default(),
             rendered_text: "[step 2] AGENT:\n  Updated README formatting.\n".into(),
+            batch_modified_paths: BTreeSet::new(),
+            batch_modified_paths_overflowed: false,
             next_cursor: ReviewCursor {
                 byte_offset: 100,
                 line_no: 5,
@@ -4734,6 +5085,7 @@ mod tests {
                 prepared_source_turn: 1,
                 prepared_max_step: 5,
                 is_historical_turn: true,
+                is_paginated_prefix: false,
                 target_final: Some(ft),
                 digest_target: DigestTarget {
                     target_turn_seq: 1,
@@ -4769,6 +5121,8 @@ mod tests {
                     context_window: Some(200_000),
                     catalog_available: true,
                 },
+                preserved_model_was_fallback: false,
+                preserved_effort_was_clamped: false,
                 state_snapshot: st.clone(),
             };
             (st, prep)
@@ -4859,5 +5213,880 @@ mod tests {
         assert_eq!(ok_plan.cards_to_enqueue.len(), 1);
         assert_eq!(ok_plan.cards_to_enqueue[0].severity, Severity::Blocker);
         assert_eq!(st_ok.review_cursor.byte_offset, 100);
+    }
+
+    #[test]
+    fn mf_r2_concurrent_config_tightening_rerenders_batch_and_digest_before_backend_invocation() {
+        use crate::backend::{
+            BackendCaps, BackendInstall, DoctorReport, ModelInfo, ParsedModelOutput,
+            ReviewResponse, ReviewUsage,
+        };
+        use crate::state::ModelPref;
+        use std::sync::{Arc, Mutex};
+        use tempfile::TempDir;
+
+        struct ConfigMutatingBackend {
+            global_cfg_path: PathBuf,
+            mutated_once: Mutex<bool>,
+            captured_prompts: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl AdvisorBackend for ConfigMutatingBackend {
+            fn id(&self) -> &'static str {
+                "script"
+            }
+            fn caps(&self) -> BackendCaps {
+                BackendCaps {
+                    persistent_session: false,
+                    structured_output_schema: false,
+                    model_switch_on_resume: true,
+                    effort_switch_on_resume: true,
+                    verification_tools_prompt: "read-only shell",
+                }
+            }
+            fn detect(&self, _env: &HostEnv) -> Result<BackendInstall, String> {
+                Err("unused".into())
+            }
+            fn list_models(&self, _env: &HostEnv) -> Result<Vec<ModelInfo>, String> {
+                // Synchronization point: runs AFTER initial Config::load + read_batch and BEFORE
+                // state.lock! Tighten global advisor.toml right here.
+                let mut done = self.mutated_once.lock().unwrap();
+                if !*done {
+                    *done = true;
+                    std::fs::write(
+                        &self.global_cfg_path,
+                        "backend = \"script\"\ninclude_reasoning = false\nredact_path_globs = [\"vault/**\"]\n",
+                    )
+                    .unwrap();
+                }
+                Ok(vec![ModelInfo {
+                    slug: "script/mock-v1".into(),
+                    display_name: "Mock".into(),
+                    default_effort: Some("high".into()),
+                    efforts: vec!["high".into()],
+                    context_window: Some(200_000),
+                }])
+            }
+            fn current_defaults(&self, _env: &HostEnv) -> Result<ModelPref, String> {
+                Ok(ModelPref {
+                    model: Some("script/mock-v1".into()),
+                    allow_unlisted: true,
+                    effort: Some("high".into()),
+                })
+            }
+            fn review(&self, req: ReviewRequest<'_>) -> ReviewOutcome {
+                self.captured_prompts
+                    .lock()
+                    .unwrap()
+                    .push(req.prompt.to_string());
+                ReviewOutcome::Succeeded(ReviewResponse {
+                    run_id: "000001-1".into(),
+                    session: None,
+                    output: ParsedModelOutput {
+                        retract_ids: Vec::new(),
+                        notes: Vec::new(),
+                    },
+                    usage: ReviewUsage::default(),
+                    metrology: None,
+                    elapsed_ms: 10,
+                })
+            }
+            fn end_session(&self, _env: &HostEnv, _handle: &SessionHandle) {}
+            fn doctor(&self, _env: &HostEnv, _run_live_canary: bool) -> DoctorReport {
+                DoctorReport::default()
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(ws.join("vault")).unwrap();
+        let vault_file = ws.join("vault/secret_plan.md");
+        std::fs::write(&vault_file, "VAULT_SECRET_SENTINEL").unwrap();
+
+        let global_cfg = data.join("advisor.toml");
+        std::fs::write(
+            &global_cfg,
+            "backend = \"script\"\ninclude_reasoning = true\n",
+        )
+        .unwrap();
+
+        let conv_dir = conversation_dir(&data, "conv-mfr2");
+        let outbox = Outbox::new(&conv_dir);
+        outbox.ensure_dirs().unwrap();
+        let tr = tmp.path().join("transcript.jsonl");
+        let lines = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nInspect vault\n</USER_REQUEST>"}"#.to_string(),
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","thinking":"DIGEST_THINKING_SENTINEL","content":"Step 1"}"#.to_string(),
+            format!(
+                r#"{{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","thinking":"LIVE_THINKING_SENTINEL","tool_calls":[{{"name":"read_file","args":{{"Path":{}}}}}]}}"#,
+                serde_json::to_string(&serde_json::to_string(&vault_file.to_string_lossy()).unwrap())
+                    .unwrap()
+            ),
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","content":"VAULT_SECRET_SENTINEL"}"#.to_string(),
+        ];
+        let history_prefix = format!("{}\n{}\n", lines[0], lines[1]);
+        let full_text = format!("{}\n", lines.join("\n"));
+        std::fs::write(&tr, &full_text).unwrap();
+
+        let mut st = State {
+            conv_id: "conv-mfr2".into(),
+            workspace_root: ws.to_string_lossy().into_owned(),
+            transcript_path: tr.to_string_lossy().into_owned(),
+            needs_context_digest: true,
+            ..State::default()
+        };
+        transcript::sync_transcript(&mut st, &outbox, &tr).unwrap();
+        st.review_cursor = ReviewCursor {
+            byte_offset: history_prefix.len() as u64,
+            line_no: 2,
+            max_reviewed_step: 1,
+            current_turn_seq: 1,
+            ..ReviewCursor::default()
+        };
+        persist_state(&conv_dir, &mut st).unwrap();
+
+        let initial_fp = config_files_fingerprint(&data, Some(&ws));
+        let loaded_cfg = Config::load(&data, Some(&ws));
+        let host_env = HostEnv {
+            data_dir: data.clone(),
+            workspace_root: ws.clone(),
+            cfg: loaded_cfg.config.clone(),
+        };
+        let mut initial_batch = transcript::read_batch_with_ceiling_in_workspace(
+            &st.review_cursor,
+            &st.dead_ranges,
+            &tr,
+            &loaded_cfg.config,
+            Some(st.meta.byte_offset),
+            None,
+            Some(&ws),
+        )
+        .unwrap();
+        initial_batch.source_turn = 1;
+        // Sanity check: stale initial batch DID contain both sentinels!
+        assert!(
+            initial_batch
+                .rendered_text
+                .contains("LIVE_THINKING_SENTINEL")
+        );
+        assert!(
+            initial_batch
+                .rendered_text
+                .contains("VAULT_SECRET_SENTINEL")
+        );
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let backend = ConfigMutatingBackend {
+            global_cfg_path: global_cfg,
+            mutated_once: Mutex::new(false),
+            captured_prompts: Arc::clone(&captured),
+        };
+        let batch_snap = BatchSnapshot {
+            generation: st.generation,
+            branch_epoch: st.branch_epoch,
+            cursor_offset: st.review_cursor.byte_offset,
+            cursor_version: st.review_cursor.cursor_version,
+            session_epoch: st.session_epoch,
+            invocation_count: st.invocation_count,
+            initial_cfg_fp: initial_fp,
+        };
+        let manual_decision = ScheduleDecision {
+            runnable: true,
+            tier: None,
+            reason: "manual_ask",
+            charge_turn_budget: false,
+            update_trigger_inv: false,
+            min_steps: 0,
+            target_final: None,
+            read_end_cap: Some(st.meta.byte_offset),
+        };
+
+        let audit = execute_single_review_returning_audit(
+            &conv_dir,
+            &outbox,
+            &host_env,
+            &loaded_cfg,
+            &backend,
+            &st,
+            &tr,
+            &initial_batch,
+            batch_snap,
+            BatchBoundary::Final,
+            manual_decision,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(audit.outcome, "succeeded");
+        let prompts = captured.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        let sent_prompt = &prompts[0];
+        assert!(
+            !sent_prompt.contains("LIVE_THINKING_SENTINEL"),
+            "MF-R2: tightening include_reasoning=false must drop thinking from re-rendered batch:\n{sent_prompt}"
+        );
+        assert!(
+            !sent_prompt.contains("DIGEST_THINKING_SENTINEL"),
+            "MF-R2: tightening include_reasoning=false must drop thinking from digest:\n{sent_prompt}"
+        );
+        assert!(
+            !sent_prompt.contains("VAULT_SECRET_SENTINEL"),
+            "MF-R2: newly added redact_path_globs must redact file in re-rendered batch:\n{sent_prompt}"
+        );
+        assert!(
+            sent_prompt.contains("[redacted: sensitive path]"),
+            "MF-R2: re-rendered batch must emit redaction placeholder:\n{sent_prompt}"
+        );
+        let rev_log = std::fs::read_to_string(conv_dir.join("reviewer.jsonl")).unwrap();
+        assert!(rev_log.contains("config_change_rerender"), "{rev_log}");
+    }
+
+    #[test]
+    fn mf_r7_failed_new_thread_ephemeral_and_counter_reset_usage_reconciliation() {
+        use crate::backend::{
+            ParsedModelOutput, ReviewError, ReviewResponse, ReviewUsage, UsageMode,
+        };
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let outbox = Outbox::new(tmp.path());
+        let cfg = Config::default();
+
+        let make_batch = || TranscriptBatch {
+            start_offset: 0,
+            end_offset: 100,
+            first_step: 1,
+            last_step: 5,
+            max_step: 5,
+            source_turn: 1,
+            last_user_step: None,
+            meaningful_steps: 2,
+            masked_count: 0,
+            skipped_dead_bytes: 0,
+            skipped_control_or_meta_steps: 0,
+            parse_errors: 0,
+            ends_with_yield_response: false,
+            capped_mid_stream: false,
+            page_facts: PageFacts::default(),
+            rendered_text: "test".into(),
+            batch_modified_paths: BTreeSet::new(),
+            batch_modified_paths_overflowed: false,
+            next_cursor: ReviewCursor::default(),
+        };
+        let make_prep = |st: &State| PreparedTurn {
+            expected_gen: 0,
+            expected_b_epoch: 0,
+            expected_cursor_version: 0,
+            expected_session_epoch: 0,
+            prepared_source_turn: 1,
+            prepared_max_step: 5,
+            is_historical_turn: false,
+            is_paginated_prefix: false,
+            target_final: None,
+            digest_target: DigestTarget {
+                target_turn_seq: 1,
+                before_offset: 0,
+                batch_first_step: Some(1),
+                batch_contains_user_input: false,
+                is_historical_final: false,
+            },
+            prior_advice: Vec::new(),
+            eligible_undelivered_ids: BTreeSet::new(),
+            remaining_live_concerns: 2,
+            run_seq: 2,
+            pending_notes: Vec::new(),
+            inflight_notes: Vec::new(),
+            receipts: Vec::new(),
+            reconcile: None,
+            rewind: None,
+            want_digest: false,
+            effective_mode: EffectiveSessionMode::Resume,
+            session_before: st.backend_session.clone(),
+            pre_review_idle_ms: None,
+            pre_rotation_reason: None,
+            resolved_model: ResolvedModelSelection {
+                model: Some("acme/model-x".into()),
+                model_source: "config".into(),
+                model_fallback_note: None,
+                requested_model: Some("acme/model-x".into()),
+                requested_allow_unlisted: false,
+                effort: Some("high".into()),
+                effort_source: "config".into(),
+                effort_clamped_from: None,
+                requested_effort: Some("high".into()),
+                context_window: Some(200_000),
+                catalog_available: true,
+            },
+            preserved_model_was_fallback: false,
+            preserved_effort_was_clamped: false,
+            state_snapshot: st.clone(),
+        };
+
+        let batch = make_batch();
+
+        // Case A: Failed NewThread/Ephemeral/ThreadChanged (empty session_id) bills tokens directly
+        // into state.usage & audit (clamping cached <= input) WITHOUT mutating backend_session!
+        let mut st_new = State {
+            backend_session: Some(SessionHandle {
+                backend: "codex".into(),
+                session_id: "019b0000-0000-7000-8000-000000000055".into(),
+                raw_cum_input_tokens: 40_000,
+                raw_cum_cached_tokens: 10_000,
+                raw_cum_output_tokens: 500,
+                ..SessionHandle::default()
+            }),
+            ..State::default()
+        };
+        let prep_new = make_prep(&st_new);
+        let mut g_new = AdvisorEmissionGuard::default();
+        let plan_new = apply_outcome(
+            tmp.path(),
+            &mut st_new,
+            &mut g_new,
+            &outbox,
+            ReviewOutcome::Failed(ReviewError {
+                run_id: "000002-1".into(),
+                kind: ReviewErrorKind::Timeout,
+                message: "timeout on thread-changed run".into(),
+                elapsed_ms: 500,
+                metrology: Some(ReviewMetrology {
+                    usage_mode: Some(UsageMode::ThreadChanged),
+                    ..ReviewMetrology::default()
+                }),
+                session_watermark: Some(SessionWatermarkUpdate::AdvanceRawCumulative {
+                    session_id: String::new(),
+                    raw_cum_input_tokens: 12_000,
+                    raw_cum_cached_tokens: 15_000, // anomalous > input -> clamped to 12_000
+                    raw_cum_output_tokens: 300,
+                }),
+            }),
+            &prep_new,
+            &batch,
+            BatchBoundary::InProgress,
+            false,
+            "prompt",
+            None,
+            None,
+            "codex",
+            "acme/model-x",
+            "high",
+            &cfg,
+        );
+        assert_eq!(plan_new.audit.input_tokens, 12_000);
+        assert_eq!(plan_new.audit.cached_tokens, 12_000);
+        assert_eq!(plan_new.audit.output_tokens, 300);
+        assert_eq!(st_new.usage.input_tokens, 12_000);
+        assert_eq!(st_new.usage.cached_tokens, 12_000);
+        assert_eq!(st_new.usage.output_tokens, 300);
+        // Active session watermark MUST remain untouched!
+        assert_eq!(
+            st_new
+                .backend_session
+                .as_ref()
+                .unwrap()
+                .raw_cum_input_tokens,
+            40_000
+        );
+
+        // Case B: 3-call counter-reset sequence (100k -> failed reset 20k -> succeeded 120k => total 120k!)
+        let tid = "019b0000-0000-7000-8000-000000000066";
+        let mut st_rst = State {
+            backend_session: Some(SessionHandle {
+                backend: "codex".into(),
+                session_id: tid.into(),
+                raw_cum_input_tokens: 100_000,
+                raw_cum_cached_tokens: 40_000,
+                raw_cum_output_tokens: 1_000,
+                ..SessionHandle::default()
+            }),
+            ..State::default()
+        };
+        let prep_rst1 = make_prep(&st_rst);
+        let mut g_rst = AdvisorEmissionGuard::default();
+        let fail_rst = apply_outcome(
+            tmp.path(),
+            &mut st_rst,
+            &mut g_rst,
+            &outbox,
+            ReviewOutcome::Failed(ReviewError {
+                run_id: "000002-1".into(),
+                kind: ReviewErrorKind::InvalidOutput,
+                message: "bad json after counter reset".into(),
+                elapsed_ms: 400,
+                metrology: Some(ReviewMetrology {
+                    usage_mode: Some(UsageMode::CounterReset),
+                    ..ReviewMetrology::default()
+                }),
+                session_watermark: Some(SessionWatermarkUpdate::AdvanceRawCumulative {
+                    session_id: tid.into(),
+                    raw_cum_input_tokens: 20_000,
+                    raw_cum_cached_tokens: 5_000,
+                    raw_cum_output_tokens: 100,
+                }),
+            }),
+            &prep_rst1,
+            &batch,
+            BatchBoundary::InProgress,
+            false,
+            "prompt",
+            None,
+            None,
+            "codex",
+            "acme/model-x",
+            "high",
+            &cfg,
+        );
+        assert_eq!(fail_rst.audit.input_tokens, 20_000);
+        assert_eq!(fail_rst.audit.cached_tokens, 5_000);
+        assert_eq!(fail_rst.audit.output_tokens, 100);
+        assert_eq!(
+            st_rst
+                .backend_session
+                .as_ref()
+                .unwrap()
+                .raw_cum_input_tokens,
+            20_000
+        );
+
+        // Next successful resume reports cumulative 120k (delta 100k over reset watermark 20k)
+        let prep_rst2 = make_prep(&st_rst);
+        let mut next_s = st_rst.backend_session.clone().unwrap();
+        next_s.raw_cum_input_tokens = 120_000;
+        next_s.raw_cum_cached_tokens = 45_000;
+        next_s.raw_cum_output_tokens = 1_100;
+        let _ = apply_outcome(
+            tmp.path(),
+            &mut st_rst,
+            &mut g_rst,
+            &outbox,
+            ReviewOutcome::Succeeded(ReviewResponse {
+                run_id: "000003-1".into(),
+                session: Some(next_s),
+                output: ParsedModelOutput {
+                    retract_ids: Vec::new(),
+                    notes: Vec::new(),
+                },
+                usage: ReviewUsage {
+                    input_tokens: 100_000,
+                    cached_tokens: 40_000,
+                    output_tokens: 1_000,
+                    readonly_tools: 1,
+                },
+                metrology: Some(ReviewMetrology {
+                    usage_mode: Some(UsageMode::CumulativeDelta),
+                    ..ReviewMetrology::default()
+                }),
+                elapsed_ms: 400,
+            }),
+            &prep_rst2,
+            &batch,
+            BatchBoundary::InProgress,
+            false,
+            "prompt",
+            None,
+            None,
+            "codex",
+            "acme/model-x",
+            "high",
+            &cfg,
+        );
+        assert_eq!(st_rst.usage.input_tokens, 120_000);
+        assert_eq!(st_rst.usage.cached_tokens, 45_000);
+        assert_eq!(st_rst.usage.output_tokens, 1_100);
+
+        // Case C: Missing-cached recovery clamping on failed call (`delta_cached > delta_in` -> clamped)
+        let tid_c = "019b0000-0000-7000-8000-000000000077";
+        let mut st_c = State {
+            backend_session: Some(SessionHandle {
+                backend: "codex".into(),
+                session_id: tid_c.into(),
+                raw_cum_input_tokens: 70_000,
+                raw_cum_cached_tokens: 40_000, // carried over from prior missing-cached call
+                raw_cum_output_tokens: 700,
+                ..SessionHandle::default()
+            }),
+            ..State::default()
+        };
+        let prep_c = make_prep(&st_c);
+        let mut g_c = AdvisorEmissionGuard::default();
+        let fail_c = apply_outcome(
+            tmp.path(),
+            &mut st_c,
+            &mut g_c,
+            &outbox,
+            ReviewOutcome::Failed(ReviewError {
+                run_id: "000004-1".into(),
+                kind: ReviewErrorKind::Timeout,
+                message: "timeout after cached recovery".into(),
+                elapsed_ms: 300,
+                metrology: None,
+                session_watermark: Some(SessionWatermarkUpdate::AdvanceRawCumulative {
+                    session_id: tid_c.into(),
+                    raw_cum_input_tokens: 80_000,
+                    raw_cum_cached_tokens: 75_000, // +35k jump vs +10k input delta!
+                    raw_cum_output_tokens: 800,
+                }),
+            }),
+            &prep_c,
+            &batch,
+            BatchBoundary::InProgress,
+            false,
+            "prompt",
+            None,
+            None,
+            "codex",
+            "acme/model-x",
+            "high",
+            &cfg,
+        );
+        assert_eq!(fail_c.audit.input_tokens, 10_000);
+        assert_eq!(fail_c.audit.cached_tokens, 10_000); // clamped <= delta_in
+        assert_eq!(
+            st_c.backend_session.as_ref().unwrap().raw_cum_cached_tokens,
+            75_000
+        );
+    }
+
+    #[test]
+    fn sf_r1_cold_rotation_preserves_fallback_intent_and_missing_intent_v4_detects_explicit_overrides()
+     {
+        use crate::backend::codex::CodexBackend;
+
+        let codex = CodexBackend;
+        let cfg = Config::default(); // idle_rotate_secs = 1800
+        let now = now_ms().saturating_add(10_000_000);
+        let uuid_1 = "019b1111-2222-7333-8444-555566667701";
+        let uuid_2 = "019b1111-2222-7333-8444-555566667702";
+        let uuid_3 = "019b1111-2222-7333-8444-555566667703";
+
+        // Turn 1 (catalog available): missing model `acme/gone` -> fallback `acme/default`,
+        // effort `low` -> clamped `high`. Adopt UUID_1.
+        let resolved_t1 = ResolvedModelSelection {
+            model: Some("acme/default".into()),
+            model_source: "inherit (fallback)".into(),
+            model_fallback_note: Some("fell back".into()),
+            requested_model: Some("acme/gone".into()),
+            requested_allow_unlisted: false,
+            effort: Some("high".into()),
+            effort_source: "default".into(),
+            effort_clamped_from: Some("low".into()),
+            requested_effort: Some("low".into()),
+            context_window: Some(200_000),
+            catalog_available: true,
+        };
+        let mut st = State::default();
+        let mut extra = Vec::new();
+        adopt_session_unless_invalidated_with_provenance(
+            &mut st,
+            0,
+            Some(SessionHandle {
+                backend: "codex".into(),
+                session_id: uuid_1.into(),
+                model: Some("acme/default".into()),
+                effort: Some("high".into()),
+                created_at_ms: now - 3_600_000,
+                last_review_at_ms: now - 2_000_000, // exceeds 1800s idle TTL!
+                reviews: 2,
+                prompt_version: PROMPT_PROTOCOL_VERSION,
+                ..SessionHandle::default()
+            }),
+            Some(&resolved_t1),
+            false,
+            false,
+            &mut extra,
+        );
+        // Simulate idle timestamp persisted cleanly
+        st.backend_session.as_mut().unwrap().last_review_at_ms = now - 2_000_000;
+
+        // Turn 2a (catalog UNAVAILABLE, idle TTL rotates UUID_1 -> UUID_2):
+        let resolved_outage = ResolvedModelSelection {
+            model: Some("acme/gone".into()),
+            model_source: "global".into(),
+            model_fallback_note: None,
+            requested_model: Some("acme/gone".into()),
+            requested_allow_unlisted: false,
+            effort: Some("low".into()),
+            effort_source: "default".into(),
+            effort_clamped_from: None,
+            requested_effort: Some("low".into()),
+            context_window: None,
+            catalog_available: false,
+        };
+        let d2a = evaluate_pre_review_session_decision(
+            &codex,
+            &cfg,
+            st.backend_session.as_ref(),
+            st.session_selection_intent.as_ref(),
+            &resolved_outage,
+            now,
+        );
+        assert_eq!(d2a.mode, EffectiveSessionMode::New);
+        assert_eq!(d2a.rotation_reason, Some("idle_cache_ttl"));
+        assert_eq!(d2a.preserved_model, Some(Some("acme/default".into())));
+        assert!(d2a.preserved_model_was_fallback);
+        assert_eq!(d2a.preserved_effort, Some(Some("high".into())));
+        assert!(d2a.preserved_effort_was_clamped);
+
+        // Simulate prepare clearing old session/intent and Turn 2a adopting new UUID_2
+        st.backend_session = None;
+        st.session_selection_intent = None;
+        let mut resolved_t2a_effective = resolved_outage.clone();
+        resolved_t2a_effective.model = d2a.preserved_model.unwrap();
+        resolved_t2a_effective.effort = d2a.preserved_effort.unwrap();
+        adopt_session_unless_invalidated_with_provenance(
+            &mut st,
+            0,
+            Some(SessionHandle {
+                backend: "codex".into(),
+                session_id: uuid_2.into(),
+                model: resolved_t2a_effective.model.clone(),
+                effort: resolved_t2a_effective.effort.clone(),
+                created_at_ms: now,
+                last_review_at_ms: now,
+                reviews: 1,
+                prompt_version: PROMPT_PROTOCOL_VERSION,
+                ..SessionHandle::default()
+            }),
+            Some(&resolved_t2a_effective),
+            d2a.preserved_model_was_fallback,
+            d2a.preserved_effort_was_clamped,
+            &mut extra,
+        );
+        let intent2 = st.session_selection_intent.as_ref().unwrap();
+        assert_eq!(intent2.session_id, uuid_2);
+        assert!(
+            intent2.model_was_fallback,
+            "cold idle rotation during outage must preserve model_was_fallback"
+        );
+        assert!(
+            intent2.effort_was_clamped,
+            "cold idle rotation during outage must preserve effort_was_clamped"
+        );
+
+        // Turn 3a (catalog STILL UNAVAILABLE, same config against UUID_2): MUST Resume without flapping!
+        let d3a = evaluate_pre_review_session_decision(
+            &codex,
+            &cfg,
+            st.backend_session.as_ref(),
+            st.session_selection_intent.as_ref(),
+            &resolved_outage,
+            now + 1000,
+        );
+        assert_eq!(d3a.mode, EffectiveSessionMode::Resume);
+        assert_eq!(d3a.preserved_model, Some(Some("acme/default".into())));
+        assert_eq!(d3a.preserved_effort, Some(Some("high".into())));
+
+        // Turn 2b (catalog STILL UNAVAILABLE, explicit `ctl effort xhigh` rotates UUID_2 -> UUID_3):
+        let mut resolved_eff_switch = resolved_outage.clone();
+        resolved_eff_switch.effort = Some("xhigh".into());
+        resolved_eff_switch.effort_source = "session".into();
+        resolved_eff_switch.requested_effort = Some("xhigh".into());
+        let d2b = evaluate_pre_review_session_decision(
+            &codex,
+            &cfg,
+            st.backend_session.as_ref(),
+            st.session_selection_intent.as_ref(),
+            &resolved_eff_switch,
+            now + 2000,
+        );
+        assert_eq!(d2b.mode, EffectiveSessionMode::New);
+        assert_eq!(d2b.rotation_reason, Some("effort_switch_no_hot_resume"));
+        assert_eq!(d2b.preserved_model, Some(Some("acme/default".into())));
+        assert!(d2b.preserved_model_was_fallback);
+        assert!(!d2b.preserved_effort_was_clamped);
+
+        st.backend_session = None;
+        st.session_selection_intent = None;
+        let mut resolved_t2b_effective = resolved_eff_switch.clone();
+        resolved_t2b_effective.model = d2b.preserved_model.unwrap();
+        adopt_session_unless_invalidated_with_provenance(
+            &mut st,
+            0,
+            Some(SessionHandle {
+                backend: "codex".into(),
+                session_id: uuid_3.into(),
+                model: resolved_t2b_effective.model.clone(),
+                effort: resolved_t2b_effective.effort.clone(),
+                created_at_ms: now + 2000,
+                last_review_at_ms: now + 2000,
+                reviews: 1,
+                prompt_version: PROMPT_PROTOCOL_VERSION,
+                ..SessionHandle::default()
+            }),
+            Some(&resolved_t2b_effective),
+            d2b.preserved_model_was_fallback,
+            d2b.preserved_effort_was_clamped,
+            &mut extra,
+        );
+        // Turn 3b (catalog STILL UNAVAILABLE against UUID_3): STILL preserves fallback model!
+        let d3b = evaluate_pre_review_session_decision(
+            &codex,
+            &cfg,
+            st.backend_session.as_ref(),
+            st.session_selection_intent.as_ref(),
+            &resolved_eff_switch,
+            now + 3000,
+        );
+        assert_eq!(d3b.mode, EffectiveSessionMode::Resume);
+        assert_eq!(d3b.preserved_model, Some(Some("acme/default".into())));
+
+        // Part 2: Pre-existing v4 session WITHOUT session_selection_intent during catalog outage
+        // MUST detect explicit `ctl effort` / `ctl effort inherit` / `ctl model` instead of masking!
+        let legacy_v4_sess = SessionHandle {
+            backend: "codex".into(),
+            session_id: uuid_1.into(),
+            model: Some("acme/model-x".into()),
+            effort: Some("high".into()),
+            created_at_ms: now,
+            last_review_at_ms: now,
+            reviews: 2,
+            prompt_version: PROMPT_PROTOCOL_VERSION,
+            ..SessionHandle::default()
+        };
+        let explicit_eff = ResolvedModelSelection {
+            model: Some("acme/model-x".into()),
+            model_source: "global".into(),
+            model_fallback_note: None,
+            requested_model: Some("acme/model-x".into()),
+            requested_allow_unlisted: false,
+            effort: Some("xhigh".into()),
+            effort_source: "session".into(),
+            effort_clamped_from: None,
+            requested_effort: Some("xhigh".into()),
+            context_window: None,
+            catalog_available: false,
+        };
+        let d_legacy_eff = evaluate_pre_review_session_decision(
+            &codex,
+            &cfg,
+            Some(&legacy_v4_sess),
+            None,
+            &explicit_eff,
+            now + 1000,
+        );
+        assert_eq!(d_legacy_eff.mode, EffectiveSessionMode::New);
+        assert_eq!(
+            d_legacy_eff.rotation_reason,
+            Some("effort_switch_no_hot_resume")
+        );
+
+        let mut explicit_inherit_eff = explicit_eff.clone();
+        explicit_inherit_eff.effort = Some("medium".into());
+        explicit_inherit_eff.effort_source = "inherit (session)".into();
+        explicit_inherit_eff.requested_effort = Some("inherit:medium".into());
+        let d_legacy_inh = evaluate_pre_review_session_decision(
+            &codex,
+            &cfg,
+            Some(&legacy_v4_sess),
+            None,
+            &explicit_inherit_eff,
+            now + 1000,
+        );
+        assert_eq!(d_legacy_inh.mode, EffectiveSessionMode::New);
+        assert_eq!(
+            d_legacy_inh.rotation_reason,
+            Some("effort_switch_no_hot_resume")
+        );
+
+        let mut explicit_model = explicit_eff;
+        explicit_model.model = Some("acme/model-y".into());
+        explicit_model.model_source = "session".into();
+        explicit_model.requested_model = Some("acme/model-y".into());
+        let d_legacy_mod = evaluate_pre_review_session_decision(
+            &codex,
+            &cfg,
+            Some(&legacy_v4_sess),
+            None,
+            &explicit_model,
+            now + 1000,
+        );
+        assert_eq!(d_legacy_mod.mode, EffectiveSessionMode::New);
+        assert_eq!(
+            d_legacy_mod.rotation_reason,
+            Some("model_switch_no_hot_resume")
+        );
+    }
+
+    #[test]
+    fn sf_r4_historical_paginated_visibility_filters_future_step_notes_and_inflight_and_mfr8_preview()
+     {
+        let make_note = |step: i64, turn: Option<u64>, unknown: bool| OutboxNote {
+            id: format!("n_{step}"),
+            generation: 0,
+            source_step: step,
+            created_inv: 1,
+            seq: 1,
+            severity: Severity::Concern,
+            note: "note".into(),
+            created_at_ms: 1000,
+            is_card: true,
+            created_turn: turn,
+            provenance: NoteProvenance::WipOrPaused,
+            unknown_origin_turn: unknown,
+        };
+
+        // Historical paginated Page 1 (turn 1, max_step 20):
+        // Same-turn known-origin note at step 35 MUST be hidden!
+        assert!(note_visible_for_prepared_page(
+            &make_note(15, Some(1), false),
+            true,
+            true,
+            1,
+            20
+        ));
+        assert!(!note_visible_for_prepared_page(
+            &make_note(35, Some(1), false),
+            true,
+            true,
+            1,
+            20
+        ));
+        assert!(!note_visible_for_prepared_page(
+            &make_note(15, Some(2), false),
+            true,
+            true,
+            1,
+            20
+        ));
+        assert!(!note_visible_for_prepared_page(
+            &make_note(35, None, true),
+            true,
+            true,
+            1,
+            20
+        ));
+        assert!(note_visible_for_prepared_page(
+            &make_note(18, None, true),
+            true,
+            true,
+            1,
+            20
+        ));
+
+        // Current-turn paginated prefix (turn 2, max_step 20): future step 35 hidden!
+        assert!(!note_visible_for_prepared_page(
+            &make_note(35, Some(2), false),
+            false,
+            true,
+            2,
+            20
+        ));
+        assert!(note_visible_for_prepared_page(
+            &make_note(18, Some(2), false),
+            false,
+            true,
+            2,
+            20
+        ));
+
+        // MF-R8: scrubbed_note_preview scrubs secret crossing byte 140 BEFORE truncating
+        let pad_130 = "z".repeat(130);
+        let raw_with_boundary_secret = format!("{pad_130} sk-proj-previewboundary1234567890abcdef");
+        let preview = scrubbed_note_preview(&raw_with_boundary_secret);
+        assert!(preview.len() <= 140);
+        assert!(!preview.contains("sk-proj-preview"), "{preview}");
+        assert!(!preview.contains("previewboundary"), "{preview}");
     }
 }

@@ -61,7 +61,7 @@ All built-in defaults live in `Config::default()` in [src/config.rs](../src/conf
 | `keep_normal_runs` | Successful `run/` artifacts kept per conversation. |
 | `keep_failed_runs` | Failed / timed-out / preempted `run/` artifacts kept separately. |
 | `gc_days` | Automatic lazy GC of conversations inactive for this many days (`0` disables). |
-| `redact_path_globs` | Glob patterns for paths whose contents and names are never sent to the reviewer or persisted (`default_redact_globs()` in [src/config.rs](../src/config.rs); [security.md](./security.md#outbound-secret-scrubbing)). |
+| `redact_path_globs` | Glob patterns for structured file/directory tool path arguments (`PATH_ARG_KEYS`), `apply_patch` patch headers (including unified diff `---`/`+++` old and new paths), workspace-relativized paths, and `git status` paths whose names and tool outputs are redacted before sending to the reviewer or persisting (`default_redact_globs()` in [src/config.rs](../src/config.rs); [security.md](./security.md#outbound-secret-scrubbing)). Opaque shell strings inside `run_command` `CommandLine` arguments rely on pattern scrubbing (`safety::scrub()`) rather than arbitrary shell-string path parsing. |
 
 ### `[backends.codex]`
 

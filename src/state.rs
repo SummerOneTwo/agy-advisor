@@ -293,6 +293,11 @@ pub struct StepMeta {
     pub is_non_read_only: bool,
     pub is_edit: bool,
     pub is_priority: bool,
+    /// True ONLY when `!in_control_turn` was proven from file offset 0 or a verified
+    /// non-control `USER_INPUT` prior to this step (never set for mid-file tail-seeded rows
+    /// preceding the first `USER_INPUT` — MF-R3).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ctrl_verified: bool,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -1110,29 +1115,56 @@ impl State {
 
     /// Enqueue a superseded backend session handle for deferred best-effort cleanup.
     /// Deduplicates by `(backend, session_id)`, never enqueues the active `backend_session`,
-    /// and bounds the queue to `MAX_SESSIONS_TO_CLEANUP_QUEUE`.
+    /// and bounds the queue to `MAX_SESSIONS_TO_CLEANUP_QUEUE`, preferring to evict the
+    /// highest-attempt-count handle first (tie-breaking oldest) rather than blindly dropping
+    /// index 0 (SF-R7).
     pub fn enqueue_session_cleanup(&mut self, handle: SessionHandle) {
+        let _ = self.enqueue_session_cleanup_returning_evicted(handle);
+    }
+
+    /// Like `enqueue_session_cleanup`, returning any `(evicted_handle, attempt_count)` entries
+    /// evicted at `MAX_SESSIONS_TO_CLEANUP_QUEUE` so callers can log cap evictions cleanly.
+    pub fn enqueue_session_cleanup_returning_evicted(
+        &mut self,
+        handle: SessionHandle,
+    ) -> Vec<(SessionHandle, u32)> {
+        let mut evicted = Vec::new();
         if handle.session_id.trim().is_empty() {
-            return;
+            return evicted;
         }
         if self.backend_session.as_ref().is_some_and(|active| {
             active.backend == handle.backend && active.session_id == handle.session_id
         }) {
-            return;
+            return evicted;
         }
         if self
             .sessions_to_cleanup
             .iter()
             .any(|c| c.backend == handle.backend && c.session_id == handle.session_id)
         {
-            return;
+            return evicted;
         }
         while self.sessions_to_cleanup.len() >= MAX_SESSIONS_TO_CLEANUP_QUEUE {
-            let dropped = self.sessions_to_cleanup.remove(0);
-            self.session_cleanup_attempts
-                .remove(&session_cleanup_key(&dropped.backend, &dropped.session_id));
+            let victim_idx = self
+                .sessions_to_cleanup
+                .iter()
+                .enumerate()
+                .max_by(|(idx_a, a), (idx_b, b)| {
+                    let att_a = self.session_cleanup_attempt_count(&a.backend, &a.session_id);
+                    let att_b = self.session_cleanup_attempt_count(&b.backend, &b.session_id);
+                    att_a.cmp(&att_b).then_with(|| idx_b.cmp(idx_a))
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let dropped = self.sessions_to_cleanup.remove(victim_idx);
+            let dropped_attempts = self
+                .session_cleanup_attempts
+                .remove(&session_cleanup_key(&dropped.backend, &dropped.session_id))
+                .unwrap_or(0);
+            evicted.push((dropped, dropped_attempts));
         }
         self.sessions_to_cleanup.push(handle);
+        evicted
     }
 
     /// Snapshot queued sessions for cleanup, deduplicated by `(backend, session_id)` and
@@ -2843,5 +2875,79 @@ mod tests {
         assert!(st_clean.remove_cleaned_sessions(std::slice::from_ref(&pair2)));
         assert!(st_clean.sessions_to_cleanup.is_empty());
         assert!(st_clean.session_cleanup_attempts.is_empty());
+    }
+
+    #[test]
+    fn sf_r7_cleanup_queue_cap_evicts_highest_attempt_handle_first_and_preserves_attempt_counts() {
+        let mut st = State::default();
+        for i in 0..MAX_SESSIONS_TO_CLEANUP_QUEUE {
+            st.enqueue_session_cleanup(SessionHandle {
+                backend: "codex".into(),
+                session_id: format!("sess-{i:02}"),
+                ..SessionHandle::default()
+            });
+        }
+        assert_eq!(st.sessions_to_cleanup.len(), MAX_SESSIONS_TO_CLEANUP_QUEUE);
+
+        // Give sess-05 and sess-10 two failed attempts each, and sess-15 one failed attempt;
+        // sess-00 stays fresh with 0 attempts.
+        let p5 = ("codex".to_string(), "sess-05".to_string());
+        let p10 = ("codex".to_string(), "sess-10".to_string());
+        let p15 = ("codex".to_string(), "sess-15".to_string());
+        for _ in 0..2 {
+            let _ = st.record_failed_session_cleanups(&[p5.clone(), p10.clone()], 5);
+        }
+        let _ = st.record_failed_session_cleanups(std::slice::from_ref(&p15), 5);
+        assert_eq!(st.session_cleanup_attempt_count("codex", "sess-05"), 2);
+        assert_eq!(st.session_cleanup_attempt_count("codex", "sess-10"), 2);
+        assert_eq!(st.session_cleanup_attempt_count("codex", "sess-15"), 1);
+        assert_eq!(st.session_cleanup_attempt_count("codex", "sess-00"), 0);
+
+        // 33rd enqueue MUST evict sess-05 (oldest among highest attempt count 2), NOT sess-00!
+        let ev1 = st.enqueue_session_cleanup_returning_evicted(SessionHandle {
+            backend: "codex".into(),
+            session_id: "sess-new-1".into(),
+            ..SessionHandle::default()
+        });
+        assert_eq!(ev1.len(), 1);
+        assert_eq!(ev1[0].0.session_id, "sess-05");
+        assert_eq!(ev1[0].1, 2);
+        assert_eq!(st.session_cleanup_attempt_count("codex", "sess-05"), 0);
+        assert!(
+            st.sessions_to_cleanup
+                .iter()
+                .any(|h| h.session_id == "sess-00")
+        );
+        assert_eq!(st.session_cleanup_attempt_count("codex", "sess-10"), 2);
+        assert_eq!(st.session_cleanup_attempt_count("codex", "sess-15"), 1);
+
+        // 34th enqueue evicts sess-10 (remaining attempt count 2)
+        let ev2 = st.enqueue_session_cleanup_returning_evicted(SessionHandle {
+            backend: "codex".into(),
+            session_id: "sess-new-2".into(),
+            ..SessionHandle::default()
+        });
+        assert_eq!(ev2[0].0.session_id, "sess-10");
+        assert_eq!(ev2[0].1, 2);
+        assert_eq!(st.session_cleanup_attempt_count("codex", "sess-10"), 0);
+
+        // 35th enqueue evicts sess-15 (attempt count 1)
+        let ev3 = st.enqueue_session_cleanup_returning_evicted(SessionHandle {
+            backend: "codex".into(),
+            session_id: "sess-new-3".into(),
+            ..SessionHandle::default()
+        });
+        assert_eq!(ev3[0].0.session_id, "sess-15");
+        assert_eq!(ev3[0].1, 1);
+
+        // 36th enqueue (all remaining handles have 0 attempts) evicts oldest index 0 (sess-00)
+        let ev4 = st.enqueue_session_cleanup_returning_evicted(SessionHandle {
+            backend: "codex".into(),
+            session_id: "sess-new-4".into(),
+            ..SessionHandle::default()
+        });
+        assert_eq!(ev4[0].0.session_id, "sess-00");
+        assert_eq!(ev4[0].1, 0);
+        assert_eq!(st.sessions_to_cleanup.len(), MAX_SESSIONS_TO_CLEANUP_QUEUE);
     }
 }
