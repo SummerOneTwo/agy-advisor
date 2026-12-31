@@ -1313,3 +1313,247 @@ fn ctl_diag_rescrubs_legacy_tool_ref_sensitive_paths_and_rejects_symlinks_and_no
         assert!(err_s3.contains("symlink"), "got: {err_s3}");
     }
 }
+
+#[test]
+fn ctl_diag_refuses_preexisting_symlink_dst_run_and_redacts_workspace_rel_symlink_and_truncated_tool_refs()
+ {
+    use agy_advisor::state::{State, ToolRef, conversation_dir, persist_state};
+
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(ws.join(".agents")).unwrap();
+    fs::create_dir_all(ws.join("vault")).unwrap();
+    fs::write(ws.join("vault/keys.txt"), "top secret").unwrap();
+    fs::write(data.join("advisor.toml"), "backend = \"script\"\n").unwrap();
+    // Workspace-relative glob (`vault/**`) that MUST match absolute paths AND symlinks to `vault/`
+    fs::write(
+        ws.join(".agents/advisor.toml"),
+        "redact_path_globs = [\"vault/**\"]\n",
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(ws.join("vault/keys.txt"), ws.join("benign_alias.txt")).unwrap();
+    }
+
+    let conv_id = "conv-mfr6-sfr5-diag";
+    let conv_dir = conversation_dir(&data, conv_id);
+    fs::create_dir_all(conv_dir.join("run")).unwrap();
+    fs::write(
+        conv_dir.join("run/000001-1.stderr.log"),
+        "normal diagnostic line\n",
+    )
+    .unwrap();
+
+    let abs_vault_file = ws.join("vault/keys.txt").to_string_lossy().into_owned();
+    let mut st = State {
+        conv_id: conv_id.into(),
+        workspace_root: ws.to_string_lossy().into_owned(),
+        ..State::default()
+    };
+    // 1. Absolute path inside workspace matching workspace-relative glob `vault/**`
+    st.review_cursor.pairing.insert(
+        20,
+        ToolRef {
+            name: "read_file".into(),
+            summary: abs_vault_file.clone(),
+            is_sensitive: false,
+            display_path: Some(abs_vault_file.clone()),
+            line_range: Some("L1-10".into()),
+            is_masking_exempt: true,
+            ..ToolRef::default()
+        },
+    );
+    // 2. Explicit `display_path_truncated: true` + `is_masking_exempt: true`
+    st.review_cursor.pairing.insert(
+        21,
+        ToolRef {
+            name: "read_file".into(),
+            summary: "deep/nested/file_summary".into(),
+            is_sensitive: false,
+            display_path: Some("deep/nested/file_prefix...".into()),
+            display_path_truncated: true,
+            line_range: Some("L1-30".into()),
+            is_masking_exempt: true,
+            ..ToolRef::default()
+        },
+    );
+    // 3. Legacy truncated display_path (`"..."` without `display_path_truncated: true` flag)
+    st.review_cursor.pairing.insert(
+        22,
+        ToolRef {
+            name: "read_file".into(),
+            summary: "legacy/truncated/summary".into(),
+            is_sensitive: false,
+            display_path: Some("legacy/long/path/prefix...".into()),
+            display_path_truncated: false,
+            line_range: Some("L5-25".into()),
+            is_masking_exempt: true,
+            ..ToolRef::default()
+        },
+    );
+    // 4. Symlink inside workspace (`benign_alias.txt` -> `vault/keys.txt`)
+    #[cfg(unix)]
+    st.review_cursor.pairing.insert(
+        23,
+        ToolRef {
+            name: "read_file".into(),
+            summary: "benign_alias.txt".into(),
+            is_sensitive: false,
+            display_path: Some("benign_alias.txt".into()),
+            line_range: Some("L1-5".into()),
+            is_masking_exempt: true,
+            ..ToolRef::default()
+        },
+    );
+    // 5. Truly benign non-truncated path MUST remain intact
+    st.review_cursor.pairing.insert(
+        24,
+        ToolRef {
+            name: "read_file".into(),
+            summary: "src/lib.rs".into(),
+            is_sensitive: false,
+            display_path: Some("src/lib.rs".into()),
+            line_range: Some("L1-40".into()),
+            ..ToolRef::default()
+        },
+    );
+    st.review_cursor.turn_modified_paths.insert(abs_vault_file);
+    st.review_cursor
+        .turn_modified_paths
+        .insert("legacy/truncated/mod...".into());
+    st.review_cursor
+        .turn_modified_paths
+        .insert("src/lib.rs".into());
+    persist_state(&conv_dir, &mut st).unwrap();
+
+    let data_str = data.to_str().unwrap();
+
+    // SF-R5: Verify workspace-relative glob, symlink target, display_path_truncated, and legacy
+    // `"..."` truncated ToolRefs are all redacted with all path/exemption fields removed!
+    let diag_ok = tmp.path().join("diag_sfr5");
+    let (ok, _, err) = run_cmd(
+        &[
+            "ctl",
+            "--data-dir",
+            data_str,
+            "--conv",
+            conv_id,
+            "diag",
+            "--out",
+            diag_ok.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(ok, "ctl diag failed: {err}");
+
+    let exported_raw = fs::read_to_string(diag_ok.join("state.json")).unwrap();
+    assert!(!exported_raw.contains("vault/keys.txt"));
+    assert!(!exported_raw.contains("deep/nested/file_prefix"));
+    assert!(!exported_raw.contains("legacy/long/path/prefix"));
+    #[cfg(unix)]
+    assert!(!exported_raw.contains("benign_alias.txt"));
+
+    let exported: Value = serde_json::from_str(&exported_raw).unwrap();
+    let pairing = exported["review_cursor"]["pairing"].as_object().unwrap();
+    #[cfg(unix)]
+    let redacted_keys = ["20", "21", "22", "23"];
+    #[cfg(not(unix))]
+    let redacted_keys = ["20", "21", "22"];
+    for k in redacted_keys {
+        let tr = pairing[k].as_object().unwrap();
+        assert_eq!(tr["is_sensitive"].as_bool(), Some(true), "key {k}");
+        assert_eq!(
+            tr["summary"].as_str(),
+            Some("[redacted: sensitive path]"),
+            "key {k}"
+        );
+        assert!(tr.get("display_path").is_none(), "key {k}");
+        assert!(tr.get("display_path_truncated").is_none(), "key {k}");
+        assert!(tr.get("line_range").is_none(), "key {k}");
+        assert!(tr.get("is_masking_exempt").is_none(), "key {k}");
+    }
+    let benign = pairing["24"].as_object().unwrap();
+    assert_eq!(benign["is_sensitive"].as_bool(), Some(false));
+    assert_eq!(benign["display_path"].as_str(), Some("src/lib.rs"));
+
+    let mod_paths: Vec<&str> = exported["review_cursor"]["turn_modified_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(mod_paths, vec!["src/lib.rs"]);
+
+    // MF-R6: Pre-existing symlinked `out_dir/run` MUST be refused BEFORE `ensure_private_dir`
+    // touches permissions or writes any file outside the output directory!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let outside_dst = tmp.path().join("outside_dst_run");
+        fs::create_dir_all(&outside_dst).unwrap();
+        fs::set_permissions(&outside_dst, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let diag_pre = tmp.path().join("diag_preexisting_run_symlink");
+        fs::create_dir_all(&diag_pre).unwrap();
+        std::os::unix::fs::symlink(&outside_dst, diag_pre.join("run")).unwrap();
+
+        let (ok_dst_run, _, err_dst_run) = run_cmd(
+            &[
+                "ctl",
+                "--data-dir",
+                data_str,
+                "--conv",
+                conv_id,
+                "diag",
+                "--out",
+                diag_pre.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            !ok_dst_run,
+            "ctl diag MUST refuse pre-existing symlinked out_dir/run"
+        );
+        assert!(
+            err_dst_run.contains("symlink destination"),
+            "expected symlink destination refusal, got: {err_dst_run}"
+        );
+        assert_eq!(
+            fs::read_dir(&outside_dst).unwrap().count(),
+            0,
+            "no files may be written through symlinked out_dir/run"
+        );
+        assert_eq!(
+            fs::metadata(&outside_dst).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "ensure_private_dir must NOT modify permissions of symlink target outside out_dir"
+        );
+
+        // Pre-existing symlinked top-level `out_dir` MUST also be refused!
+        let outside_top = tmp.path().join("outside_top");
+        fs::create_dir_all(&outside_top).unwrap();
+        let diag_top_link = tmp.path().join("diag_top_symlink");
+        std::os::unix::fs::symlink(&outside_top, &diag_top_link).unwrap();
+        let (ok_top, _, err_top) = run_cmd(
+            &[
+                "ctl",
+                "--data-dir",
+                data_str,
+                "--conv",
+                conv_id,
+                "diag",
+                "--out",
+                diag_top_link.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(!ok_top, "ctl diag MUST refuse symlinked out_dir");
+        assert!(err_top.contains("symlink destination"), "got: {err_top}");
+        assert_eq!(fs::read_dir(&outside_top).unwrap().count(), 0);
+    }
+}

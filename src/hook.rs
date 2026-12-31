@@ -751,13 +751,80 @@ fn finish_rolling_back_attempt(
     Ok(requeue_turn_cards)
 }
 
-fn invalidate_guard_on_rewind(conv_dir: &Path, report: &SyncReport) {
-    if let Some(min_rw) = report.rewinds.iter().map(|r| r.to_step).min() {
-        let mut guard = AdvisorEmissionGuard::load(conv_dir);
-        if guard.invalidate_from_step(min_rw) > 0 {
-            let _ = guard.save(conv_dir);
+fn mark_rewind_guard_reset_needed(
+    conv_dir: &Path,
+    state: &mut State,
+    min_rw: i64,
+    dropped: usize,
+    err: &str,
+) -> Result<(), String> {
+    state.needs_guard_reset = true;
+    // MF-R5: persist `needs_guard_reset = true` immediately under `state.lock` so rewound
+    // `ConfirmedDelivered` advice can NEVER re-enter future digests even if a caller exits early.
+    let persist_res = persist_state(conv_dir, state);
+    obs::log_hook(
+        conv_dir,
+        &HookEvent {
+            ts_ms: now_ms(),
+            pid: std::process::id(),
+            hook: "Reconcile".to_string(),
+            inv: state.invocation_count,
+            turn: state.human_turn_seq,
+            generation: state.generation,
+            elapsed_ms: 0,
+            action: "guard_save_error".to_string(),
+            reason: "rewind_guard_invalidation_failed".to_string(),
+            detail: json!({
+                "rewind_to_step": min_rw,
+                "dropped_entries": dropped,
+                "error": crate::safety::truncate_utf8(&crate::safety::scrub(err), 240)
+            }),
+        },
+    );
+    persist_res
+}
+
+fn invalidate_guard_on_rewind(
+    conv_dir: &Path,
+    state: &mut State,
+    report: &SyncReport,
+) -> Result<(), String> {
+    let Some(min_rw) = report.rewinds.iter().map(|r| r.to_step).min() else {
+        return Ok(());
+    };
+    let guard_path = conv_dir.join("guard.json");
+    let raw = match std::fs::read_to_string(&guard_path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return mark_rewind_guard_reset_needed(
+                conv_dir,
+                state,
+                min_rw,
+                0,
+                &format!("read guard.json: {e}"),
+            );
         }
+    };
+    let mut guard: AdvisorEmissionGuard = match serde_json::from_str(&raw) {
+        Ok(g) => g,
+        Err(e) => {
+            return mark_rewind_guard_reset_needed(
+                conv_dir,
+                state,
+                min_rw,
+                0,
+                &format!("parse guard.json: {e}"),
+            );
+        }
+    };
+    let dropped = guard.invalidate_from_step(min_rw);
+    if dropped > 0
+        && let Err(e) = guard.save(conv_dir)
+    {
+        return mark_rewind_guard_reset_needed(conv_dir, state, min_rw, dropped, &e);
     }
+    Ok(())
 }
 
 /// Unified, crash-recoverable delivery attempt reconciler (Invariant 5: persist_state BEFORE file moves).
@@ -769,7 +836,7 @@ pub fn reconcile_active_attempt(
     report: &SyncReport,
     ctx: ReconcileContext<'_>,
 ) -> Result<ReconcileOutcome, String> {
-    invalidate_guard_on_rewind(conv_dir, report);
+    invalidate_guard_on_rewind(conv_dir, state, report)?;
     let Some(mut attempt) = state.active_attempt.clone() else {
         return Ok(ReconcileOutcome::NoAttempt);
     };
@@ -2565,5 +2632,104 @@ mod tests {
                 PathBuf::from(r"\\SRV\ShareB\Repo")
             );
         }
+    }
+
+    #[test]
+    fn rewind_guard_save_failure_sets_and_persists_needs_guard_reset_and_logs_error() {
+        let tmp = TempDir::new().unwrap();
+        let conv_dir = tmp.path().join("conv-mf-r5");
+        let outbox = Outbox::new(&conv_dir);
+        outbox.ensure_dirs().unwrap();
+
+        // Seed guard.json with a ConfirmedDelivered entry on step 5 that must be invalidated
+        // when rewinding back to step 3.
+        let mut guard = AdvisorEmissionGuard::default();
+        guard.record_confirmed_delivered(
+            "n_rewound_branch".into(),
+            Severity::Blocker,
+            5,
+            "Dead branch advice that must never resurrect after rewind",
+        );
+        guard.save(&conv_dir).unwrap();
+
+        let mut state = State {
+            conv_id: "conv-mf-r5".into(),
+            branch_max_step: 3,
+            needs_guard_reset: false,
+            ..State::default()
+        };
+        persist_state(&conv_dir, &mut state).unwrap();
+
+        // Block `AdvisorEmissionGuard::save` deterministically by placing a directory at its temp
+        // file path while leaving `guard.json` readable and `state.json` writable.
+        let guard_tmp_obstacle = conv_dir.join(format!("guard.json.tmp.{}", std::process::id()));
+        std::fs::create_dir_all(&guard_tmp_obstacle).unwrap();
+
+        let report = SyncReport {
+            rewinds: vec![crate::transcript::RewindEvent {
+                from_step: 6,
+                to_step: 3,
+                dead_range: None,
+                popped_turns: 0,
+                session_rotated: false,
+            }],
+            ..SyncReport::default()
+        };
+
+        let outcome = reconcile_active_attempt(
+            &conv_dir,
+            &mut state,
+            &outbox,
+            &report,
+            ReconcileContext::PostInvocation,
+        )
+        .expect("reconcile should persist needs_guard_reset cleanly instead of swallowing error");
+        assert_eq!(outcome, ReconcileOutcome::NoAttempt);
+        assert!(
+            state.needs_guard_reset,
+            "failed rewind guard.save MUST set state.needs_guard_reset = true"
+        );
+
+        let persisted = load_state(&conv_dir).unwrap().unwrap();
+        assert!(
+            persisted.needs_guard_reset,
+            "needs_guard_reset = true MUST be durably persisted to state.json"
+        );
+
+        // Confirm stale guard entry is still on disk (proving why needs_guard_reset is essential)
+        let stale_guard = AdvisorEmissionGuard::load(&conv_dir);
+        assert_eq!(stale_guard.entries.len(), 1);
+        assert_eq!(stale_guard.entries[0].note_id, "n_rewound_branch");
+
+        // Confirm hook.jsonl recorded the guard save error
+        let hook_log = std::fs::read_to_string(conv_dir.join("hook.jsonl")).unwrap();
+        assert!(
+            hook_log.contains("guard_save_error")
+                && hook_log.contains("rewind_guard_invalidation_failed"),
+            "expected guard_save_error in hook.jsonl:\n{hook_log}"
+        );
+
+        // Once obstacle is cleared, a subsequent rewind save succeeds cleanly without flipping
+        // needs_guard_reset on a fresh state.
+        std::fs::remove_dir_all(&guard_tmp_obstacle).unwrap();
+        let mut clean_state = State {
+            conv_id: "conv-mf-r5".into(),
+            branch_max_step: 3,
+            needs_guard_reset: false,
+            ..State::default()
+        };
+        reconcile_active_attempt(
+            &conv_dir,
+            &mut clean_state,
+            &outbox,
+            &report,
+            ReconcileContext::PostInvocation,
+        )
+        .unwrap();
+        assert!(!clean_state.needs_guard_reset);
+        assert!(
+            AdvisorEmissionGuard::load(&conv_dir).entries.is_empty(),
+            "successful rewind guard.save must remove invalidated entry from guard.json"
+        );
     }
 }
