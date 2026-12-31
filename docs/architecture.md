@@ -26,7 +26,7 @@ agy-advisor brings an [oh-my-pi](https://github.com/can1357/oh-my-pi) (omp) styl
 | Read-only evidence gathering | Backend-native read-only mode (Codex read-only sandbox) | `doctor` proves writes are refused and tools actually run. |
 | Blocker interjection + visible notice | `PreInvocation` `injectSteps` (`systemMessage` collapsible row, or `ephemeralMessage` when `show_ui = false`) | A running tool cannot be aborted; steps are seconds apart ([ADR 0007](./adr/0007-avoid-host-system-message-metadata-panic.md)). |
 | Resume on final notes | `Stop` returns `{"decision":"continue","reason":…}` | `Stop` injects `reason` directly as a system message. |
-| Wake an idle loop | No public API | `Stop` waits for a bounded time; late notes become cards for the next human turn. |
+| Wake an idle loop | No public API | `Stop` can optionally wait for final review. Late notes become cards for a same-turn wake-up or a later human turn. |
 | `/advisor` command | Skill + `agy-advisor ctl` | `/advisor` turns are skipped by hooks and by the reviewer. |
 
 ## Topology
@@ -92,8 +92,8 @@ These are enforced in code and must not be broken. [AGENTS.md](../AGENTS.md) lis
 1. **Host safety**: every hook fails open (`{}`) behind a silent panic hook. No `PreToolUse` / `PostToolUse`. No network calls in `PreInvocation` / `PostInvocation`. The `Stop` wait is capped at `min(stop_wait, hook timeout − 5 s)`.
 2. **Reviewer has no side effects**: read-only backend proven by `doctor`; MCP, hooks, plugins and heavy tools disabled; children get `AGY_ADVISOR_CHILD=1`, which short-circuits `hook` and prevents recursion.
 3. **Secrets stay put**: credentials are never copied or passed on argv. All outbound text is scrubbed. Inbound advice is treated as untrusted ([security.md](./security.md)).
-4. **Bounded autonomy**: at most `max_continuations` resumes per human turn, only on normal termination, never in plan mode or after a user cancel. If the final review did not finish, only blockers may resume.
-5. **Persist before move & recoverable inflight**: `state.json` is written atomically (temp file, sync, rename) before any outbox file moves. Injections stage notes into `outbox/inflight/` under a `DeliveryAttempt` transaction and commit to `delivered/` only after ordered transcript evidence confirms a `DONE` `PLANNER_RESPONSE` executed ([ADR 0009](./adr/0009-delivery-transactions-async-ownership-and-guard.md)).
+4. **Bounded autonomy** limits the advisor to `max_continuations` resumes per human turn, only on normal termination outside plan mode and without a user cancellation. With waiting disabled, eligible ready concerns can trigger continuation under live steering. If a synchronous wait ends without a verified final review, only blockers can trigger it. [Stop rules](./lifecycle.md#stop)
+5. **Recoverable delivery** starts with the hook persisting a `DeliveryAttempt` atomically in `state.json` before staging notes in `outbox/inflight/`. A matching `DONE` planner response confirms delivery. A matching normal `Stop` can also confirm a `PreInvocation` delivery. A `Stop` continuation requires its own subsequent planner evidence. [Delivery lifecycle](./lifecycle.md#outbox)
 6. **Single reviewer, fixed lock order**: `reviewer.lock → state.lock`. No process spawns or heavy I/O while holding `state.lock`. Hooks probe with a shared non-blocking lock. The reviewer re-checks state after releasing its lock, so wake-ups are never lost.
 7. **Causally consistent reviewer memory**: delivery receipts in every update; reconcile notes when a reply was discarded; snapshot validation prevents endorsing stale batches; async pauses (`PausedAwaitingAsync`) avoid false final reviews; rewinds are reported or rotate the session; a review killed mid-flight always rotates the session.
 

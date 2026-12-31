@@ -52,13 +52,13 @@ fn collect_replay_batches(
     let ob = Outbox::new(&tmp_root.0);
     let _ = ob.ensure_dirs();
 
+    // Replay starts at byte zero. Keep the regular-file check without scanning the tail
+    // to initialize a live review cursor that replay would discard.
+    transcript::transcript_fingerprint(transcript_path)?;
     summary.sessions_scanned += 1;
     if transcript::detect_subagent(transcript_path) == Some(true) {
         summary.subagents_detected += 1;
     }
-
-    let mut seed_st = State::default();
-    transcript::seed_state_from_tail(&mut seed_st, transcript_path)?;
 
     let mut st = State::default();
     let report = transcript::sync_transcript(&mut st, &ob, transcript_path)?;
@@ -78,7 +78,10 @@ fn collect_replay_batches(
             step_range,
             workspace_root,
         )?;
-        let advanced = batch.end_offset > cursor.byte_offset;
+        let has_next_page = batch.capped_mid_stream && batch.end_offset > cursor.byte_offset;
+        if has_next_page {
+            cursor = batch.next_cursor.clone();
+        }
         if batch.meaningful_steps > 0 {
             let boundary = prompt::classify_batch_boundary(
                 &batch,
@@ -91,14 +94,9 @@ fn collect_replay_batches(
             summary.total_batches += 1;
             summary.total_meaningful_steps += batch.meaningful_steps as u64;
             summary.total_rendered_bytes += batch.rendered_text.len();
-            rendered_batches.push(RenderedReplayBatch {
-                batch: batch.clone(),
-                boundary,
-            });
+            rendered_batches.push(RenderedReplayBatch { batch, boundary });
         }
-        let capped = batch.capped_mid_stream;
-        cursor = batch.next_cursor;
-        if !advanced || !capped {
+        if !has_next_page {
             break;
         }
     }
@@ -382,7 +380,71 @@ pub fn run_replay(
 mod tests {
     use super::*;
     use crate::config::ReadFileRenderMode;
+    use serde_json::json;
     use tempfile::TempDir;
+
+    #[test]
+    fn seeded_replay_ranges_follow_the_live_branch_across_pages() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("transcript.jsonl");
+        let cfg = Config::default();
+
+        for seed in 0..32 {
+            let mut rng = fastrand::Rng::with_seed(seed);
+            let mut rows = String::new();
+            let mut live = Vec::new();
+            for revision in 0..64 {
+                // Edits append a new version of a step and replace the rest of the branch.
+                if !live.is_empty() && rng.u8(..8) == 0 {
+                    let rewind = rng.usize(1..=live.len().min(4));
+                    live.truncate(live.len() - rewind);
+                }
+                let step = live.len();
+                let (source, kind) = if step.is_multiple_of(2) {
+                    ("USER_EXPLICIT", "USER_INPUT")
+                } else {
+                    ("MODEL", "PLANNER_RESPONSE")
+                };
+                let marker = format!("revision-{revision}");
+                let repeats = if seed == 0 { 400 } else { rng.usize(..32) };
+                let row = json!({
+                    "step_index": step,
+                    "source": source,
+                    "type": kind,
+                    "status": "DONE",
+                    "content": format!("{marker} {}", "文🦀".repeat(repeats)),
+                });
+                rows.push_str(&row.to_string());
+                rows.push('\n');
+                live.push(marker);
+            }
+            fs::write(&path, rows).unwrap();
+
+            let (start, end) = if seed == 0 {
+                (0, live.len() - 1)
+            } else {
+                let start = rng.usize(..live.len());
+                (start, rng.usize(start..live.len()))
+            };
+            let range = StepRange {
+                start: start as i64,
+                end: end as i64,
+            };
+            let mut summary = ReplaySummary::default();
+            let (_, batches) =
+                collect_replay_batches(&path, &cfg, Some(range), None, &mut summary).unwrap();
+            let actual: Vec<_> = batches
+                .iter()
+                .flat_map(|item| item.batch.rendered_text.split_whitespace())
+                .filter(|word| word.starts_with("revision-"))
+                .collect();
+            assert_eq!(actual, &live[start..=end], "seed {seed}, range {range:?}");
+            assert_eq!(summary.total_meaningful_steps, actual.len() as u64);
+            if seed == 0 {
+                assert!(batches.len() > 1);
+            }
+        }
+    }
 
     #[test]
     fn transcript_only_replay_with_none_workspace_never_emits_locator() {

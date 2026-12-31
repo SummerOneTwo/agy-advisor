@@ -16,8 +16,13 @@ sequenceDiagram
   B-->>R: JSON notes
   R->>R: guard, quarantine, enqueue to outbox/pending
   H->>K: Stop (agent idle)
-  K->>R: ensure final review is running
-  K->>K: wait up to stop_wait for final review
+  K->>K: check ready notes for immediate continuation
+  opt Eligible for final review and no immediate continuation
+    K->>R: schedule final review
+    opt Synchronous wait enabled for this turn
+      K->>K: wait up to the capped review budget
+    end
+  end
   K-->>H: {"decision":"continue"} with notes, or {} (rest become cards)
 ```
 
@@ -68,14 +73,14 @@ Lock timeout 400 ms. Always verifies physical transcript coverage before clearin
 - **Duplicate original `Stop`**: never self-confirms an in-flight `AttemptOrigin::StopContinue` without post-anchor `DONE` `PLANNER_RESPONSE` evidence, and never registers a competing `FinalTarget`.
 - **Three-way decoupled normal `Stop` (`NO_TOOL_CALL`)**:
   1. Check immediate zero-wait ready continuation first (blockers, verified final concerns, or ready same-turn concerns under `stop_wait = "off"` + `wip_concern = "steer"`, honoring per-item `remaining_wip_concerns`). A continue executes the **State-First 5-step atomic transaction** (`Staging` with `held_card_ids` → strict checked move to `inflight/` & `cards/` → atomic `persist_state` bumping `attempt.generation` and `state.generation` + rebinding surviving `T_{n-1}` `FinalTarget` → atomic `generation` barrier file; any failure through Step 4 reloads disk state, recovers items to `cards/`, and settles).
-  2. If `background_review_eligible` (`turn_substantive_tools > 0`, `review_pure_chat`, or `stop_wait != off && stop_wait_on == all`), idempotently upsert the current turn's `FinalTarget` (with `loop_seq`) into the two-slot window `[current-1, current]` before checking `exact_target_is_pending`.
-  3. **Zero-wait settlement** (`!synchronous_wait_eligible`): atomically persists `turn_settled = true`, `FinalTarget`, and strict checked pending→cards migration in one lock, then kicks the detached reviewer outside `state.lock`.
+  2. When reviewer health and transcript coverage permit, register a final target for substantive tool use, enabled pure-chat review or active waiting on all turns. Plan mode requires pure-chat review to be enabled for background review. Repeated calls reuse the same target in the two-slot window.
+  3. **Zero-wait settlement** persists the settled turn, any final target and the pending-to-card transition under one lock. Only eligible or previously pending work wakes the reviewer after lock release. The `Stop` event records the wait time and scheduling decision in `waited_ms` and `kick_bg`.
   4. **Positive wait** (`synchronous_wait_eligible`, when `stop_wait` is `"<n>s"` or `"strict"` and `stop_wait_on` matches): persists `Pending FinalTarget` while keeping `turn_settled = false` and `pending/` candidates intact, kicks the reviewer, polls bounded by `min(stop_wait, Stop hook timeout − 5 s)`, exits immediately as `{}` without mutating newer turns if execution identity changes mid-wait, and on completion/timeout re-verifies exact target identity (`FinalStatus::Verified` for final-concern privilege; `Unverified` falls back to blocker-only) before continuing or settling ([ADR 0011](./adr/0011-event-driven-scheduling-two-slot-finals-and-wip-budget.md)).
 
 | `Stop` situation | `nit` | `concern` | `blocker` |
 |---|---|---|---|
-| Final review done | card (never triggers or piggybacks `continue`) | continue if `continue_severity ≤ concern`, not immune, under continuation cap; else card | continue under cap (immune-exempt); else card |
-| Zero-wait (`stop_wait = "off"`) with `wip_concern = "steer"` | card | ready pending concern continues if not immune and under cap; else card | continue under cap; else card |
+| Verified final review | card | outside immunity and within budget, can trigger continuation if `continue_severity` allows or accompany a blocker | continue under cap, exempt from immunity |
+| Waiting disabled with live concern steering | card | ready same-turn concerns can trigger continuation under the same checks, including remaining WIP budget | continue under cap, exempt from immunity |
 | Final review not done (`wait_timeout_allow` or `wip_concern = "defer"`) | card | card | continue under cap; else card |
 | Not `NO_TOOL_CALL`, or plan mode | card | card | card (never auto-continue) |
 
@@ -84,8 +89,8 @@ Lock timeout 400 ms. Always verifies physical transcript coverage before clearin
 Per conversation under `outbox/`:
 
 - `pending/` — notes from the reviewer that have not been shown yet, tagged with generation, source step, and `created_turn`. Notes from an older generation, or from a rewound branch, are invalidated.
-- `inflight/` — notes currently staged by an active `DeliveryAttempt` awaiting ordered `DONE` `PLANNER_RESPONSE` confirmation. Locked against reviewer retraction, replacement, and guard duplication until committed or rolled back ([ADR 0009](./adr/0009-delivery-transactions-async-ownership-and-guard.md)).
-- `cards/` — notes held for the next human turn (over budget, deferred, or late). Participate in `retract_ids`, semantic replacement, reviewer `[undelivered deferred notes]` context, history-rewind invalidation, and human-turn TTL expiry (`nit > 1`, `concern > card_ttl_turns`; `blocker` exempt). Pruned by severity when over capacity.
+- `inflight/` — notes staged by an active `DeliveryAttempt`. A matching post-anchor `DONE` planner response confirms delivery. A matching `Stop(NO_TOOL_CALL)` can also confirm `PreInvocation` notes. A repeated `Stop` cannot confirm its own continuation. Notes stay locked against retraction, replacement and duplication until commit or rollback. [Reconciliation logic](../src/hook.rs)
+- `cards/` — deferred, over-budget or late notes available at a same-turn wake-up or a later human turn. They participate in retraction, semantic replacement, reviewer context, rewind invalidation and [expiry by severity and provenance](./configuration.md#top-level). Capacity pruning removes lower-severity cards first.
 - `delivered/` — notes confirmed delivered, kept for audit and `ctl status`.
 
 Every transition persists `state.json` before moving files, and records receipts (`delivered`, `delivered_continue`, `carded`, `retracted`, `expired_ttl`, `pruned_capacity`, `suppressed_*`) for the reviewer's next update.

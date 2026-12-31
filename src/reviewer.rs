@@ -665,7 +665,7 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
                 }
             };
             let loaded_cfg = &cfg_snap.loaded;
-            let cfg = &cfg_snap.config;
+            let cfg = &loaded_cfg.config;
             let host_env = HostEnv {
                 data_dir: data_dir.to_path_buf(),
                 workspace_root: ws_root.clone(),
@@ -934,7 +934,7 @@ pub fn run_reviewer_daemon(data_dir: &Path, conv_id: &str) -> Result<(), String>
 
         if !has_more_work || exit_reason == "preempted" {
             let gc_days = crate::config::load_with_snapshot(data_dir, None)
-                .map(|s| s.config.gc_days)
+                .map(|s| s.loaded.config.gc_days)
                 .unwrap_or_else(|_| Config::default().gc_days);
             let _ = crate::ctl::maybe_run_auto_gc(data_dir, gc_days, conv_id);
             return Ok(());
@@ -1014,7 +1014,7 @@ pub fn run_on_demand_review(
                     format!("config snapshot load failed: {e}")
                 })?;
             let loaded_cfg = &cfg_snap.loaded;
-            let cfg = &cfg_snap.config;
+            let cfg = &loaded_cfg.config;
             let host_env = HostEnv {
                 data_dir: data_dir.to_path_buf(),
                 workspace_root: ws_root,
@@ -2140,9 +2140,6 @@ fn execute_single_review_returning_audit(
                         before_offset: active_batch.start_offset,
                         batch_first_step,
                         batch_contains_user_input: active_batch.last_user_step.is_some(),
-                        is_historical_final: target_final.is_some()
-                            && reaches_target_final
-                            && is_historical_turn,
                     };
 
                     // Authoritative budget & trigger watermark update: ONLY when !force_cards && charge_turn_budget!
@@ -2324,7 +2321,7 @@ fn execute_single_review_returning_audit(
                 active_cfg_stat_fp = reloaded.stat_fingerprint;
                 active_cfg_full_fp = reloaded.fingerprint;
                 active_loaded_cfg = reloaded.loaded;
-                active_host_env.cfg = reloaded.config;
+                active_host_env.cfg = active_loaded_cfg.config.clone();
                 let new_cfg = &active_host_env.cfg;
                 if updated_st.active_backend_id(new_cfg) != backend.id()
                     || (!force_cards && !updated_st.effective_enabled(new_cfg))
@@ -4055,7 +4052,6 @@ mod tests {
                 before_offset: 0,
                 batch_first_step: Some(1),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             prior_advice: Vec::new(),
             eligible_undelivered_ids: BTreeSet::new(),
@@ -4718,7 +4714,6 @@ mod tests {
                 before_offset: 100,
                 batch_first_step: Some(10),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             prior_advice: vec![PriorDeliveredAdvice::from_raw_note(
                 "n_old".into(),
@@ -4891,7 +4886,6 @@ mod tests {
                     before_offset: 0,
                     batch_first_step: Some(1),
                     batch_contains_user_input: false,
-                    is_historical_final: false,
                 },
                 prior_advice: Vec::new(),
                 eligible_undelivered_ids: BTreeSet::new(),
@@ -5402,7 +5396,6 @@ mod tests {
                     before_offset: 0,
                     batch_first_step: Some(1),
                     batch_contains_user_input: false,
-                    is_historical_final: true,
                 },
                 prior_advice: Vec::new(),
                 eligible_undelivered_ids: BTreeSet::new(),
@@ -5662,13 +5655,13 @@ mod tests {
         let host_env = HostEnv {
             data_dir: data.clone(),
             workspace_root: ws.clone(),
-            cfg: initial_snap.config.clone(),
+            cfg: loaded_cfg.config.clone(),
         };
         let mut initial_batch = transcript::read_batch_with_ceiling_in_workspace(
             &st.review_cursor,
             &st.dead_ranges,
             &tr,
-            &initial_snap.config,
+            &loaded_cfg.config,
             Some(st.meta.byte_offset),
             None,
             Some(&ws),
@@ -5801,7 +5794,6 @@ mod tests {
                 before_offset: 0,
                 batch_first_step: Some(1),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             prior_advice: Vec::new(),
             eligible_undelivered_ids: BTreeSet::new(),
@@ -6576,7 +6568,6 @@ mod tests {
                 before_offset: 0,
                 batch_first_step: Some(1),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             prior_advice: Vec::new(),
             eligible_undelivered_ids: BTreeSet::new(),
@@ -6793,7 +6784,6 @@ mod tests {
                 before_offset: 0,
                 batch_first_step: Some(1),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             prior_advice: Vec::new(),
             eligible_undelivered_ids: BTreeSet::new(),
@@ -7079,7 +7069,7 @@ mod tests {
         let host_env = HostEnv {
             data_dir: data.clone(),
             workspace_root: ws.clone(),
-            cfg: cfg_snap.config.clone(),
+            cfg: cfg_snap.loaded.config.clone(),
         };
         // Empty batch (`first_step = -1`, `meaningful_steps = 0`) reaching historical FinalTarget at step 20!
         let empty_batch = TranscriptBatch {

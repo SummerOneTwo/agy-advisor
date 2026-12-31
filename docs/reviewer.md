@@ -57,7 +57,7 @@ All outbound text passes through `safety::scrub()` ([security.md](./security.md#
   - the optional structured `[Context digest]` (on `New` / `Ephemeral` runs or when `needs_context_digest` is set) and an optional `ctl ask` focus;
   - the rendered steps;
   - `[undelivered deferred notes …]` (excluding inflight notes) with ids the reviewer may retract, plus `[currently inflight …]` notes already injected and awaiting execution confirmation;
-  - on current-turn final batches only (omitted for historical turns where `prepared_source_turn < state.human_turn_seq`), a bounded NUL-delimited `git --no-optional-locks status --porcelain=v1 -z` preserving leading status columns, handling non-ASCII filenames and rename/copy path pairs safely, and redacting via `safety::is_sensitive_path_in_workspace`;
+  - on current-turn final batches only, a bounded Git status from the review workspace. The [Git subprocess](../src/prompt.rs) clears inherited repository, worktree, object directory and index overrides. The parser preserves status columns, handles non-ASCII filenames and checks both paths of a rename or copy for redaction.
   - a four-branch `[delivery policy]` line (`boundary`, `wip_concern`, `remaining_live_concerns` / `silence_ordinary_wip_concerns`, `max_notes`, `blockers_exempt=true`), followed by a one-line **reply-contract reminder**, then the three-state boundary marker.
 
 Resumed sessions carry the system prompt only in their first message, and the reminder line keeps the reply contract visible in every update.

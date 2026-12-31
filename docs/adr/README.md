@@ -16,6 +16,7 @@ Short records of decisions that are not obvious from the code: the context, what
 | [0010](./0010-default-live-concern-steering-ttl-and-low-effort.md) | Default live concern steering, turn-based card TTL, and low Codex effort | Accepted |
 | [0011](./0011-event-driven-scheduling-two-slot-finals-and-wip-budget.md) | Event-driven scheduling, two-slot final targets, cumulative WIP budget, and read-only Blocker surfacing | Accepted |
 | [0012](./0012-cache-aware-rotation-and-observation-masking.md) | Cache-aware session rotation, structured digests, and safe compact observation masking | Accepted |
+| [0013](./0013-release-size-and-replay-throughput.md) | Release size and replay throughput | Accepted |
 
 ## Adding an ADR
 

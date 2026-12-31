@@ -37,10 +37,10 @@ All built-in defaults live in `Config::default()` in [src/config.rs](../src/conf
 | `subagents` | Also review agent-spawned subagent conversations. |
 | `backend` | Reviewer backend id ([backends.md](./backends.md)). |
 | `review_mode` | `"turn"`: review incrementally during the turn. `"agent-end"`: only review the final boundary. |
-| `review_interval` | Minimum invocations between mid-turn review triggers. |
-| `min_batch_steps` | Minimum meaningful steps for a mid-turn batch (final batches are always reviewed). |
-| `max_reviews_per_turn` | Cap on mid-turn reviews per human turn. The final review is always allowed. |
-| `max_notes_per_update` | Non-blocker notes delivered at once at turn start (blockers are exempt). |
+| `review_interval` | Base invocation interval for standard mid-turn reviews. The [scheduler](./reviewer.md#batch-selection-and-scheduling) doubles it for reserved edit slots, triples it for read-only observation and bypasses it for priority work. |
+| `min_batch_steps` | Minimum meaningful steps for standard and read-only batches. Priority and final reviews bypass this threshold. |
+| `max_reviews_per_turn` | Cap on mid-turn reviews per human turn, including priority work. Final reviews are exempt from this cap. |
+| `max_notes_per_update` | Per-delivery cap on non-blockers at turn start, mid-turn, on a same-turn wake-up and at `Stop`. Mid-turn concerns also obey `max_mid_turn_concerns`. |
 | `max_mid_turn_concerns` | Maximum `concern` notes injected together during a single mid-turn `PreInvocation` under `wip_concern = "steer"`. |
 | `max_wip_concerns_per_turn` | Cumulative cap per human turn on confirmed non-`Final` (`WipOrPaused` / `Legacy`) `concern` deliveries across mid-turn steering, `Stop → continue`, and post-settlement same-turn wake-up rescue (`blocker` and `Final` concerns are exempt; [ADR 0011](./adr/0011-event-driven-scheduling-two-slot-finals-and-wip-budget.md)). |
 | `card_ttl_turns` | Human turns before an undelivered `concern` card expires (`0` disables turn expiry for all `concern` provenances; when `> 0`, `Final`/`Legacy` concerns expire after `card_ttl_turns` and overflow `WipOrPaused` concerns expire after `1` turn; `nit` always expires after `1` turn; `blocker` does not expire by turn TTL). |
@@ -60,7 +60,7 @@ All built-in defaults live in `Config::default()` in [src/config.rs](../src/conf
 | `log_level` | `"info"` or `"debug"` (also logs idle polls and fine-grained scans). |
 | `keep_normal_runs` | Successful `run/` artifacts kept per conversation. |
 | `keep_failed_runs` | Failed / timed-out / preempted `run/` artifacts kept separately. |
-| `gc_days` | Automatic lazy GC of conversations inactive for this many days (`0` disables). |
+| `gc_days` | Retention period for automatic cleanup of inactive conversations and diagnostic bundles (`0` disables automatic cleanup). [Manual cleanup](./operations.md#retention) has its own retention period. |
 | `redact_path_globs` | Glob patterns evaluated via unified `safety::is_sensitive_path_in_workspace` OR matching (raw, lexical, logical workspace-relative, canonical/parent-canonical, and symlink-hop targets; [src/safety.rs](../src/safety.rs)) across structured tool path arguments (`PATH_ARG_KEYS`), `apply_patch` patch headers (both `---`/`+++` old and new paths), `WATCHDOG.md` `@path` imports, NUL-delimited `git status --porcelain=v1 -z` paths (including rename/copy source and destination), and `ctl diag` exports (`default_redact_globs()` in [src/config.rs](../src/config.rs); [security.md](./security.md#outbound-secret-scrubbing)). Opaque shell strings inside `run_command` `CommandLine` arguments rely on pattern scrubbing (`safety::scrub()`) rather than arbitrary shell-string path parsing. |
 
 ### `[backends.codex]`
@@ -99,6 +99,6 @@ A repository can ship `.agents/advisor.toml`, so it is treated as untrusted. Bef
 The reviewer's system prompt includes ([src/context.rs](../src/context.rs)):
 
 - **Project context** (up to 12 KiB): `AGENTS.md`, `GEMINI.md`, and `.agents/rules/*.md` from the workspace root.
-- **Watchdog focus** (up to 8 KiB): `<data_dir>/WATCHDOG.md` (user level) layered with `<workspace>/WATCHDOG.md` or `<workspace>/.agents/WATCHDOG.md` (project level). See [examples/WATCHDOG.md](../examples/WATCHDOG.md).
+- **Watchdog focus** (up to 8 KiB) combines all available files in order, starting with `<data_dir>/WATCHDOG.md`, then `<workspace>/WATCHDOG.md` and `<workspace>/.agents/WATCHDOG.md`. Each file resolves relative imports from its own directory. [Example rules](../examples/WATCHDOG.md)
 
 Each line of the form `@relative/path` in a WATCHDOG file imports that file. Lines inside code fences, and `@mentions` that are not paths, are ignored. For project-level files the path is confined inside the workspace root and checked via `safety::is_sensitive_path_in_workspace` (matching logical workspace-relative, canonical, and symlink-hop paths against `redact_path_globs`); if the root cannot be resolved or the target matches a sensitive glob, the import is refused (fail closed). Every file is size-bounded, must be a regular file, and is scrubbed before it is truncated.

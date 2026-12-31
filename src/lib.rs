@@ -87,12 +87,14 @@ pub enum Commands {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
-    /// Offline transcript replay and dry-render validation
+    /// Replay a transcript through the reviewer backend or render it locally
     Replay {
         #[arg(long)]
         transcript: Option<PathBuf>,
+        /// Render local transcripts without calling the reviewer backend
         #[arg(long)]
         scan_all_local: bool,
+        /// Show the rendered transcript without calling the reviewer backend
         #[arg(long)]
         dry_render: bool,
         #[arg(long)]

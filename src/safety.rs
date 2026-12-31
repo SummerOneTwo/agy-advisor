@@ -592,7 +592,7 @@ fn scrub_rules() -> &'static [ScrubRule] {
                 "${1}[REDACTED:SECRET]${2}",
             ),
         ];
-        specs
+        let rules: Vec<_> = specs
             .iter()
             .filter_map(|(pat, rep)| {
                 Regex::new(pat).ok().map(|re| ScrubRule {
@@ -600,7 +600,9 @@ fn scrub_rules() -> &'static [ScrubRule] {
                     replacement: rep,
                 })
             })
-            .collect()
+            .collect();
+        debug_assert_eq!(rules.len(), specs.len(), "invalid built-in scrub pattern");
+        rules
     })
 }
 
@@ -662,7 +664,7 @@ fn quarantine_rules() -> &'static [QuarantineRule] {
                 true,
             ),
         ];
-        specs
+        let rules: Vec<_> = specs
             .iter()
             .filter_map(|(name, pat, always)| {
                 Regex::new(pat).ok().map(|re| QuarantineRule {
@@ -671,7 +673,9 @@ fn quarantine_rules() -> &'static [QuarantineRule] {
                     always_quarantine: *always,
                 })
             })
-            .collect()
+            .collect();
+        debug_assert_eq!(rules.len(), specs.len(), "invalid built-in quarantine pattern");
+        rules
     })
 }
 

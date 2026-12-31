@@ -1412,14 +1412,6 @@ impl State {
         (changed, dropped)
     }
 
-    /// Take all queued sessions for cleanup, deduplicated and excluding the active `backend_session`.
-    pub fn take_sessions_to_cleanup(&mut self) -> Vec<SessionHandle> {
-        let out = self.pending_sessions_to_cleanup();
-        self.sessions_to_cleanup.clear();
-        self.session_cleanup_attempts.clear();
-        out
-    }
-
     pub fn earliest_pending_final(&self) -> Option<&FinalSlot> {
         self.final_targets
             .iter()

@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -440,11 +440,11 @@ impl std::error::Error for ConfigLoadError {}
 
 /// Metadata stamp captured from an open verified regular config file descriptor (SF3-1).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigFileStat {
-    pub dev: Option<u64>,
-    pub ino: Option<u64>,
-    pub len: u64,
-    pub modified: Option<SystemTime>,
+struct ConfigFileStat {
+    dev: Option<u64>,
+    ino: Option<u64>,
+    len: u64,
+    modified: Option<SystemTime>,
 }
 
 impl ConfigFileStat {
@@ -484,14 +484,18 @@ impl ConfigFileStat {
 /// Exact single-read snapshot of a config file: the bytes parsed for TOML are the exact bytes
 /// hashed into `content_sha256` and stamped in `stat` (SF3-1).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigFileSnapshot {
-    pub path: PathBuf,
-    pub stat: ConfigFileStat,
-    pub content_sha256: String,
-    pub bytes: Vec<u8>,
+struct ConfigFileSnapshot {
+    path: PathBuf,
+    stat: ConfigFileStat,
+    content_sha256: String,
+    text: String,
 }
 
 impl ConfigFileSnapshot {
+    fn as_input(&self) -> (&Path, &str) {
+        (&self.path, &self.text)
+    }
+
     fn canonical_json(&self) -> serde_json::Value {
         serde_json::json!({
             "stat": self.stat.canonical_json(),
@@ -505,9 +509,6 @@ impl ConfigFileSnapshot {
 #[derive(Debug, Clone)]
 pub struct LoadedConfigSnapshot {
     pub loaded: LoadedConfig,
-    pub config: Config,
-    pub global_snapshot: Option<ConfigFileSnapshot>,
-    pub workspace_snapshot: Option<ConfigFileSnapshot>,
     /// Full content SHA-256 + `(dev, ino, len, mtime)` fingerprint of global & workspace configs.
     pub fingerprint: String,
     /// Lightweight metadata-only fingerprint matching `stat_config_files`.
@@ -798,7 +799,7 @@ fn read_snapshot_from_open_file(
             ),
         });
     }
-    std::str::from_utf8(&bytes).map_err(|e| ConfigLoadError {
+    let text = String::from_utf8(bytes).map_err(|e| ConfigLoadError {
         path: path.clone(),
         kind: ConfigLoadErrorKind::InvalidUtf8,
         message: format!("invalid UTF-8: {e}"),
@@ -809,12 +810,11 @@ fn read_snapshot_from_open_file(
         .ok()
         .map(|m| ConfigFileStat::from_metadata(&m))
         .unwrap_or_else(|| ConfigFileStat::from_metadata(&meta));
-    let content_sha256 = sha256_hex(&bytes);
     Ok(ConfigFileSnapshot {
         path,
         stat,
-        content_sha256,
-        bytes,
+        content_sha256: sha256_hex(text.as_bytes()),
+        text,
     })
 }
 
@@ -892,44 +892,23 @@ pub fn load_with_snapshot(
         None => None,
     };
 
-    let global_input = match &global_snapshot {
-        Some(s) => {
-            let text = std::str::from_utf8(&s.bytes).map_err(|e| ConfigLoadError {
-                path: s.path.clone(),
-                kind: ConfigLoadErrorKind::InvalidUtf8,
-                message: format!("invalid UTF-8: {e}"),
-            })?;
-            Some((s.path.as_path(), text))
-        }
-        None => None,
-    };
-    let ws_input = match &workspace_snapshot {
-        Some(s) => {
-            let text = std::str::from_utf8(&s.bytes).map_err(|e| ConfigLoadError {
-                path: s.path.clone(),
-                kind: ConfigLoadErrorKind::InvalidUtf8,
-                message: format!("invalid UTF-8: {e}"),
-            })?;
-            Some((s.path.as_path(), text))
-        }
-        None => None,
-    };
-
-    let loaded = parse_loaded_config_from_slices(global_input, ws_input, None);
-    let config = loaded.config.clone();
+    let loaded = parse_loaded_config_from_slices(
+        global_snapshot.as_ref().map(ConfigFileSnapshot::as_input),
+        workspace_snapshot
+            .as_ref()
+            .map(ConfigFileSnapshot::as_input),
+        None,
+    );
     let fingerprint =
         compute_full_config_fingerprint(global_snapshot.as_ref(), workspace_snapshot.as_ref());
     let stat_fingerprint = compute_stat_config_fingerprint(
         global_snapshot.as_ref().map(|s| &s.stat),
         workspace_snapshot.as_ref().map(|s| &s.stat),
     );
-    let privacy_policy_sha256 = compute_privacy_policy_sha256(&config);
+    let privacy_policy_sha256 = compute_privacy_policy_sha256(&loaded.config);
 
     Ok(LoadedConfigSnapshot {
         loaded,
-        config,
-        global_snapshot,
-        workspace_snapshot,
         fingerprint,
         stat_fingerprint,
         privacy_policy_sha256,
@@ -1207,18 +1186,11 @@ impl Config {
         let ws_snap =
             workspace_root.and_then(|ws| read_workspace_config_snapshot(ws).ok().flatten());
 
-        let global_slice = global_snap.as_ref().and_then(|s| {
-            std::str::from_utf8(&s.bytes)
-                .ok()
-                .map(|t| (s.path.as_path(), t))
-        });
-        let ws_slice = ws_snap.as_ref().and_then(|s| {
-            std::str::from_utf8(&s.bytes)
-                .ok()
-                .map(|t| (s.path.as_path(), t))
-        });
-
-        parse_loaded_config_from_slices(global_slice, ws_slice, initial_global_warning)
+        parse_loaded_config_from_slices(
+            global_snap.as_ref().map(ConfigFileSnapshot::as_input),
+            ws_snap.as_ref().map(ConfigFileSnapshot::as_input),
+            initial_global_warning,
+        )
     }
 
     pub fn backend_timeout(&self, backend_id: &str) -> Duration {
@@ -1892,79 +1864,6 @@ impl ConfinedDir {
         #[cfg(not(unix))]
         {
             Self::open_or_create_private(&child_path)
-        }
-    }
-
-    /// Walk a relative path segment-by-segment under `self`, refusing symlinks, `..`, or roots.
-    pub fn open_rel_dir(&self, rel: &Path) -> io::Result<Self> {
-        let mut cur = self.try_clone()?;
-        for comp in rel.components() {
-            match comp {
-                Component::CurDir => {}
-                Component::Normal(seg) => {
-                    let seg_str = seg.to_str().ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("non-UTF-8 path segment in {}", rel.display()),
-                        )
-                    })?;
-                    cur = cur.open_subdir(seg_str)?;
-                }
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("refusing non-relative path segment in {}", rel.display()),
-                    ));
-                }
-            }
-        }
-        Ok(cur)
-    }
-
-    /// Walk or create a relative path segment-by-segment under `self` with `0700` permissions.
-    pub fn open_or_create_private_rel_dir(&self, rel: &Path) -> io::Result<Self> {
-        let mut cur = self.try_clone()?;
-        for comp in rel.components() {
-            match comp {
-                Component::CurDir => {}
-                Component::Normal(seg) => {
-                    let seg_str = seg.to_str().ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("non-UTF-8 path segment in {}", rel.display()),
-                        )
-                    })?;
-                    cur = cur.open_or_create_private_subdir(seg_str)?;
-                }
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("refusing non-relative path segment in {}", rel.display()),
-                    ));
-                }
-            }
-        }
-        Ok(cur)
-    }
-
-    pub fn try_clone(&self) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::fd::{AsRawFd, FromRawFd};
-            let dup_fd = retry_eintr(|| unsafe {
-                libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0)
-            })?;
-            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup_fd) };
-            Ok(Self {
-                fd,
-                path: self.path.clone(),
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            Ok(Self {
-                path: self.path.clone(),
-            })
         }
     }
 
@@ -3269,9 +3168,18 @@ read_file_render = "bogus_render_mode"
         .unwrap();
 
         let snap1 = load_with_snapshot(data.path(), Some(ws.path())).unwrap();
-        assert_eq!(snap1.config.review_interval, 3);
-        assert_eq!(snap1.config.read_file_render, ReadFileRenderMode::Compact);
-        assert!(snap1.config.redact_path_globs.contains(&"vault/**".into()));
+        assert_eq!(snap1.loaded.config.review_interval, 3);
+        assert_eq!(
+            snap1.loaded.config.read_file_render,
+            ReadFileRenderMode::Compact
+        );
+        assert!(
+            snap1
+                .loaded
+                .config
+                .redact_path_globs
+                .contains(&"vault/**".into())
+        );
         assert_eq!(
             fingerprint_config_files(data.path(), Some(ws.path())).unwrap(),
             snap1.fingerprint
@@ -3282,7 +3190,7 @@ read_file_render = "bogus_render_mode"
         );
         assert_eq!(
             snap1.privacy_policy_sha256,
-            compute_privacy_policy_sha256(&snap1.config)
+            compute_privacy_policy_sha256(&snap1.loaded.config)
         );
 
         // Changing non-privacy setting changes fingerprint, NOT privacy_policy_sha256
@@ -3317,7 +3225,7 @@ read_file_render = "bogus_render_mode"
         )
         .unwrap();
         let snap4 = load_with_snapshot(data.path(), Some(ws.path())).unwrap();
-        assert!(!snap4.config.include_reasoning);
+        assert!(!snap4.loaded.config.include_reasoning);
         assert_ne!(snap4.privacy_policy_sha256, snap3.privacy_policy_sha256);
 
         // Changing read_file_render (compact -> locator) changes privacy_policy_sha256
@@ -3327,7 +3235,10 @@ read_file_render = "bogus_render_mode"
         )
         .unwrap();
         let snap5 = load_with_snapshot(data.path(), Some(ws.path())).unwrap();
-        assert_eq!(snap5.config.read_file_render, ReadFileRenderMode::Locator);
+        assert_eq!(
+            snap5.loaded.config.read_file_render,
+            ReadFileRenderMode::Locator
+        );
         assert_ne!(snap5.privacy_policy_sha256, snap4.privacy_policy_sha256);
 
         // Oversized config file (> MAX_CONFIG_FILE_BYTES) fails explicitly with TooLarge!

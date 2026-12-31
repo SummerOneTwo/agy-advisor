@@ -12,7 +12,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-All three must pass before a change is merged. CI runs `cargo fmt --check` once, and clippy + tests on `ubuntu-latest`, `macos-latest` and `windows-latest` ([.github/workflows/ci.yml](../.github/workflows/ci.yml)).
+All three must pass before a change is merged. [CI](../.github/workflows/ci.yml) checks formatting once and runs Clippy and tests against the lockfile on Linux, macOS and Windows. A new revision cancels the previous run for the same PR. Each push to the main branch gets its own run. CI skips debug symbols and keeps debug assertions enabled.
 
 To try a local build against a real Antigravity install:
 
@@ -26,24 +26,23 @@ Use `doctor --data-dir <tmp>` with a copied `advisor.toml` to test config varian
 
 ## Binary and dependencies
 
-One executable with the subcommands `hook`, `review`, `ctl`, `install`, `uninstall`, `doctor`, `probe`, `replay`.
-
-The dependencies are deliberately small and synchronous (no async runtime): `clap`, `serde`/`serde_json`, `toml`, `regex`, `globset`, `unicode-normalization`, `sha2`, `uuid`, `which`, plus `libc` (Unix) and `windows-sys` (Windows). Hooks start a fresh process on every invocation, so startup cost matters; think twice before adding heavy crates.
+Each hook starts a new process. Check startup cost and release size when adding dependencies. The [manifest](../Cargo.toml) selects the Unicode features used by the built-in regexes and optimizes the matching engine for throughput. Check both the executable and the compressed release archive when adjusting the build profile. [ADR 0013](./adr/0013-release-size-and-replay-throughput.md)
 
 ## Tests
 
 | Layer | Where | Covers |
 |---|---|---|
 | Unit | `#[cfg(test)]` in each module | Transcript decoding and pairing, dead-range rewind, rendering, guard / quarantine / scrubbing, WATCHDOG confinement, model and effort clamping, config layering and sanitization, outbox two-phase moves, run retention, prompt rendering, codex argument building and canary verdicts. |
-| CLI integration | [tests/cli_integration.rs](../tests/cli_integration.rs) | `hook` JSON contract and fail-open behavior, `ctl` commands, install layout. |
-| Engine integration | [tests/engine_integration.rs](../tests/engine_integration.rs) | Full hook sequences driven through the deterministic `script` backend: spawning, delivery, Stop wait / continue, preemption, reset. |
+| CLI integration | [tests/cli_integration.rs](../tests/cli_integration.rs) | Control commands, retention, diagnostic exports, replay and installation layout. |
+| Engine integration | [tests/engine_integration.rs](../tests/engine_integration.rs) | Hook JSON and full lifecycle sequences using the deterministic script backend and an isolated plugin directory. |
 | Live checks | `agy-advisor doctor` | Real backend isolation: MCP suppression, tool-call canary, write refusal, JSON output. |
-| Offline replay | `agy-advisor replay` | Re-render recorded transcripts (`--dry-render`), slice ranges while preserving prefix pairing and async state (`--step-range <start..end>`), or run against a backend (`--backend/--model/--effort`) with optional read-only `--workspace <dir>` (never deleted; loads project-only context) to compare quality, latency and cost. |
+| Transcript replay | [src/replay.rs](../src/replay.rs) | Dry rendering and the local sweep run offline. Single-file evaluation sends rendered batches to the reviewer backend. [Replay modes](./operations.md#transcript-replay) |
 
 Guidelines:
 - Use the `script` backend (`AGY_ADVISOR_SCRIPT_SPEC` / `[backends.script] spec_path`) for anything that needs a reviewer in tests. Never call a real model from `cargo test`.
-- Concurrency tests must not depend on timing alone: wait for observable markers (for example a `.prompt.md` appearing in `run/`) instead of sleeping. Windows CI runners are slow.
+- For concurrency tests, wait for observable markers such as a review prompt or lock release. Verify zero-wait decisions through the hook events that record reviewer scheduling and wait time. Set fixture timestamps directly for retention and ordering tests. The single-threaded admission test measures thread CPU time and checks both sides of the history window. [Engine tests](../tests/engine_integration.rs)
 - Fixtures must use neutral data ([docs conventions](./README.md#privacy)).
+- The [seeded replay test](../src/replay.rs) generates multilingual transcripts with edits and checks each requested range against the surviving revisions in order. The failing seed and range identify the case to reproduce.
 
 ### Quality bar for prompt and delivery changes
 
@@ -69,7 +68,7 @@ Hooks use relative commands (`./bin/agy-advisor` / `bin\agy-advisor.exe`) from t
 ## Packaging and release
 
 - `plugin.json` uses only the fields Antigravity allows (`name`, `displayName`, `version`, `description`). The plugin is installed once globally; workspaces only add `.agents/advisor.toml` and `WATCHDOG.md`.
-- Releases are built by [.github/workflows/release.yml](../.github/workflows/release.yml) when a `v<version>` tag is pushed. The tag must match `Cargo.toml`'s version; a manual dry-run mode exists. Targets: `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-pc-windows-msvc`. Each binary is smoke-tested (`--version`) and archived (`tar.gz` / `zip`).
+- The [release workflow](../.github/workflows/release.yml) builds the target matrix on a version tag matching [Cargo.toml](../Cargo.toml). Manual runs produce dry-run artifacts. Native runners check the binary version and both Linux targets undergo static-link checks. Unix archives omit extended attributes and owner names. The workflow uploads the compressed archives directly and verifies checksums before publication.
 - Before tagging, move the `Unreleased` entries in [CHANGELOG.md](../CHANGELOG.md) under the new version.
 
 ## Host and backend assumptions

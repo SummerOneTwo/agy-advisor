@@ -1,20 +1,25 @@
 [package]
 name = "agy-advisor"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 authors = ["SummerOneTwo <89140025+SummerOneTwo@users.noreply.github.com>"]
 description = "Background read-only trajectory advisor plugin for Antigravity"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/SummerOneTwo/agy-advisor"
-homepage = "https://github.com/SummerOneTwo/agy-advisor"
 keywords = ["antigravity", "ai-agent", "code-review", "advisor", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 globset = "0.4"
-regex = "1"
+# Built-in patterns use case folding, Unicode word boundaries and Perl character classes.
+regex = { version = "1", default-features = false, features = [
+    "std",
+    "perf",
+    "unicode-case",
+    "unicode-perl",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -37,9 +42,16 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+cpu-time = "1"
+fastrand = "2"
 tempfile = "3"
 
 [profile.release]
+opt-level = "s"
 lto = true
 codegen-units = 1
 strip = "symbols"
+
+# Keep repeated transcript scans fast. See docs/adr/0013-release-size-and-replay-throughput.md.
+[profile.release.package.regex-automata]
+opt-level = 3

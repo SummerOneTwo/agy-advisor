@@ -1,12 +1,34 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 use tempfile::TempDir;
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_agy-advisor")
+}
+
+// GC checks state.json for conversations and the directory itself for diagnostic bundles.
+fn backdate(path: &Path) {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+        };
+        options
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    options
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
 }
 
 fn run_cmd(args: &[&str], env_pairs: &[(&str, &str)]) -> (bool, String, String) {
@@ -715,8 +737,10 @@ fn ctl_gc_respects_active_env_conv_skips_symlinks_and_removes_expired_dirs() {
     fs::create_dir_all(&old_diag).unwrap();
     fs::write(old_diag.join("doctor.txt"), "old diag").unwrap();
 
-    // Sleep briefly so both dirs have mtime strictly < now_ms() when `--days 0` runs
-    std::thread::sleep(std::time::Duration::from_millis(25));
+    for dir in [&active_dir, &expired_dir, &victim_dir] {
+        backdate(&dir.join("state.json"));
+    }
+    backdate(&old_diag);
 
     let (ok, out, err) = run_cmd(
         &[
@@ -850,9 +874,7 @@ fn ctl_status_cold_cache_zero_write_zero_subprocess_and_ctl_list_ranks_blockers_
     );
     ob_a.enqueue_card(&blk).unwrap();
     persist_state(&dir_blocker, &mut st_a).unwrap();
-
-    // Sleep briefly so Conversation B has strictly newer mtime
-    std::thread::sleep(std::time::Duration::from_millis(30));
+    backdate(&dir_blocker.join("state.json"));
 
     // Conversation B (newer mtime): clean, no cards
     let conv_clean = "conv-newer-clean";
@@ -1604,7 +1626,7 @@ fn mf3_7_gc_refuses_symlinked_trash_diag_and_conversations_roots_leaving_externa
     fs::create_dir_all(&external_diag_bundle).unwrap();
     fs::write(external_diag_bundle.join("keep.txt"), "DO_NOT_DELETE").unwrap();
     symlink(&external_diag, data_diag.join("diag")).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(25));
+    backdate(&external_diag_bundle);
 
     let (ok_d, _, err_d) = run_cmd(
         &[
@@ -1639,7 +1661,7 @@ fn mf3_7_gc_refuses_symlinked_trash_diag_and_conversations_roots_leaving_externa
     };
     agy_advisor::state::persist_state(&external_conv, &mut st_ext).unwrap();
     symlink(&external_convs, data_convs.join("conversations")).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(25));
+    backdate(&external_conv.join("state.json"));
 
     let (ok_c, _, err_c) = run_cmd(
         &[

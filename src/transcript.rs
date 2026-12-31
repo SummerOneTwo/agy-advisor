@@ -1189,7 +1189,6 @@ pub struct DigestTarget {
     pub before_offset: u64,
     pub batch_first_step: Option<i64>,
     pub batch_contains_user_input: bool,
-    pub is_historical_final: bool,
 }
 
 /// Branch-valid, confirmed-delivered prior advisor note passed into structured digest (M5).
@@ -3854,7 +3853,6 @@ mod tests {
             before_offset: st.review_cursor.byte_offset,
             batch_first_step: Some(step),
             batch_contains_user_input: false,
-            is_historical_final: false,
         };
         let d_modern = build_structured_digest(&tr, &st, target, &[], DIGEST_MAX_BYTES, &cfg);
         assert!(!d_modern.text.contains("DEAD_BRANCH_97K_GOAL"));
@@ -3912,7 +3910,6 @@ mod tests {
             before_offset: before_step3.len() as u64,
             batch_first_step: Some(3),
             batch_contains_user_input: false,
-            is_historical_final: true,
         };
         let d_hist = build_structured_digest(&tr, &st, hist_target, &[], DIGEST_MAX_BYTES, &cfg);
         assert!(d_hist.text.contains("[User Goal]"));
@@ -3990,7 +3987,6 @@ mod tests {
             before_offset: full.len() as u64,
             batch_first_step: Some(6),
             batch_contains_user_input: false,
-            is_historical_final: false,
         };
         let d_env = build_structured_digest(&tr, &st, target, &[], DIGEST_MAX_BYTES, &cfg);
         assert!(
@@ -4037,7 +4033,6 @@ mod tests {
                 before_offset: full_c.len() as u64,
                 batch_first_step: Some(5),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             &[],
             DIGEST_MAX_BYTES,
@@ -4098,7 +4093,6 @@ mod tests {
                 before_offset: full_ev.len() as u64,
                 batch_first_step: Some(cur_s + 1),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             &[],
             DIGEST_MAX_BYTES,
@@ -4200,7 +4194,6 @@ mod tests {
                 before_offset: full.len() as u64,
                 batch_first_step: Some(s + 1),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             &prior,
             DIGEST_MAX_BYTES,
@@ -4318,7 +4311,6 @@ mod tests {
                 before_offset: before_prefix.len() as u64,
                 batch_first_step: Some(23),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             &[],
             DIGEST_MAX_BYTES,
@@ -4404,7 +4396,6 @@ mod tests {
                 before_offset: full_len,
                 batch_first_step: Some(26),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             &[],
             DIGEST_MAX_BYTES,
@@ -4473,7 +4464,6 @@ mod tests {
             before_offset: compact_body.len() as u64,
             batch_first_step: Some(8),
             batch_contains_user_input: false,
-            is_historical_final: false,
         };
 
         // 1. Default budget: exact back-counted physical line_no expands BOTH line 8 and line 10!
@@ -4695,7 +4685,6 @@ mod tests {
                 before_offset: body_part1.len() as u64,
                 batch_first_step: Some(18),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             &[],
             DIGEST_MAX_BYTES,
@@ -4740,7 +4729,6 @@ mod tests {
                 before_offset: small_body.len() as u64,
                 batch_first_step: Some(20),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             &[],
             DIGEST_MAX_BYTES,
@@ -4802,7 +4790,6 @@ mod tests {
                 before_offset: compact_body.len() as u64,
                 batch_first_step: Some(5),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             &[],
             DIGEST_MAX_BYTES,
@@ -4885,7 +4872,6 @@ mod tests {
                 before_offset: body.len() as u64,
                 batch_first_step: Some(s + 1),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             &[],
             65_536, // Caller requests > 16,384 B!
@@ -4986,7 +4972,6 @@ mod tests {
                 before_offset: body.len() as u64,
                 batch_first_step: Some(18),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             &[],
             DIGEST_MAX_BYTES,
@@ -5138,7 +5123,6 @@ mod tests {
                 before_offset: total_len,
                 batch_first_step: Some(step),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             &[],
             DIGEST_MAX_BYTES,
@@ -5346,7 +5330,6 @@ mod tests {
                 before_offset: body.len() as u64,
                 batch_first_step: Some(step),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             &[],
             DIGEST_MAX_BYTES,
@@ -5411,7 +5394,6 @@ mod tests {
                 before_offset: huge_body.len() as u64,
                 batch_first_step: Some(hstep),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             &[],
             DIGEST_MAX_BYTES,
@@ -5493,7 +5475,6 @@ mod tests {
             before_offset: hist_text.len() as u64,
             batch_first_step: Some(3),
             batch_contains_user_input: false,
-            is_historical_final: false,
         };
         // Sanity check: without live edits, history read emits Locator
         let d_without = build_structured_digest(&tr, &st, target, &[], DIGEST_MAX_BYTES, &cfg);
@@ -5567,7 +5548,6 @@ mod tests {
                 before_offset: prefix_text.len() as u64,
                 batch_first_step: Some(5),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             &[],
             DIGEST_MAX_BYTES,
@@ -5599,7 +5579,6 @@ mod tests {
                 before_offset: full_text.len() as u64,
                 batch_first_step: Some(6),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             &[],
             DIGEST_MAX_BYTES,
@@ -5671,7 +5650,6 @@ mod tests {
                 before_offset: st1.review_cursor.byte_offset,
                 batch_first_step: Some(trailing_user_step),
                 batch_contains_user_input: true,
-                is_historical_final: false,
             },
             &[],
             DIGEST_MAX_BYTES,
@@ -5753,7 +5731,6 @@ mod tests {
                 before_offset: st2.meta.byte_offset,
                 batch_first_step: Some(s2 + 2),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             &[],
             DIGEST_MAX_BYTES,
@@ -5887,7 +5864,6 @@ mod tests {
                 before_offset: full_text.len() as u64,
                 batch_first_step: Some(6),
                 batch_contains_user_input: false,
-                is_historical_final: false,
             },
             &[],
             DIGEST_MAX_BYTES,

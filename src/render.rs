@@ -1177,10 +1177,6 @@ pub fn extract_command_line_in_workspace(
     Some(safety::truncate_utf8_strict(&collapsed, 100, "..."))
 }
 
-pub fn extract_command_line(tc: &RawToolCall, redact_globs: &GlobSet) -> Option<String> {
-    extract_command_line_in_workspace(tc, None, redact_globs)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandBodyVerdict {
     ExplicitSuccess,

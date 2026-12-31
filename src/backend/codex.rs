@@ -1263,6 +1263,8 @@ fn verify_codex_identity_before_spawn(
     Ok(())
 }
 
+/// Probe once per binary and home. Only a verified identity can authorize a review.
+/// Keep read-only status queries on the cached path.
 fn load_or_probe_codex_caps_verified(
     data_dir: &Path,
     bin: &Path,
@@ -1276,7 +1278,7 @@ fn load_or_probe_codex_caps_verified(
     let cache_path = data_dir.join(CODEX_CAPS_CACHE_REL_PATH);
     let lock_path = data_dir.join(CODEX_CAPS_CACHE_LOCK_REL_PATH);
 
-    for attempt in 0..2 {
+    for _ in 0..2 {
         let key = CodexCapsCacheKey::for_bin_and_home(bin, codex_home);
 
         let initial_cache = read_codex_caps_cache(&cache_path);
@@ -1299,32 +1301,14 @@ fn load_or_probe_codex_caps_verified(
         // so an in-place upgrade/shim swap mid-probe NEVER writes stale capabilities under the
         // old key (retry once for the new binary identity, or fail closed if still churning).
         if CodexCapsCacheKey::for_bin_and_home(bin, codex_home) != key {
-            if attempt == 0 {
-                continue;
-            }
-            return (
-                CodexCliCapabilities::default(),
-                CapsLoadStatus::ProbeFailed(
-                    "codex binary or CODEX_HOME changed during capability probe".into(),
-                ),
-                None,
-            );
+            continue;
         }
 
-        // Serialize cache RMW through flock lockfile so concurrent reviewers never clobber entries.
-        if let Ok(_lock) = CacheFileLock::acquire(&lock_path, CACHE_LOCK_TIMEOUT) {
-            if CodexCapsCacheKey::for_bin_and_home(bin, codex_home) != key {
-                if attempt == 0 {
-                    continue;
-                }
-                return (
-                    CodexCliCapabilities::default(),
-                    CapsLoadStatus::ProbeFailed(
-                        "codex binary or CODEX_HOME changed during capability probe".into(),
-                    ),
-                    None,
-                );
-            }
+        let lock = CacheFileLock::acquire(&lock_path, CACHE_LOCK_TIMEOUT);
+        if CodexCapsCacheKey::for_bin_and_home(bin, codex_home) != key {
+            continue;
+        }
+        if let Ok(_lock) = lock {
             let mut cache_file = read_codex_caps_cache(&cache_path);
             cache_file.entries.retain(|e| e.key != key);
             cache_file.entries.push(CodexCapsCacheEntry {
@@ -1336,17 +1320,6 @@ fn load_or_probe_codex_caps_verified(
                 cache_file.entries.drain(0..excess);
             }
             write_codex_caps_cache_atomic(&cache_path, &cache_file);
-        } else if CodexCapsCacheKey::for_bin_and_home(bin, codex_home) != key {
-            if attempt == 0 {
-                continue;
-            }
-            return (
-                CodexCliCapabilities::default(),
-                CapsLoadStatus::ProbeFailed(
-                    "codex binary or CODEX_HOME changed during capability probe".into(),
-                ),
-                None,
-            );
         }
         return (probed, CapsLoadStatus::Probed, Some(key));
     }
@@ -1358,29 +1331,6 @@ fn load_or_probe_codex_caps_verified(
         ),
         None,
     )
-}
-
-fn load_or_probe_codex_caps_with_status(
-    data_dir: &Path,
-    bin: &Path,
-    path_env: &OsString,
-    codex_home: &Path,
-) -> (CodexCliCapabilities, CapsLoadStatus) {
-    let (caps, status, _) = load_or_probe_codex_caps_verified(data_dir, bin, path_env, codex_home);
-    (caps, status)
-}
-
-/// Probe Codex CLI capabilities for `(bin, codex_home)` once and persist atomically to
-/// `<data_dir>/backends/codex-caps.cache.json`. Failed probes never poison the disk cache
-/// (production `review()` fails closed via `load_or_probe_codex_caps_with_status`).
-/// NEVER call from `ctl status`!
-pub fn load_or_probe_codex_caps(
-    data_dir: &Path,
-    bin: &Path,
-    path_env: &OsString,
-    codex_home: &Path,
-) -> CodexCliCapabilities {
-    load_or_probe_codex_caps_with_status(data_dir, bin, path_env, codex_home).0
 }
 
 fn probe_codex_cli_capabilities(
@@ -2584,7 +2534,7 @@ impl AdvisorBackend for CodexBackend {
         let cache_path = cache_dir.join("models.cache.json");
         let lock_path = cache_dir.join("models.cache.lock");
 
-        for attempt in 0..2 {
+        for _ in 0..2 {
             let (bin, path_env) = resolve_codex_bin(env_ctx)?;
             let key = ModelsCacheKey::for_bin_and_home(&bin, &codex_home);
 
@@ -2611,25 +2561,14 @@ impl AdvisorBackend for CodexBackend {
             // before persisting; on a 2nd consecutive change, fail explicitly as catalog
             // unavailable instead of returning known-stale `Ok(models)`.
             if ModelsCacheKey::for_bin_and_home(&bin, &codex_home) != key {
-                if attempt == 0 {
-                    continue;
-                }
-                return Err(
-                    "codex binary, CODEX_HOME, or provider configuration changed twice during model catalog discovery (refusing to return stale catalog)".into(),
-                );
+                continue;
             }
 
-            if ensure_private_dir(&cache_dir).is_ok()
-                && let Ok(_lock) = CacheFileLock::acquire(&lock_path, CACHE_LOCK_TIMEOUT)
-            {
-                if ModelsCacheKey::for_bin_and_home(&bin, &codex_home) != key {
-                    if attempt == 0 {
-                        continue;
-                    }
-                    return Err(
-                        "codex binary, CODEX_HOME, or provider configuration changed twice during model catalog discovery (refusing to return stale catalog)".into(),
-                    );
-                }
+            let lock = CacheFileLock::acquire(&lock_path, CACHE_LOCK_TIMEOUT);
+            if ModelsCacheKey::for_bin_and_home(&bin, &codex_home) != key {
+                continue;
+            }
+            if let Ok(_lock) = lock {
                 let mut cache_file = read_models_cache(&cache_path);
                 cache_file.entries.retain(|e| e.key != key);
                 if !models.is_empty() {
@@ -2643,19 +2582,13 @@ impl AdvisorBackend for CodexBackend {
                     cache_file.entries.drain(0..excess);
                 }
                 write_models_cache_atomic(&cache_path, &cache_file);
-            } else if ModelsCacheKey::for_bin_and_home(&bin, &codex_home) != key {
-                if attempt == 0 {
-                    continue;
-                }
-                return Err(
-                    "codex binary, CODEX_HOME, or provider configuration changed twice during model catalog discovery (refusing to return stale catalog)".into(),
-                );
             }
-
             return Ok(models);
         }
 
-        Err("codex binary or configuration kept changing during model catalog discovery".into())
+        Err(
+            "codex binary, CODEX_HOME, or provider configuration changed twice during model catalog discovery (refusing to return stale catalog)".into(),
+        )
     }
 
     fn current_defaults(&self, _env_ctx: &HostEnv) -> Result<ModelPref, String> {
@@ -6803,7 +6736,7 @@ exit 1
         // 1. `features list` non-zero -> Err, falls back in-memory, NEVER writes cache!
         fs::write(&mode_file, "features_fail").unwrap();
         assert!(probe_codex_cli_capabilities(&fake_bin, &path_env, &home).is_err());
-        let (caps1, st1) = load_or_probe_codex_caps_with_status(&data, &fake_bin, &path_env, &home);
+        let (caps1, st1, _) = load_or_probe_codex_caps_verified(&data, &fake_bin, &path_env, &home);
         assert_eq!(caps1, CodexCliCapabilities::default());
         assert!(matches!(st1, CapsLoadStatus::ProbeFailed(_)));
         assert!(
@@ -6814,7 +6747,7 @@ exit 1
         // 2. `features list` empty output -> Err, NEVER writes cache!
         fs::write(&mode_file, "features_empty").unwrap();
         assert!(probe_codex_cli_capabilities(&fake_bin, &path_env, &home).is_err());
-        let (caps2, st2) = load_or_probe_codex_caps_with_status(&data, &fake_bin, &path_env, &home);
+        let (caps2, st2, _) = load_or_probe_codex_caps_verified(&data, &fake_bin, &path_env, &home);
         assert_eq!(caps2, CodexCliCapabilities::default());
         assert!(matches!(st2, CapsLoadStatus::ProbeFailed(_)));
         assert!(!cache_path.exists());
@@ -6822,15 +6755,15 @@ exit 1
         // 3. `exec` strict-config probe crashes with empty stdout/stderr -> Err, NEVER writes cache!
         fs::write(&mode_file, "exec_crash").unwrap();
         assert!(probe_codex_cli_capabilities(&fake_bin, &path_env, &home).is_err());
-        let (caps3, st3) = load_or_probe_codex_caps_with_status(&data, &fake_bin, &path_env, &home);
+        let (caps3, st3, _) = load_or_probe_codex_caps_verified(&data, &fake_bin, &path_env, &home);
         assert_eq!(caps3, CodexCliCapabilities::default());
         assert!(matches!(st3, CapsLoadStatus::ProbeFailed(_)));
         assert!(!cache_path.exists());
 
         // 4. Transient fault resolves (SAME binary path/mtime/len/ino!) -> probes full caps & caches!
         fs::write(&mode_file, "ok").unwrap();
-        let (caps_ok, st_ok) =
-            load_or_probe_codex_caps_with_status(&data, &fake_bin, &path_env, &home);
+        let (caps_ok, st_ok, _) =
+            load_or_probe_codex_caps_verified(&data, &fake_bin, &path_env, &home);
         assert_eq!(st_ok, CapsLoadStatus::Probed);
         assert!(caps_ok.disable_memories);
         assert!(caps_ok.disable_multi_agent_v2);
@@ -6839,8 +6772,8 @@ exit 1
         assert!(cache_path.is_file());
 
         // 5. Subsequent lookup hits cache!
-        let (caps_cached, st_cached) =
-            load_or_probe_codex_caps_with_status(&data, &fake_bin, &path_env, &home);
+        let (caps_cached, st_cached, _) =
+            load_or_probe_codex_caps_verified(&data, &fake_bin, &path_env, &home);
         assert_eq!(st_cached, CapsLoadStatus::Cached);
         assert_eq!(caps_cached, caps_ok);
     }
@@ -6897,7 +6830,7 @@ exit 1
             cfg,
         };
 
-        let caps_a = load_or_probe_codex_caps(&data, &bin_path, &path_env, &home);
+        let (caps_a, _, _) = load_or_probe_codex_caps_verified(&data, &bin_path, &path_env, &home);
         assert!(caps_a.disable_memories);
         let models_a = CodexBackend.list_models(&host_env).unwrap();
         assert_eq!(models_a[0].slug, "acme/model-1");
@@ -6909,7 +6842,7 @@ exit 1
             CodexBackend.list_models_cached_only(&host_env).is_empty(),
             "equal-length same-second replacement must invalidate models.cache.json"
         );
-        let caps_b = load_or_probe_codex_caps(&data, &bin_path, &path_env, &home);
+        let (caps_b, _, _) = load_or_probe_codex_caps_verified(&data, &bin_path, &path_env, &home);
         assert!(!caps_b.disable_memories);
         assert_eq!(caps_b.version_raw, "codex-cli 0.182.0");
         let models_b = CodexBackend.list_models(&host_env).unwrap();
@@ -6929,7 +6862,8 @@ exit 1
             workspace_root: ws.clone(),
             cfg: sym_cfg,
         };
-        let sym_caps_a = load_or_probe_codex_caps(&data, &sym_bin, &path_env, &home);
+        let (sym_caps_a, _, _) =
+            load_or_probe_codex_caps_verified(&data, &sym_bin, &path_env, &home);
         assert!(sym_caps_a.disable_memories);
         assert_eq!(
             CodexBackend.list_models(&sym_env).unwrap()[0].slug,
@@ -6938,7 +6872,8 @@ exit 1
         fs::remove_file(&sym_bin).unwrap();
         std::os::unix::fs::symlink(&target_b, &sym_bin).unwrap();
         assert!(CodexBackend.list_models_cached_only(&sym_env).is_empty());
-        let sym_caps_b = load_or_probe_codex_caps(&data, &sym_bin, &path_env, &home);
+        let (sym_caps_b, _, _) =
+            load_or_probe_codex_caps_verified(&data, &sym_bin, &path_env, &home);
         assert!(!sym_caps_b.disable_memories);
         assert_eq!(
             CodexBackend.list_models(&sym_env).unwrap()[0].slug,
@@ -6956,7 +6891,7 @@ exit 1
                 let h = tmp.path().join(format!("conc_home_{i}"));
                 fs::create_dir_all(&h).unwrap();
                 thread::spawn(move || {
-                    let c = load_or_probe_codex_caps(&d, &b, &p, &h);
+                    let (c, _, _) = load_or_probe_codex_caps_verified(&d, &b, &p, &h);
                     assert_eq!(c.version_raw, "codex-cli 0.182.0");
                 })
             })
@@ -7067,7 +7002,8 @@ exit 1
         let path_env = hydrated_path_env();
 
         // 1. Initial probe on v1 + home_a -> all optional flags false, cached on disk
-        let caps_v1 = load_or_probe_codex_caps(&data, &fake_bin, &path_env, &home_a);
+        let (caps_v1, _, _) =
+            load_or_probe_codex_caps_verified(&data, &fake_bin, &path_env, &home_a);
         assert_eq!(caps_v1.version_raw, "codex-cli 0.174.0");
         assert!(!caps_v1.disable_memories);
         assert!(!caps_v1.disable_multi_agent_v2);
@@ -7077,7 +7013,8 @@ exit 1
 
         // Second call hits cache (zero new subprocess invocations!)
         let log_len_after_v1 = fs::read_to_string(&probe_log).unwrap().len();
-        let caps_v1_cached = load_or_probe_codex_caps(&data, &fake_bin, &path_env, &home_a);
+        let (caps_v1_cached, _, _) =
+            load_or_probe_codex_caps_verified(&data, &fake_bin, &path_env, &home_a);
         assert_eq!(caps_v1_cached, caps_v1);
         assert_eq!(
             fs::read_to_string(&probe_log).unwrap().len(),
@@ -7086,14 +7023,16 @@ exit 1
         );
 
         // 2. Different CODEX_HOME (home_b) gets its own cache key without clobbering home_a
-        let caps_v1_b = load_or_probe_codex_caps(&data, &fake_bin, &path_env, &home_b);
+        let (caps_v1_b, _, _) =
+            load_or_probe_codex_caps_verified(&data, &fake_bin, &path_env, &home_b);
         assert_eq!(caps_v1_b, caps_v1);
         let cache_raw = read_codex_caps_cache(&data.join(CODEX_CAPS_CACHE_REL_PATH));
         assert_eq!(cache_raw.entries.len(), 2);
 
         // 3. In-place upgrade at SAME path to v2 invalidates cache via file_len/mtime!
         write_fake_v2(&fake_bin, &probe_log);
-        let caps_v2 = load_or_probe_codex_caps(&data, &fake_bin, &path_env, &home_a);
+        let (caps_v2, _, _) =
+            load_or_probe_codex_caps_verified(&data, &fake_bin, &path_env, &home_a);
         assert_eq!(caps_v2.version_raw, "codex-cli 0.180.0");
         assert!(caps_v2.disable_memories);
         assert!(caps_v2.disable_multi_agent_v2);
@@ -7654,7 +7593,7 @@ exit 1
 
         // 1. Caps probe mid-swap: MUST NOT persist v1 caps; retries once and caches ONLY v2!
         let path_env = hydrated_path_env();
-        let (caps, st) = load_or_probe_codex_caps_with_status(&data, &bin_swap, &path_env, &home);
+        let (caps, st, _) = load_or_probe_codex_caps_verified(&data, &bin_swap, &path_env, &home);
         assert_eq!(st, CapsLoadStatus::Probed);
         assert_eq!(caps.version_raw, "codex-cli 0.182.0");
         assert!(caps.disable_memories);
@@ -7835,8 +7774,8 @@ exit 1
         // 1. Direct lookup MUST ignore the legacy v2 entry and re-probe; on garbage features
         //    output it fails closed and does NOT overwrite the cache with a poisoned v4 entry.
         fs::write(&mode_file, "features_garbage").unwrap();
-        let (caps_fail, status_fail) =
-            load_or_probe_codex_caps_with_status(&data, &resolved_bin, &path_env, &codex_home);
+        let (caps_fail, status_fail, _) =
+            load_or_probe_codex_caps_verified(&data, &resolved_bin, &path_env, &codex_home);
         assert_eq!(caps_fail, CodexCliCapabilities::default());
         assert!(
             matches!(status_fail, CapsLoadStatus::ProbeFailed(_)),
@@ -7894,11 +7833,11 @@ exit 1
             );
         }
 
-        // 3. Once re-probe succeeds, `load_or_probe_codex_caps_with_status` ignores the legacy
+        // 3. Once re-probe succeeds, `load_or_probe_codex_caps_verified` ignores the legacy
         //    v2 entry and upgrades `codex-caps.cache.json` cleanly to version 4 with real caps.
         fs::write(&mode_file, "ok").unwrap();
-        let (caps_ok, status_ok) =
-            load_or_probe_codex_caps_with_status(&data, &resolved_bin, &path_env, &codex_home);
+        let (caps_ok, status_ok, _) =
+            load_or_probe_codex_caps_verified(&data, &resolved_bin, &path_env, &codex_home);
         assert_eq!(status_ok, CapsLoadStatus::Probed);
         assert_eq!(caps_ok.version_raw, "codex-cli 0.180.0");
         assert!(caps_ok.disable_memories);
@@ -7919,8 +7858,8 @@ exit 1
 
         // Subsequent lookup hits the upgraded v4 cache without spawning any new probe.
         let probe_len_after_upgrade = fs::read_to_string(&probe_log).unwrap().len();
-        let (caps_cached, status_cached) =
-            load_or_probe_codex_caps_with_status(&data, &resolved_bin, &path_env, &codex_home);
+        let (caps_cached, status_cached, _) =
+            load_or_probe_codex_caps_verified(&data, &resolved_bin, &path_env, &codex_home);
         assert_eq!(status_cached, CapsLoadStatus::Cached);
         assert_eq!(caps_cached, caps_ok);
         assert_eq!(
@@ -8116,8 +8055,8 @@ exit 1
             "partial v4 JSON missing capability boolean must be rejected"
         );
         fs::write(&mode_file, "prose_bool").unwrap();
-        let (_, st_partial_fail) =
-            load_or_probe_codex_caps_with_status(&data, &resolved_bin, &path_env, &codex_home);
+        let (_, st_partial_fail, _) =
+            load_or_probe_codex_caps_verified(&data, &resolved_bin, &path_env, &codex_home);
         assert!(
             matches!(st_partial_fail, CapsLoadStatus::ProbeFailed(_)),
             "partial v4 cache must trigger re-probe and fail closed on bad probe"
@@ -8125,8 +8064,8 @@ exit 1
 
         // When CLI is healthy, re-probe replaces partial v4 with complete verified v4 cache!
         fs::write(&mode_file, "ok").unwrap();
-        let (caps_ok, st_ok) =
-            load_or_probe_codex_caps_with_status(&data, &resolved_bin, &path_env, &codex_home);
+        let (caps_ok, st_ok, _) =
+            load_or_probe_codex_caps_verified(&data, &resolved_bin, &path_env, &codex_home);
         assert_eq!(st_ok, CapsLoadStatus::Probed);
         assert!(caps_ok.disable_memories && caps_ok.disable_multi_agent_v2);
         let reloaded = read_codex_caps_cache(&cache_path);
@@ -8302,7 +8241,7 @@ exit 1
                     bar.wait();
                     let models = CodexBackend.list_models(&env_i).unwrap();
                     assert_eq!(models[0].slug, format!("acme/model-rmw-{i}"));
-                    let (caps, st) = load_or_probe_codex_caps_with_status(&d, &b, &p, &h);
+                    let (caps, st, _) = load_or_probe_codex_caps_verified(&d, &b, &p, &h);
                     assert_eq!(st, CapsLoadStatus::Probed);
                     assert_eq!(caps.version_raw, format!("codex-cli 0.180.{i}"));
                 })

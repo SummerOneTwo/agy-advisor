@@ -16,15 +16,15 @@ agy-advisor uninstall    # remove the plugin bundle and the generated Codex prof
 
 Inside Antigravity, `/advisor <args>` runs `agy-advisor ctl <args>` for the current conversation (`ANTIGRAVITY_CONVERSATION_ID`). With no arguments it runs `status`. The skill prints the output verbatim and does not act on it. `/advisor` turns are never reviewed.
 
-From an external terminal, select a conversation with `--conv <id-prefix>` or `--latest`. `--data-dir <dir>` overrides the data directory.
+For conversation-specific commands, `--conv` selects an ID or unique prefix and `--latest` selects the most recently active conversation regardless of blocker ranking. `list` and `gc` ignore conversation selectors and operate across the data directory chosen by `--data-dir` or [data directory resolution](./configuration.md#data-directory).
 
 | Command | What it does |
 |---|---|
 | `on` / `off` | Enable or disable the advisor for this conversation. `on` is **idempotent**: if the conversation is already effectively enabled, it returns immediately under `state.lock` without waiting on `reviewer.lock` or disturbing active finals, WIP budgets, immunity, or the backend session. When transitioning disabled → enabled, `on` pre-scans the transcript tail outside locks, acquires locks in canonical order (`reviewer.lock → state.lock`), reconciles any active delivery attempt, re-validates the transcript fingerprint before applying the tail seed, enqueues any prior session into `sessions_to_cleanup` (bumping `session_epoch`, setting `needs_context_digest`, and preserving `ConfirmedDelivered` guard entries), drains queued session cleanups under `reviewer.lock`, and hands off via `release_reviewer_lock_and_handoff`. `off` bumps the generation, which preempts in-flight reviews, and terminates them safely (PID + start time check). |
 | `ui <on\|off\|inherit> [--workspace\|--global]` | Control whether delivered advice appears as a collapsible System Message row in the chat UI (`off` delivers silently via `ephemeralMessage`; default scope: this conversation). |
 | `status` | Strictly read-only (zero disk writes, zero model-discovery subprocesses on cold/stale cache): shows on/off, UI visibility, health and last error, backend, cached/configured model & effort, review count, tokens, outbox counts (including live queued blockers and `inflight`), verification tool calls, and separate `queued_cards` (Blocker-first), `inflight`, and `recent_delivered` lists. |
-| `list` | Recent conversations with enabled/health state, review count, live `CARDS` column highlighting `[BLOCKER]`, and workspace. Ranks Blocker-bearing conversations first before `--limit` truncation (`--latest` stays strictly chronological). |
-| `logs [N] [--run <seq\|last\|last-err>] [--follow]` | Merged timeline of the last N events (default line limit in [src/ctl.rs](../src/ctl.rs)), or the full detail of one backend run: arguments, exit code, stderr, tool summary, last message. |
+| `list` | Show recent conversations with enabled/health state, review count, live `CARDS` column highlighting `[BLOCKER]`, and workspace. Rank conversations with blockers first before applying the limit. |
+| `logs [N] [--run <seq\|last\|last-err>] [--follow]` | Show a merged timeline of recent events ([line limit](../src/lib.rs)) or inspect the arguments, exit code, stderr, tool summary and last message of one backend run. |
 | `models` | Models in the active backend's catalog with their supported efforts. |
 | `model <slug\|inherit> [--allow-unlisted] [--workspace\|--global]` | Set the reviewer model for the active backend (default scope: this conversation). |
 | `effort <level\|inherit> [--workspace\|--global]` | Set the reasoning effort. |
@@ -33,7 +33,15 @@ From an external terminal, select a conversation with `--conv <id-prefix>` or `-
 | `diag [--out <dir>]` | Export a scrubbed diagnostic bundle: effective config and its sources, doctor report, `global-error.jsonl` tail, single-snapshot scrubbed `state.json`, the three logs, and recent normal + failed runs. Reads `state.json` once via an FD-verified confined read and reuses that exact snapshot for config/glob discovery and export (conservatively redacting legacy `ToolRef` entries lacking a verified `display_path`), refuses symlinked roots or overlapping `out_dir`, and writes all files via confined directory FDs on Unix (`ConfinedDir` in [src/config.rs](../src/config.rs)). Historical `run/` files receive generic secret scrubbing (`safety::scrub()`), which masks token/key patterns but cannot retroactively infer newly added `redact_path_globs` on already-rendered historical prompt bodies. |
 | `ask [focus]` | Boundedly drains any blocking automatic `Pending FinalTarget`, then runs one synchronous review now (with full prepare snapshot validation, never marking automatic `FinalSlot`s verified) and hands off pending work on exit. Results land in cards. |
 | `reset` | Preempt active reviews, reconcile attempts strictly older than the reset generation (`reset_target_generation`), end the backend session, clear the emission guard, and reset the health circuit breaker. |
-| `gc [--days N]` | Delete conversations and diag bundles inactive for longer than N days (defaults to `gc_days` in [src/config.rs](../src/config.rs)). |
+| `gc [--days N]` | Delete conversations and diagnostic bundles inactive for longer than N days. See [retention](#retention). |
+
+## Transcript replay
+
+- `--dry-render` renders a recorded transcript locally. `--scan-all-local` runs the same local rendering over discovered transcripts and reports aggregate counts.
+- Single-transcript replay without `--dry-render` sends each rendered batch to the selected reviewer backend. Codex uses ephemeral sessions.
+- `--workspace` supplies a read-only project directory for verification and applies its configuration overlay. Backend replay loads project rules and project watchdog files from that directory. Transcript-only replay uses an empty scratch directory and asks the reviewer to rely on the transcript alone.
+
+See [replay implementation](../src/replay.rs) and [CLI definitions](../src/lib.rs).
 
 ## Doctor
 
@@ -41,7 +49,7 @@ From an external terminal, select a conversation with `--conv <id-prefix>` or `-
 
 | Check | Passing means |
 |---|---|
-| `data_dir`, `global_config_toml`, `plugin_hooks_json` | Paths resolve, the config validates, hooks use flat arrays. |
+| `data_dir`, `global_config_toml`, `plugin_hooks_json` | The data directory is available. Existing config and hook files pass schema checks. A missing config uses built-in settings, and a missing hooks file reports the plugin as awaiting installation. |
 | `reasoning_privacy_setting` | Informational: whether agent thinking is sent to the reviewer. |
 | `codex_binary`, `codex_profile`, `codex_models` | Codex found, static minimal overlay profile written, catalog readable. |
 | `codex_capabilities` | **Runs offline** (always executed, including under `--skip-live-canary` and `ctl diag`): validates `codex features list` via strict `<name> <stage> <bool>` parsing and the strict non-defaulted `v4` capability cache (`CachedCodexCliCapabilities` in [src/backend/codex.rs](../src/backend/codex.rs)), reporting `cached`, `probed`, or `probe failed`. On `probe failed`, production reviews fail closed and `doctor` **skips `codex_resume_strict_config_canary` and all live provider canaries** (emitting failing checks with zero live `codex exec` spawns) to preserve read-only isolation. |
@@ -85,7 +93,8 @@ Codex additionally gets `$CODEX_HOME/agy-advisor.config.toml` ([backends.md](./b
 
 - `run/` keeps the last `keep_normal_runs` successful runs and, separately, the last `keep_failed_runs` failed / timed-out / preempted / quarantined runs (marked `.err.`). A burst of normal runs never flushes out an earlier failure.
 - `outbox/delivered/` and `outbox/cards/` are pruned to bounded counts. Cards are pruned by severity.
-- An exiting reviewer runs lazy GC at most every 12 hours using `gc_days`. GC binds `conversations/`, `.gc-trash/`, and `diag/` strictly under canonical `data_dir` (via `ConfinedDir` on Unix), deletes orphaned backend threads and old diag bundles, and never follows symlinks outside the data roots.
+- Manual `ctl gc` uses `--days` or the [CLI retention period](../src/lib.rs). Automatic cleanup uses the global `gc_days` setting when a reviewer exits, at most once every 12 hours. Disabling automatic cleanup still allows manual runs.
+- GC binds `conversations/`, `.gc-trash/`, and `diag/` strictly under canonical `data_dir` (via `ConfinedDir` on Unix), deletes orphaned backend threads and old diag bundles, and never follows symlinks outside the data roots.
 
 ## Logs
 

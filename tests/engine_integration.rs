@@ -23,15 +23,18 @@ fn append_lines(path: &Path, lines: &[&str]) {
     }
 }
 
-fn run_hook_bin(
-    data_dir: &Path,
-    script_spec: &Path,
-    stage: &str,
-    payload: &Value,
-) -> (Value, Duration) {
-    let t0 = Instant::now();
+fn run_hook_bin(data_dir: &Path, script_spec: &Path, stage: &str, payload: &Value) -> Value {
+    // Isolate the installed Stop timeout and the .data_dir pointer from the host plugin.
+    let plugin_root = data_dir.join("plugin");
+    if stage == "stop" {
+        fs::create_dir_all(&plugin_root).unwrap();
+        let config = agy_advisor::config::Config::load(data_dir, None).config;
+        let hooks = agy_advisor::install::render_hooks_json(&config);
+        fs::write(plugin_root.join("hooks.json"), hooks.to_string()).unwrap();
+    }
     let mut child = Command::new(bin_path())
         .args(["hook", stage])
+        .env("PLUGIN_ROOT", plugin_root)
         .env("PLUGIN_DATA", data_dir)
         .env("AGY_ADVISOR_SCRIPT_SPEC", script_spec)
         .env_remove("AGY_ADVISOR_CHILD")
@@ -53,9 +56,39 @@ fn run_hook_bin(
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let parsed: Value = serde_json::from_str(stdout.trim())
-        .unwrap_or_else(|e| panic!("invalid JSON from hook {stage}: '{stdout}' ({e})"));
-    (parsed, t0.elapsed())
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("invalid JSON from hook {stage}: '{stdout}' ({e})"))
+}
+
+fn assert_zero_wait_without_reviewer(conv_dir: &Path, post_reason: &str, stop_reason: &str) {
+    // Process startup and host scheduling are independent of the review wait budget.
+    let log = fs::read_to_string(conv_dir.join("hook.jsonl")).unwrap();
+    let events: Vec<agy_advisor::obs::HookEvent> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        events.iter().any(|event| {
+            event.hook == "PostInvocation"
+                && event.action == "no_spawn"
+                && event.reason == post_reason
+        }),
+        "{log}"
+    );
+    let stop = events
+        .iter()
+        .find(|event| event.hook == "Stop" && event.action == "allow")
+        .unwrap_or_else(|| panic!("missing Stop decision: {log}"));
+    assert_eq!(stop.reason, stop_reason);
+    assert_eq!(stop.detail["waited_ms"], 0);
+    assert_eq!(stop.detail["kick_bg"], false);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.reason != "stop_enter_wait" && event.action != "spawn"),
+        "{log}"
+    );
+    assert!(!conv_dir.join("advisor.jsonl").exists());
 }
 
 fn dump_conv_diagnostics(data_dir: &Path, conv_dir: &Path) -> String {
@@ -96,10 +129,12 @@ fn wait_for_review_prompt(data_dir: &Path, conv_dir: &Path, timeout: Duration) {
 fn wait_until_reviewer_idle(data_dir: &Path, conv_id: &str, timeout: Duration) {
     let conv_dir = agy_advisor::state::conversation_dir(data_dir, conv_id);
     let dl = Instant::now() + timeout;
-    while Instant::now() < dl {
-        if !agy_advisor::state::is_reviewer_running(&conv_dir) {
-            return;
-        }
+    while agy_advisor::state::is_reviewer_running(&conv_dir) {
+        assert!(
+            Instant::now() < dl,
+            "reviewer still running after {timeout:?}:\n{}",
+            dump_conv_diagnostics(data_dir, &conv_dir)
+        );
         thread::sleep(Duration::from_millis(40));
     }
 }
@@ -131,7 +166,7 @@ fn pure_chat_zero_tool_turn_stop_returns_immediately_with_zero_wait() {
         "invocationNum": 0,
         "lastUserInput": "What is Rust's ownership model?"
     });
-    let (pre_out, _) = run_hook_bin(&data, &spec, "pre-invocation", &pre);
+    let pre_out = run_hook_bin(&data, &spec, "pre-invocation", &pre);
     assert_eq!(pre_out, json!({}));
 
     // Pure text chat turn (0 tool calls)
@@ -144,7 +179,7 @@ fn pure_chat_zero_tool_turn_stop_returns_immediately_with_zero_wait() {
     );
 
     // PostInvocation MUST skip spawning reviewer when review_pure_chat = false & 0 tools!
-    let (post_out, _) = run_hook_bin(
+    let post_out = run_hook_bin(
         &data,
         &spec,
         "post-invocation",
@@ -169,18 +204,11 @@ fn pure_chat_zero_tool_turn_stop_returns_immediately_with_zero_wait() {
         "fullyIdle": true,
         "error": null
     });
-    let (stop_out, elapsed) = run_hook_bin(&data, &spec, "stop", &stop);
+    let stop_out = run_hook_bin(&data, &spec, "stop", &stop);
     assert_eq!(stop_out, json!({}));
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "pure chat Stop took too long: {elapsed:?}"
-    );
 
     let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
-    let hook_log = fs::read_to_string(conv_dir.join("hook.jsonl")).unwrap();
-    assert!(hook_log.contains("pure_chat_skipped"));
-    assert!(hook_log.contains("pure_chat_zero_wait"));
-    assert!(!conv_dir.join("advisor.jsonl").exists());
+    assert_zero_wait_without_reviewer(&conv_dir, "pure_chat_skipped", "pure_chat_zero_wait");
 }
 
 #[test]
@@ -250,7 +278,7 @@ fn end_to_end_detached_reviewer_stop_continue_and_ui_card_delivery() {
     );
 
     // Stop spawns detached reviewer, waits for final review (~80ms), and returns decision=continue!
-    let (stop_out, _) = run_hook_bin(
+    let stop_out = run_hook_bin(
         &data,
         &spec,
         "stop",
@@ -273,7 +301,7 @@ fn end_to_end_detached_reviewer_stop_continue_and_ui_card_delivery() {
 
     // Continuation's first PreInvocation must NOT emit a metadata.user_markdown step
     // (`Stop` already injected `reason` as a system message, and metadata triggers host panic).
-    let (cont_pre, _) = run_hook_bin(
+    let cont_pre = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -288,14 +316,13 @@ fn end_to_end_detached_reviewer_stop_continue_and_ui_card_delivery() {
     );
     assert_eq!(cont_pre, json!({}));
 
-    // Verify timeline logs contain both reviewer audit and Stop continuation reason
+    // The reviewer writes its audit after releasing state.lock, so Stop can finish first.
+    wait_until_reviewer_idle(&data, conv_id, Duration::from_secs(4));
     let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
     let timeline =
         agy_advisor::obs::render_timeline(&conv_dir, &data.join("global-error.jsonl"), 50);
     assert!(timeline.contains("continued_on_notes"));
     assert!(timeline.contains("QueuedPending"));
-
-    wait_until_reviewer_idle(&data, conv_id, Duration::from_secs(4));
 }
 
 #[test]
@@ -356,7 +383,7 @@ fn stop_timeout_blocks_unverified_concern_and_delivers_late_card_on_next_human_t
     );
 
     // Stop times out at 1s and allows turn to settle
-    let (stop_out, _) = run_hook_bin(
+    let stop_out = run_hook_bin(
         &data,
         &spec,
         "stop",
@@ -392,7 +419,7 @@ fn stop_timeout_blocks_unverified_concern_and_delivers_late_card_on_next_human_t
     );
 
     // Next fresh human turn PreInvocation(0) flushes the card cleanly (even before USER_INPUT hits disk!)
-    let (next_pre, _) = run_hook_bin(
+    let next_pre = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -598,7 +625,7 @@ fn rewind_invalidated_pending_blocker_is_never_delivered_or_carded() {
     );
 
     // Next PreInvocation syncs the rewind and MUST NOT deliver DEAD BRANCH BLOCKER!
-    let (pre_out, _) = run_hook_bin(
+    let pre_out = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -684,7 +711,7 @@ fn stop_incomplete_final_review_only_continues_on_blocker_and_cards_unverified_c
     ob.enqueue_pending(&c).unwrap();
     agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
 
-    let (stop_out, _) = run_hook_bin(
+    let stop_out = run_hook_bin(
         &data,
         &spec,
         "stop",
@@ -752,7 +779,7 @@ fn hook_seeds_from_tail_when_ctl_precreated_state_without_transcript_path() {
     agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
 
     // First PreInvocation MUST tail-seed to `tr_len` (not replay from 0!) while preserving enabled_override
-    let (pre_out, _) = run_hook_bin(
+    let pre_out = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -824,7 +851,7 @@ fn two_phase_plan_mode_skips_wip_spawn_and_returns_zero_wait_on_stop() {
     );
 
     // PostInvocation MUST skip spawning WIP review during Plan Mode
-    let (post_out, _) = run_hook_bin(
+    let post_out = run_hook_bin(
         &data,
         &spec,
         "post-invocation",
@@ -839,8 +866,7 @@ fn two_phase_plan_mode_skips_wip_spawn_and_returns_zero_wait_on_stop() {
     );
     assert_eq!(post_out, json!({}));
 
-    // Stop MUST return {} with zero wait (<500ms, NOT 3s/10s!) in Plan Mode
-    let (stop_out, elapsed) = run_hook_bin(
+    let stop_out = run_hook_bin(
         &data,
         &spec,
         "stop",
@@ -854,16 +880,9 @@ fn two_phase_plan_mode_skips_wip_spawn_and_returns_zero_wait_on_stop() {
         }),
     );
     assert_eq!(stop_out, json!({}));
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "plan-mode Stop should not block UI, took {elapsed:?}"
-    );
 
     let conv_dir = agy_advisor::state::conversation_dir(&data, conv_id);
-    let hook_log = fs::read_to_string(conv_dir.join("hook.jsonl")).unwrap();
-    assert!(hook_log.contains("in_plan_mode"));
-    assert!(hook_log.contains("plan_mode_zero_wait"));
-    assert!(!conv_dir.join("advisor.jsonl").exists());
+    assert_zero_wait_without_reviewer(&conv_dir, "in_plan_mode", "plan_mode_zero_wait");
 }
 
 #[test]
@@ -1015,7 +1034,7 @@ fn show_ui_toggle_switches_between_system_message_and_ephemeral_message() {
     ob.enqueue_card(&card1).unwrap();
 
     // Turn 2 PreInvocation with ui=off MUST emit ephemeralMessage (hidden system message)
-    let (pre_hidden, _) = run_hook_bin(
+    let pre_hidden = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -1066,7 +1085,7 @@ fn show_ui_toggle_switches_between_system_message_and_ephemeral_message() {
     ob.enqueue_card(&card2).unwrap();
 
     // Turn 3 PreInvocation with ui=on MUST emit systemMessage without metadata
-    let (pre_visible, _) = run_hook_bin(
+    let pre_visible = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -1240,7 +1259,7 @@ fn reviewer_retracts_carded_note_and_rewind_drops_cards_without_flushing() {
             r#"{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nRewound question\n</USER_REQUEST>"}"#,
         ],
     );
-    let (pre_rewound, _) = run_hook_bin(
+    let pre_rewound = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -1332,7 +1351,7 @@ fn inflight_recovers_cards_on_cancel_and_edit_resend_without_false_commit_on_use
 
     // Case A (B2): PreInvocation(0) fires BEFORE USER_INPUT step 2 is flushed to transcript,
     // staging both cards into inflight/.
-    let (pre2, _) = run_hook_bin(
+    let pre2 = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -1391,7 +1410,7 @@ fn inflight_recovers_cards_on_cancel_and_edit_resend_without_false_commit_on_use
             r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nEdited turn 2 prompt\n</USER_REQUEST>"}"#,
         ],
     );
-    let (pre2_edit, _) = run_hook_bin(
+    let pre2_edit = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -1413,7 +1432,7 @@ fn inflight_recovers_cards_on_cancel_and_edit_resend_without_false_commit_on_use
     assert_eq!(ob.list_inflight().len(), 2);
 
     // Duplicate retry of the exact same PreInvocation must be idempotent (no overwrite, no duplicate injection)
-    let (retry_out, _) = run_hook_bin(
+    let retry_out = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -1641,7 +1660,7 @@ fn stop_zero_wait_steer_continues_on_ready_concern_and_keeps_nit_for_next_turn()
     ob.enqueue_pending(&n).unwrap();
     agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
 
-    let (stop_out, _) = run_hook_bin(
+    let stop_out = run_hook_bin(
         &data,
         &spec,
         "stop",
@@ -1749,7 +1768,7 @@ fn mid_turn_steer_caps_at_two_concerns_with_one_turn_immunity() {
     agy_advisor::state::persist_state(&conv_dir, &mut st).unwrap();
 
     // inv 2 (mid-turn): delivers at most 2 Concerns (never Nit!)
-    let (pre2, _) = run_hook_bin(
+    let pre2 = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -1792,7 +1811,7 @@ fn mid_turn_steer_caps_at_two_concerns_with_one_turn_immunity() {
     );
 
     // inv 3 (immediately after inv 2): immune_turns = 1 blocks the 3rd Concern!
-    let (pre3, _) = run_hook_bin(
+    let pre3 = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -1810,7 +1829,7 @@ fn mid_turn_steer_caps_at_two_concerns_with_one_turn_immunity() {
 
     // inv 4 (immune window expired: 4 - 2 = 2 > 1): default cumulative cap
     // `max_wip_concerns_per_turn = 2` STILL holds the 3rd WIP Concern!
-    let (pre4, _) = run_hook_bin(
+    let pre4 = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -1839,7 +1858,7 @@ fn mid_turn_steer_caps_at_two_concerns_with_one_turn_immunity() {
     ob.enqueue_pending(&blk).unwrap();
     agy_advisor::state::persist_state(&conv_dir, &mut st_blk).unwrap();
 
-    let (pre5, _) = run_hook_bin(
+    let pre5 = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -1890,7 +1909,7 @@ fn mid_turn_steer_caps_at_two_concerns_with_one_turn_immunity() {
         }),
     );
     // inv 6 is immune (6 - 5 = 1 <= 1), inv 7 delivers the 3rd Concern!
-    let (pre6, _) = run_hook_bin(
+    let pre6 = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -1905,7 +1924,7 @@ fn mid_turn_steer_caps_at_two_concerns_with_one_turn_immunity() {
         }),
     );
     assert_eq!(pre6, json!({}));
-    let (pre7, _) = run_hook_bin(
+    let pre7 = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -2003,7 +2022,7 @@ fn stop_not_fully_idle_defers_awaiting_host_stop_and_reviews_directly_as_async_p
 
     // Host reports Stop(fullyIdle=false): clears AwaitingHostStop, records NotFullyIdle, and
     // kicks the reviewer directly as PriorityImmediate -> paused_awaiting_async in 1 backend call!
-    let (stop_out, _) = run_hook_bin(
+    let stop_out = run_hook_bin(
         &data,
         &spec,
         "stop",
@@ -2221,9 +2240,7 @@ fn prompt_version_upgrade_rotates_once_and_preserves_confirmed_delivered_guard()
 #[test]
 fn guard_atomic_undelivered_replacement_and_4096_entry_scaling() {
     use agy_advisor::config::Severity;
-    use agy_advisor::guard::{
-        AdvisorEmissionGuard, GuardDecision, RawAdvisorNote, UndeliveredCandidate,
-    };
+    use agy_advisor::guard::{AdvisorEmissionGuard, GuardDecision, RawAdvisorNote};
     use agy_advisor::outbox::Outbox;
 
     let tmp = TempDir::new().unwrap();
@@ -2354,17 +2371,17 @@ fn guard_atomic_undelivered_replacement_and_4096_entry_scaling() {
             ),
         );
     }
-    let undelivered: Vec<UndeliveredCandidate> = Vec::new();
-    let inflight: Vec<UndeliveredCandidate> = Vec::new();
+    assert_eq!(big_guard.entries.len(), 4096);
     let candidates: Vec<RawAdvisorNote> = (0..8)
         .map(|k| RawAdvisorNote {
             severity: Severity::Concern,
             note: format!("Distinct new regression in src/extra_{k}.rs:99 missing lock release."),
         })
         .collect();
-    let t0 = Instant::now();
-    let decisions = big_guard.admit_for_review(candidates, &undelivered, &inflight, 4);
-    let elapsed = t0.elapsed();
+    // Admission is single-threaded and CPU-bound. Exclude time descheduled by other tests.
+    let start = cpu_time::ThreadTime::now();
+    let decisions = big_guard.admit_for_review(candidates, &[], &[], 4);
+    let elapsed = start.elapsed();
     assert_eq!(decisions.len(), 8);
     assert!(
         decisions
@@ -2382,7 +2399,24 @@ fn guard_atomic_undelivered_replacement_and_4096_entry_scaling() {
     );
     assert!(
         elapsed < Duration::from_millis(250),
-        "4096-entry guard admission took too long: {elapsed:?}"
+        "4096-entry guard admission consumed {elapsed:?} of thread CPU time"
+    );
+
+    // The oldest entry inside the 256-entry window must still suppress a repeat.
+    // The immediately preceding confirmed entry must be eligible again.
+    let first_recent = big_guard.entries.len() - 256;
+    let boundary_notes = big_guard.entries[first_recent - 1..=first_recent]
+        .iter()
+        .map(|entry| RawAdvisorNote {
+            severity: entry.severity,
+            note: entry.raw_excerpt.clone(),
+        })
+        .collect();
+    let boundary = big_guard.admit_for_review(boundary_notes, &[], &[], 4);
+    assert_eq!(boundary[0].decision, GuardDecision::Admitted);
+    assert_eq!(
+        boundary[1].decision,
+        GuardDecision::DroppedDuplicate(Severity::Concern)
     );
 }
 
@@ -2806,7 +2840,7 @@ fn upgraded_cursor_turn_drift_self_heals_and_steers_mid_turn_blocker_without_ttl
     assert!(pending.iter().all(|n| n.note.created_turn == Some(20)));
 
     // Verify 3: Next mid-turn PreInvocation immediately steers BOTH notes (neither dropped by TTL!)
-    let (pre_mid, _) = run_hook_bin(
+    let pre_mid = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -2899,7 +2933,7 @@ fn state_first_stop_continue_rejects_corrupt_pending_and_duplicate_stop_never_se
     // 1. Corrupt JSON in pending/ causes strict enumeration failure -> refuses generation bump!
     let corrupt_path = conv_dir.join("outbox/pending/00000001-1-00000099-corrupt.json");
     fs::write(&corrupt_path, "{ not valid json").unwrap();
-    let (stop_corrupt, _) = run_hook_bin(
+    let stop_corrupt = run_hook_bin(
         &data,
         &spec,
         "stop",
@@ -2929,7 +2963,7 @@ fn state_first_stop_continue_rejects_corrupt_pending_and_duplicate_stop_never_se
     ob.enqueue_pending(&nit).unwrap();
     agy_advisor::state::persist_state(&conv_dir, &mut st_reset).unwrap();
 
-    let (stop_cont, _) = run_hook_bin(
+    let stop_cont = run_hook_bin(
         &data,
         &spec,
         "stop",
@@ -2953,7 +2987,7 @@ fn state_first_stop_continue_rejects_corrupt_pending_and_duplicate_stop_never_se
 
     // 3. Duplicate original Stop BEFORE continuation executes MUST NOT self-confirm StopContinue
     //    and MUST NOT register a competing FinalTarget!
-    let (dup_stop, _) = run_hook_bin(
+    let dup_stop = run_hook_bin(
         &data,
         &spec,
         "stop",
@@ -3051,7 +3085,7 @@ fn settled_wake_rescues_cards_and_discards_inflight_reopened_final_without_advan
     agy_advisor::state::persist_state(&conv_dir, &mut st0).unwrap();
 
     // Stop settles turn 1 and spawns slow Final review F1
-    let (stop1, _) = run_hook_bin(
+    let stop1 = run_hook_bin(
         &data,
         &spec,
         "stop",
@@ -3075,7 +3109,7 @@ fn settled_wake_rescues_cards_and_discards_inflight_reopened_final_without_advan
         .byte_offset;
 
     // Background wake-up arrives on the SAME human turn while F1 is in-flight!
-    let (wake_pre, _) = run_hook_bin(
+    let wake_pre = run_hook_bin(
         &data,
         &spec,
         "pre-invocation",
@@ -3173,7 +3207,7 @@ fn positive_stop_wait_upserts_pending_target_keeps_unsettled_and_continues_and_f
             r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done editing."}"#,
         ],
     );
-    let (stop_edit, _) = run_hook_bin(
+    let stop_edit = run_hook_bin(
         &data,
         &spec,
         "stop",
@@ -3225,7 +3259,7 @@ fn positive_stop_wait_upserts_pending_target_keeps_unsettled_and_continues_and_f
             r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Check passed."}"#,
         ],
     );
-    let (stop_cmd, _) = run_hook_bin(
+    let stop_cmd = run_hook_bin(
         &data,
         &spec,
         "stop",

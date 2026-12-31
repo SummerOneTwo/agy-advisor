@@ -176,6 +176,19 @@ pub fn render_system_prompt(
     )
 }
 
+fn workspace_git(root: &Path) -> Command {
+    // A parent Git hook can point Git at a different repository or index even after chdir.
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+    cmd
+}
+
 /// Capture bounded `git --no-optional-locks status --porcelain=v1 -z` with a strict 1.5s timeout
 /// and `AGY_ADVISOR_CHILD=1`. Applies workspace-aware `safety::is_sensitive_path_in_workspace`
 /// across ALL reported paths (including both origin and destination paths on renames/copies)
@@ -186,9 +199,8 @@ pub fn capture_bounded_git_status(workspace_root: &Path, redact_globs: &GlobSet)
     if !workspace_root.exists() {
         return None;
     }
-    let mut cmd = Command::new("git");
+    let mut cmd = workspace_git(workspace_root);
     cmd.args(["--no-optional-locks", "status", "--porcelain=v1", "-z"])
-        .current_dir(workspace_root)
         .env("AGY_ADVISOR_CHILD", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -709,18 +721,31 @@ mod tests {
         }
     }
 
+    fn fixture_git(root: &Path, args: &[&str]) -> Vec<u8> {
+        let output = workspace_git(root)
+            .args(["-c", "core.hooksPath=.git/disabled-hooks"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
     #[test]
     fn bounded_git_status_drains_large_dirty_workspace_without_pipe_deadlock() {
         let tmp = TempDir::new().unwrap();
-        let init_ok = Command::new("git")
+        let init_ok = workspace_git(tmp.path())
             .args(["init", "-q"])
-            .current_dir(tmp.path())
             .status()
             .is_ok_and(|s| s.success());
         if !init_ok {
             return;
         }
-        // Create 1,200 untracked files with long names (~90 KiB of porcelain output > OS pipe buffer)
+        // Stage every file so Git cannot collapse the directory into one untracked entry.
         let dir = tmp
             .path()
             .join("many_files_dir_with_a_reasonably_long_prefix_name");
@@ -729,20 +754,18 @@ mod tests {
             let fname = format!("file_{i:04}_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt");
             fs::write(dir.join(fname), "x").unwrap();
         }
-        fs::write(tmp.path().join(".env.local"), "SECRET=abc").unwrap();
+        fs::write(tmp.path().join(".env.local"), "fixture").unwrap();
+        fixture_git(tmp.path(), &["add", "-f", "."]);
+        let raw = fixture_git(tmp.path(), &["status", "--porcelain=v1", "-z"]);
+        assert!(raw.len() > 64 * 1024, "only {} bytes of status", raw.len());
+
         let cfg = Config::default();
         let globs = cfg.build_redact_globset();
-        let t0 = Instant::now();
-        let status = capture_bounded_git_status(tmp.path(), &globs);
-        assert!(status.is_some());
-        let text = status.unwrap();
-        assert!(text.len() <= 2048);
+        let text = capture_bounded_git_status(tmp.path(), &globs)
+            .expect("git status should drain within the capture timeout");
+        assert_eq!(text.len(), 2048);
         assert!(!text.contains(".env.local"));
         assert!(text.contains("[redacted: sensitive path]"));
-        assert!(
-            t0.elapsed() < Duration::from_millis(1400),
-            "git status should finish fast without hitting 1.5s pipe deadlock"
-        );
     }
 
     #[test]
@@ -1110,33 +1133,33 @@ mod tests {
         // 5. Real git repo + cross-module contract check (`render`, `context`, `prompt`) on
         //    `vault/**` + reverse symlink (`/ws/vault/link -> /ws/public/ok.txt`) + forward symlink
         //    (`/ws/public/alias -> /ws/vault/secret.txt`) AND modified tracked `.env` on line 1!
-        let init_ok = Command::new("git")
+        let init_ok = workspace_git(&ws)
             .args(["init", "-q"])
-            .current_dir(&ws)
             .status()
             .is_ok_and(|s| s.success());
         if init_ok {
-            let _ = Command::new("git")
-                .args(["config", "user.email", "test@example.com"])
-                .current_dir(&ws)
-                .status();
-            let _ = Command::new("git")
-                .args(["config", "user.name", "Test"])
-                .current_dir(&ws)
-                .status();
             fs::write(ws.join(".env"), "KEY=1\n").unwrap();
             fs::write(ws.join("public/ok.txt"), "PUBLIC_OK_INITIAL\n").unwrap();
             fs::write(ws.join("vault/keep.txt"), "base\n").unwrap();
-            let _ = Command::new("git")
-                .args(["add", ".env", "public/ok.txt", "vault/keep.txt"])
-                .current_dir(&ws)
-                .status();
-            let _ = Command::new("git")
-                .args(["commit", "-q", "-m", "init"])
-                .current_dir(&ws)
-                .status();
+            fixture_git(
+                &ws,
+                &["add", "-f", ".env", "public/ok.txt", "vault/keep.txt"],
+            );
+            fixture_git(
+                &ws,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "--no-gpg-sign",
+                    "-qm",
+                    "init",
+                ],
+            );
             // Modify tracked `.env` (line 1 -> ` M .env`) and tracked `public/ok.txt`!
-            fs::write(ws.join(".env"), "KEY=2\n").unwrap();
+            fs::write(ws.join(".env"), "KEY=updated\n").unwrap();
             fs::write(ws.join("public/ok.txt"), "PUBLIC_OK_BODY").unwrap();
 
             #[cfg(unix)]
@@ -1213,7 +1236,7 @@ mod tests {
                 "forward symlink public/alias must be redacted:\n{git_out}"
             );
             assert!(
-                git_out.contains(" M [redacted: sensitive path]"),
+                git_out.starts_with(" M [redacted: sensitive path]"),
                 "expected preserved ` M ` prefix on redacted line-1 `.env`:\n{git_out}"
             );
             assert!(

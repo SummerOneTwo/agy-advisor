@@ -1334,9 +1334,9 @@ fn handle_pre_invocation(
             push_log(&mut logs, &state, "skip", "skip_subagent", Value::Null);
             "{}".to_string()
         } else {
-            // Capture pre-sync settlement/turn/loop snapshot BEFORE sync_transcript mutates state!
-            let (pre_sync_turn, _pre_sync_loop, pre_sync_settled) =
-                (state.human_turn_seq, state.loop_seq, state.turn_settled);
+            // sync_transcript can advance the turn and change its settlement state.
+            let pre_sync_turn = state.human_turn_seq;
+            let pre_sync_settled = state.turn_settled;
             let pre_sync_had_human_start = state.has_pending_human_start_flush();
             let report = transcript::sync_transcript(&mut state, &outbox, transcript_path)?;
             push_rewind_logs(&mut logs, &state, &report);

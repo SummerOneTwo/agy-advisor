@@ -44,11 +44,11 @@ That is why we built **`agy-advisor`** — an independent second pair of eyes ru
 - **Independent, Read-Only Trajectory Auditing**: Spawns a detached background reviewer (`review`) per conversation that reads incremental raw transcripts (user intent, internal thinking, tool calls, tool outputs, and inline edits) and independently fact-checks claims with read-only tools. It never edits workspace files, strips external MCP/hooks/plugins (`--strict-config`), and enforces `AGY_ADVISOR_CHILD=1` recursion protection.
 - **Mid-Turn Steering & Premature-Exit Gating**:
   - **During work (`PreInvocation` / `PostInvocation`)**: uses event-driven four-tier scheduling (priority dispatch on tool errors and subagent/task replies, edit-reserve slots, and reduced read-only polling) and delivers genuine `blocker`s plus actionable `concern`s mid-turn (`wip_concern = "steer"`, `immune_turns = 1`, capped at `max_mid_turn_concerns` per delivery and `max_wip_concerns_per_turn` cumulative per turn, both default `2`) via a recoverable `DeliveryAttempt` transaction over `outbox/inflight/` (`Staging -> AwaitingEvidence -> Committing / RollingBack`), while suppressing standalone `nit` injections (turn-start piggyback only, 1-turn TTL).
-  - **Before sign-off (`Stop`)**: non-blocking by default (`stop_wait = "off"`, `< 10 ms`) so follow-up messages are never delayed — immediately gates ready `blocker`s and ready `concern`s (under `wip_concern = "steer"`, never `nit`) via State-First atomic staging, preserves prior-turn pending finals across quick follow-ups in a two-slot final-target window (`[current-1, current]`), rescues queued cards on post-settlement same-turn wake-ups, and runs detached final reviews in the background for next-turn delivery with turn-based card TTL (`card_ttl_turns = 2`); opt-in synchronous pre-stop waiting supports `stop_wait = "<N>s"` / `"strict"` and `stop_wait_on = "file_edits"`.
+  - **Before sign-off (`Stop`)**: checks ready blockers and eligible concerns immediately. By default, final reviews run in the background. A quick follow-up can keep the previous turn’s review pending alongside the current one. Late notes can surface when the same turn resumes or as cards on a later turn. You can [enable synchronous waiting](docs/configuration.md#top-level) for selected turns, such as those with file edits.
 - **Default-Silent & Anti-Noise**: Three-state boundary detection (`in_progress` / `paused_awaiting_async` / `final`) prevents false warnings during async waits; strictly restrained prompting, semantic `AdvisorEmissionGuard` (confirmed-delivered tracking, 3-gram similarity + hard-conflict veto, atomic undelivered replacement), `immune_turns` cooldown, and `max_continuations` caps keep the advisor quiet unless there is a concrete technical issue.
 - **Custom Guardrails (`WATCHDOG.md`)**: Drop global or repo-level `WATCHDOG.md` rules (e.g., never weaken assertions, never merge with pending CI, always run full verification) that the advisor actively enforces.
 - **Codex & Fast Defaults**: Uses the `codex` CLI as its read-only reviewer backend (`--strict-config`, model defaults to `inherit`, reasoning effort defaults to `"low"`), with global, workspace, and session overrides.
-- **Zero-Harm Security & Full Observability**: Fail-open hooks (`p99 < 25 ms`, silent panic hook), outbound secret scrubbing & path redaction (`safety::scrub`), untrusted workspace config sanitization (strips executable overrides like `backends.*.bin`), output-only prompt-injection quarantine, plus `/advisor` controls (`status`, `ask`, `logs`, `dump`, `diag`), `doctor`, and offline `replay`.
+- **Safety & Diagnostics** — Hooks fail open on errors. The advisor scrubs outbound secrets, redacts sensitive paths and strips executable overrides from workspace settings. It quarantines review batches that match a prompt-hijacking rule or introduce a dangerous command pattern absent from the reviewed evidence. Use `/advisor`, `doctor` and `replay` to inspect behavior.
 
 ---
 
@@ -58,7 +58,7 @@ That is why we built **`agy-advisor`** — an independent second pair of eyes ru
 Antigravity Host
   ├── PreInvocation Hook  ──► agy-advisor hook pre-invocation  ──► deliver outbox cards
   ├── PostInvocation Hook ──► agy-advisor hook post-invocation ──► spawn/wake detached reviewer
-  └── Stop Hook           ──► agy-advisor hook stop            ──► wait & gate premature completion
+  └── Stop Hook           ──► agy-advisor hook stop            ──► check ready notes and schedule final review
                                        │
                                        ▼ (detached per-conversation daemon)
                            agy-advisor review --conv-id <id>
@@ -119,7 +119,7 @@ To uninstall later (add `--purge-data` to also remove conversation state and log
 
 ## Quick Usage (`/advisor` & CLI)
 
-Inside Antigravity, use the installed `/advisor` skill, or invoke `agy-advisor ctl` directly:
+Inside Antigravity, use the installed `/advisor` skill. From an external terminal, target a conversation with `--conv <prefix>` or select the most recently active one with `--latest`. The `list` and `gc` commands operate across the selected data directory.
 
 | Command | Description |
 | --- | --- |
@@ -133,39 +133,37 @@ Inside Antigravity, use the installed `/advisor` skill, or invoke `agy-advisor c
 | `agy-advisor ctl backend <id>` | Switch reviewer backend (`codex` is the only supported production backend) |
 | `agy-advisor ctl logs [limit]` | View merged chronological timeline (`--run <id>` or `--follow`) |
 | `agy-advisor ctl dump [raw]` | Dump structured audit entries (pass `raw` or `--raw` for backend event streams) |
-| `agy-advisor ctl diag [--out path]` | Export a secret-scrubbed diagnostic archive |
+| `agy-advisor ctl diag [--out path]` | Write a scrubbed diagnostic bundle to a directory |
 | `agy-advisor ctl reset` | Reset backend session, emission guard, and circuit breaker |
-| `agy-advisor ctl gc [--days 14]` | Clean up inactive conversations and old diagnostic bundles |
-| `agy-advisor ctl list` | List recent advisor conversations, ranking conversations with live unresolved `[BLOCKER]` cards first (`--conv <prefix>` / chronological `--latest` supported on all `ctl` commands) |
+| `agy-advisor ctl gc` | Clean up inactive conversations and old diagnostic bundles using the [manual retention period](docs/operations.md#retention) |
+| `agy-advisor ctl list` | List recent conversations, showing those with unresolved `[BLOCKER]` cards first |
 
-### Offline Replay & Diagnostics
+### Transcript Replay & Diagnostics
+
+Use `--dry-render` to inspect a transcript slice locally.
 
 ```bash
-# Dry-render a step slice without calling an LLM backend
 agy-advisor replay --transcript /path/to/transcript.jsonl --step-range 10..25 --dry-render
-
-# Replay a transcript with a different model offline (optionally against a read-only workspace)
-agy-advisor replay --transcript /path/to/transcript.jsonl --step-range 10..25 --workspace /path/to/repo --backend codex --model gpt-6.2-sol --effort low
-
-# Inspect host/backend isolation and capabilities
-agy-advisor doctor
-agy-advisor probe
 ```
+
+Omitting `--dry-render` on a single transcript sends the rendered batches to the reviewer backend. You can supply a read-only workspace for verification. [Replay options](docs/operations.md#transcript-replay)
+
+`agy-advisor doctor` checks installation and backend isolation. `agy-advisor probe` tests detached processes and Codex session continuity. Both can make live model calls. [Diagnostic checks](docs/operations.md#doctor)
 
 ---
 
 ## Configuration
 
 Configuration is layered (highest precedence first):
-1. **Session overrides** (`state.json`, managed via `ctl model` / `ctl effort` / `ctl backend`)
+1. **Session overrides** (`state.json`, including on/off, UI visibility, backend, model and effort)
 2. **Workspace config**: `<workspace>/.agents/advisor.toml`
 3. **Global config**: `<plugin_data>/advisor.toml`
 4. **Built-in defaults**
 
-See [examples/advisor.toml](examples/advisor.toml) for a documented configuration template and [examples/WATCHDOG.md](examples/WATCHDOG.md) for custom project watchdog rules (place at `<workspace>/.agents/WATCHDOG.md` or `<plugin_data>/WATCHDOG.md`).
+See [examples/advisor.toml](examples/advisor.toml) for a documented configuration template. The reviewer combines `<plugin_data>/WATCHDOG.md` with both `<workspace>/WATCHDOG.md` and `<workspace>/.agents/WATCHDOG.md` when present. [Example rules](examples/WATCHDOG.md)
 
 > [!NOTE]
-> For security, workspace `.agents/advisor.toml` files cannot override executable paths (`backends.*.bin`, `backends.script.spec_path`), widen `stop_wait_on`, exceed global `max_wip_concerns_per_turn`, or re-enable `include_reasoning` if globally disabled.
+> Workspace settings cannot override executable paths, exceed the global WIP concern budget, widen an explicitly configured wait scope, or re-enable reasoning globally disabled by the user. [Workspace configuration rules](docs/configuration.md#workspace-overlay-sanitization)
 
 ---
 

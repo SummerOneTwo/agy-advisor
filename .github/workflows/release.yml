@@ -186,6 +186,7 @@ jobs:
         if: matrix.archive == 'tar.gz'
         shell: bash
         env:
+          COPYFILE_DISABLE: "1"
           TAG: ${{ needs.prepare.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
@@ -196,7 +197,7 @@ jobs:
           cp "target/${TARGET}/release/agy-advisor" "${stage}/agy-advisor"
           chmod 0755 "${stage}/agy-advisor"
           cp README.md README.zh-CN.md LICENSE NOTICE "${stage}/"
-          tar -C dist -czf "artifacts/${base}.tar.gz" "${base}"
+          tar --no-xattrs --numeric-owner -C dist -czf "artifacts/${base}.tar.gz" "${base}"
           ls -lh "artifacts/${base}.tar.gz"
 
       - name: Package archive (Windows)
@@ -219,6 +220,7 @@ jobs:
         with:
           name: release-${{ matrix.target }}
           path: artifacts/*
+          compression-level: 0
           if-no-files-found: error
 
   publish:
@@ -255,6 +257,7 @@ jobs:
         with:
           name: release-bundle-${{ needs.prepare.outputs.tag }}
           path: release-assets/*
+          compression-level: 0
           if-no-files-found: error
 
       - name: Create or update GitHub Release
