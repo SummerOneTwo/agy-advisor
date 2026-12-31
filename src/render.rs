@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
@@ -2048,6 +2048,7 @@ fn reverify_tool_ref_sensitive_from_source(
 
     #[cfg(unix)]
     let mut file = {
+        use std::fs::OpenOptions;
         use std::os::unix::fs::OpenOptionsExt;
         let mut oo = OpenOptions::new();
         oo.read(true)
@@ -3957,6 +3958,7 @@ mod tests {
 
         // 5. Step 6 component-based confinement + missing/deleted/modified/replay(None):
         //    NONE of these may emit Locator (they fall back to Compact when shorter)!
+        #[allow(unused_mut)]
         let mut rejected_paths = vec![
             evil_file.to_string_lossy().into_owned(), // sibling prefix `/ws-evil`!
             "../ws-evil/steal.rs".to_string(),
@@ -4211,6 +4213,7 @@ mod tests {
         let live_locator = RenderOptions::live(Some(&ws), ReadFileRenderMode::Locator);
         let digest_opts = RenderOptions::digest(Some(&ws), ReadFileRenderMode::Locator, None);
 
+        #[allow(unused_mut)]
         let mut cases: Vec<(&str, String)> = vec![
             (
                 "deep AGENTS.md (abs)",
