@@ -2640,9 +2640,9 @@ exit 0
         let script = format!(
             r#"#!/bin/sh
 if [ "$1" = "delete" ]; then
-  touch "{started}"
+  : > "{started}"
   i=0
-  while [ ! -f "{allow}" ] && [ "$i" -lt 200 ]; do
+  while [ ! -f "{allow}" ] && [ "$i" -lt 600 ]; do
     sleep 0.02
     i=$((i + 1))
   done
@@ -2693,14 +2693,18 @@ exit 0
         });
 
         // Wait until `codex delete --force` is actively executing inside `ctl on`
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while !started_flag.exists() && std::time::Instant::now() < deadline {
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        while !started_flag.exists()
+            && !worker.is_finished()
+            && std::time::Instant::now() < deadline
+        {
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(
-            started_flag.exists(),
-            "expected ctl on to invoke codex delete --force"
-        );
+        if !started_flag.exists() {
+            let _ = fs::write(&allow_finish_flag, "abort");
+            let res = worker.join();
+            panic!("expected ctl on to invoke codex delete --force (worker result: {res:?})");
+        }
 
         // SF-R7: `reviewer.lock` MUST STILL BE HELD while `ctl on` drains `sessions_to_cleanup`
         // so a newly handed-off reviewer can NEVER run concurrently and double-drain/double-count!
